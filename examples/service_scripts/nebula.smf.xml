@@ -20,6 +20,17 @@
     read-only, as in a sparse zone, point it at the binary after importing:
         svccfg -s nebula 'setprop start/exec = astring: "/opt/nebula/bin/nebula -config %{config/file}"'
         svcadm refresh nebula
+
+    Nebula runs as root, which it needs to open /dev/tun (mode 0600). Beyond
+    the basic set it only uses sys_ip_config, for the interface and routes,
+    and net_privaddr if listen.port is below 1024; in a zone it needs an
+    exclusive IP stack for sys_ip_config. The credentials are on the start
+    method, so its privileges can be narrowed to those:
+        svccfg -s nebula 'setprop start/privileges = astring: "basic,!proc_info,!proc_session,!file_link_any,sys_ip_config"'
+        svcadm refresh nebula
+    If nebula then fails to start, running it under ppriv -D logs every
+    privilege check that fails:
+        svccfg -s nebula 'setprop start/exec = astring: "/usr/bin/ppriv -D -e /usr/local/bin/nebula -config %{config/file}"'
 -->
 <service_bundle type="manifest" name="nebula">
   <service name="network/nebula" type="service" version="1">
@@ -35,14 +46,19 @@
       <service_fmri value="svc:/system/filesystem/local:default"/>
     </dependency>
 
-    <!-- Runs as root, like the other example service files -->
-    <method_context>
-      <method_credential user="root" group="root"/>
-    </method_context>
-
+    <!--
+      Runs as root, like the other example service files. The context is on the
+      start method rather than the service, so that the start/* credential
+      properties, start/privileges among them, are the ones SMF uses; with the
+      context on the service, a start/privileges set with svccfg was ignored.
+    -->
     <exec_method type="method" name="start"
       exec="/usr/local/bin/nebula -config %{config/file}"
-      timeout_seconds="60"/>
+      timeout_seconds="60">
+      <method_context>
+        <method_credential user="root" group="root"/>
+      </method_context>
+    </exec_method>
 
     <exec_method type="method" name="stop" exec=":kill" timeout_seconds="60"/>
 
