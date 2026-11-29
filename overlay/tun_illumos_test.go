@@ -7,6 +7,7 @@ import (
 	"testing"
 	"unsafe"
 
+	"github.com/slackhq/nebula/test"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/sys/unix"
@@ -94,4 +95,29 @@ func TestRouteMTU(t *testing.T) {
 	tn := &tun{MTU: 1300}
 	assert.Equal(t, 1300, tn.routeMTU(Route{}), "a route without an mtu takes tun.mtu")
 	assert.Equal(t, 8800, tn.routeMTU(Route{MTU: 8800}))
+}
+
+func TestTunUnitFromName(t *testing.T) {
+	l := test.NewLogger()
+	for name, want := range map[string]int{
+		"tun0":  0,
+		"tun19": 19,
+		// tun20 is past the driver's last unit, asking for it corrupts kernel memory
+		"tun20":                   -1,
+		"tun99999999999999999999": -1,
+		"nebula1":                 -1,
+		"tun":                     -1,
+		"tun-1":                   -1,
+		"utun3":                   -1,
+	} {
+		assert.Equal(t, want, tunUnitFromName(l, name), name)
+	}
+}
+
+func TestNewPPARefusesUnitsTheDriverLacks(t *testing.T) {
+	// Checked before the driver is asked, so no tun device is needed
+	for _, unit := range []int{illumosTunUnits, illumosTunUnits + 1, -2} {
+		_, err := newPPA(-1, unit)
+		require.Error(t, err, unit)
+	}
 }
