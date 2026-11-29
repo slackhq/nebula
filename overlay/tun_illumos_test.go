@@ -121,3 +121,40 @@ func TestNewPPARefusesUnitsTheDriverLacks(t *testing.T) {
 		require.Error(t, err, unit)
 	}
 }
+
+// The byte layouts written by hand must be the C structs x/sys describes.
+func TestSockaddrLayout(t *testing.T) {
+	a4 := netip.MustParseAddr("192.168.100.7")
+	sa4 := unix.RawSockaddrInet4{Family: unix.AF_INET, Addr: a4.As4()}
+	assert.Equal(t, unsafe.Slice((*byte)(unsafe.Pointer(&sa4)), unix.SizeofSockaddrInet4), appendSockaddr(nil, a4))
+
+	a6 := netip.MustParseAddr("fd00:100::7")
+	sa6 := unix.RawSockaddrInet6{Family: unix.AF_INET6, Addr: a6.As16()}
+	assert.Equal(t, unsafe.Slice((*byte)(unsafe.Pointer(&sa6)), unix.SizeofSockaddrInet6), appendSockaddr(nil, a6))
+
+	assert.Equal(t, []byte{1, 2, 3}, appendSockaddr([]byte{1, 2, 3}, a4)[:3], "appends")
+}
+
+func TestLifreqAccessors(t *testing.T) {
+	var l unix.Lifreq
+	setLifrFlags(&l, unix.IFF_UP|unix.IFF_IPV6)
+	assert.Equal(t, uint64(unix.IFF_UP|unix.IFF_IPV6), *(*uint64)(unsafe.Pointer(&l.Lifru[0])))
+	assert.Equal(t, uint64(unix.IFF_UP|unix.IFF_IPV6), lifrFlags(&l))
+
+	l = unix.Lifreq{}
+	setLifrInt(&l, 0, 1300)
+	assert.Equal(t, int32(1300), *(*int32)(unsafe.Pointer(&l.Lifru[0])))
+	*(*int32)(unsafe.Pointer(&l.Lifru[4])) = -1
+	assert.Equal(t, 1300, lifrInt(&l, 0))
+	assert.Equal(t, -1, lifrInt(&l, 1))
+
+	l = unix.Lifreq{}
+	setLifrPPA(&l, 7)
+	assert.Equal(t, uint32(7), *(*uint32)(unsafe.Pointer(&l.Lifru1[0])))
+
+	l = unix.Lifreq{}
+	setLifrAddr(&l, netip.MustParseAddr("10.1.2.3"))
+	sa := (*unix.RawSockaddrInet4)(unsafe.Pointer(&l.Lifru[0]))
+	assert.Equal(t, uint16(unix.AF_INET), sa.Family)
+	assert.Equal(t, [4]byte{10, 1, 2, 3}, sa.Addr)
+}
