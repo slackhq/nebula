@@ -72,6 +72,7 @@ type tun struct {
 	vpnNetworks []netip.Prefix
 	MTU         int // tun.mtu, the MTU of routes that do not set one
 	maxMTU      int // the interface MTU: the largest of MTU and every route MTU
+	mtuLimit    int // the largest MTU the driver allows the interface, see readMTULimit
 	Routes      atomic.Pointer[[]Route]
 	routeTree   atomic.Pointer[bart.Table[routing.Gateways]]
 	l           *slog.Logger
@@ -105,6 +106,11 @@ func newTun(c *config.C, l *slog.Logger, vpnNetworks []netip.Prefix, _ bool) (*t
 
 	if err := t.plumb(want); err != nil {
 		return nil, err
+	}
+	if t.MTU > t.mtuLimit {
+		l.Warn("tun.mtu is above the largest the tun driver allows, using that instead",
+			"mtu", t.MTU, "limit", t.mtuLimit)
+		t.MTU = t.mtuLimit
 	}
 
 	if err := t.reload(c, true, nil); err != nil {
@@ -202,6 +208,10 @@ func (t *tun) plumb(want int) (err error) {
 		}
 	}
 
+	if t.mtuLimit, err = t.readMTULimit(); err != nil {
+		return err
+	}
+
 	// Non blocking, so the fd goes through the runtime poller (event ports) and
 	// Close can wake a reader parked in Read.
 	if err = unix.SetNonblock(tunFd, true); err != nil {
@@ -209,7 +219,7 @@ func (t *tun) plumb(want int) (err error) {
 	}
 
 	t.f = os.NewFile(uintptr(tunFd), illumosTunDev)
-	t.l.Info("Plumbed tun interface", "interface", t.Device, "ipv4", want4, "ipv6", want6)
+	t.l.Info("Plumbed tun interface", "interface", t.Device, "ipv4", want4, "ipv6", want6, "mtuLimit", t.mtuLimit)
 	return nil
 }
 
@@ -546,6 +556,38 @@ func (t *tun) setMTU(mtu int) error {
 	return nil
 }
 
+// readMTULimit returns the largest MTU the interface can be given. A freshly plumbed
+// interface starts out at it: IP takes it from the driver's dl_max_sdu, which tuntap
+// fixes at 1500, and refuses a larger MTU with EINVAL. Both families get the same.
+func (t *tun) readMTULimit() (int, error) {
+	limit := 0
+	for _, v6 := range []bool{false, true} {
+		if !t.link(v6).plumbed() {
+			continue
+		}
+		sock, err := familySocket(v6)
+		if err != nil {
+			return 0, err
+		}
+		var lifr unix.Lifreq
+		err = lifr.SetName(t.Device)
+		if err == nil {
+			err = unix.IoctlLifreq(sock, unix.SIOCGLIFMTU, &lifr)
+		}
+		_ = unix.Close(sock)
+		if err != nil {
+			return 0, fmt.Errorf("could not read the %s mtu of %s: %w", familyName(v6), t.Device, err)
+		}
+		if mtu := lifrInt(&lifr, 0); limit == 0 || mtu < limit {
+			limit = mtu
+		}
+	}
+	if limit <= 0 {
+		return 0, fmt.Errorf("%s reports no usable mtu", t.Device)
+	}
+	return limit, nil
+}
+
 // link returns the stream of the interface for one address family.
 func (t *tun) link(v6 bool) *ipLink {
 	if v6 {
@@ -716,9 +758,14 @@ func (t *tun) reload(c *config.C, initial bool, r *config.Reload) error {
 
 	maxMTU := t.MTU
 	for _, route := range routes {
-		if route.Install && route.MTU > maxMTU {
-			maxMTU = route.MTU
+		if !route.Install {
+			continue
 		}
+		if route.MTU > t.mtuLimit {
+			t.l.Warn("route mtu is above the largest the tun driver allows, using that instead",
+				"route", route, "limit", t.mtuLimit)
+		}
+		maxMTU = max(maxMTU, t.routeMTU(route))
 	}
 
 	// Teach nebula how to handle the routes before establishing them in the system table
@@ -857,10 +904,11 @@ func (t *tun) vpnNetworkAddr(prefix netip.Prefix) (netip.Addr, bool) {
 	return netip.Addr{}, false
 }
 
-// routeMTU is the MTU a route is installed with: its own, or tun.mtu when it sets none.
+// routeMTU is the MTU a route is installed with: its own, or tun.mtu when it sets none,
+// and never more than the interface can be given.
 func (t *tun) routeMTU(r Route) int {
 	if r.MTU > 0 {
-		return r.MTU
+		return min(r.MTU, t.mtuLimit)
 	}
 	return t.MTU
 }

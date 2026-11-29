@@ -327,6 +327,7 @@ tun:
   tx_queue: 5000
   # Default MTU for every packet, safe setting is (and the default) 1300 for internet based traffic
   # Anything above 8937, here or on a route below, is capped to 8937 with a warning
+  # On illumos the tuntap driver allows at most 1500, here or on a route below; anything above is capped to that
   # Reloadable on Linux only. Where the tun is handed to nebula by a host app (iOS, Android, macOS network extensions)
   # the host app owns the MTU.
   mtu: 1300

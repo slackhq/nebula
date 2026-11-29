@@ -92,9 +92,10 @@ func TestBuildRouteMsg_IPv6WithMTU(t *testing.T) {
 }
 
 func TestRouteMTU(t *testing.T) {
-	tn := &tun{MTU: 1300}
+	tn := &tun{MTU: 1300, mtuLimit: 1500}
 	assert.Equal(t, 1300, tn.routeMTU(Route{}), "a route without an mtu takes tun.mtu")
-	assert.Equal(t, 8800, tn.routeMTU(Route{MTU: 8800}))
+	assert.Equal(t, 1400, tn.routeMTU(Route{MTU: 1400}))
+	assert.Equal(t, 1500, tn.routeMTU(Route{MTU: 8800}), "held to what the driver allows")
 }
 
 func TestTunUnitFromName(t *testing.T) {
