@@ -31,6 +31,7 @@ package overlay
 // one address of a family on an interface.
 
 import (
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -98,8 +99,8 @@ func newTun(c *config.C, l *slog.Logger, vpnNetworks []netip.Prefix, _ bool) (*t
 		vpnNetworks: vpnNetworks,
 		MTU:         getMTU(l, c),
 		l:           l,
-		ip4:         ipLink{muxFd: -1},
-		ip6:         ipLink{muxFd: -1},
+		ip4:         notPlumbed,
+		ip6:         notPlumbed,
 	}
 
 	if err := t.plumb(want); err != nil {
@@ -139,10 +140,16 @@ func tunUnitFromName(l *slog.Logger, name string) int {
 }
 
 // ipLink is one address family's stream of the interface, linked under that family's IP mux.
+// The zero value is not "not plumbed": muxFd 0 is a real descriptor, so every ipLink
+// that is not linked is made as notPlumbed.
 type ipLink struct {
 	muxFd int // -1 when the family is not plumbed
 	muxID int
 }
+
+var notPlumbed = ipLink{muxFd: -1}
+
+func (l *ipLink) plumbed() bool { return l.muxFd >= 0 }
 
 // plumb opens the tun device and links it into IP for every family in vpnNetworks, see
 // the top of the file. want is the unit to ask for, or -1 for the first free one.
@@ -216,7 +223,7 @@ func plumbFamily(name string, ppa int, v6 bool) (_ ipLink, err error) {
 
 	muxFd, err := unix.Open(muxDev, unix.O_RDWR|unix.O_CLOEXEC, 0)
 	if err != nil {
-		return ipLink{muxFd: -1}, fmt.Errorf("could not open %s: %w", muxDev, err)
+		return notPlumbed, fmt.Errorf("could not open %s: %w", muxDev, err)
 	}
 	defer func() {
 		if err != nil {
@@ -226,19 +233,19 @@ func plumbFamily(name string, ppa int, v6 bool) (_ ipLink, err error) {
 
 	ifFd, err := unix.Open(illumosTunDev, unix.O_RDWR|unix.O_CLOEXEC, 0)
 	if err != nil {
-		return ipLink{muxFd: -1}, fmt.Errorf("could not open %s for %s: %w", illumosTunDev, family, err)
+		return notPlumbed, fmt.Errorf("could not open %s for %s: %w", illumosTunDev, family, err)
 	}
 	// The I_PLINK below is persistent, it survives closing this fd
 	defer unix.Close(ifFd)
 
 	if err = unix.IoctlSetString(ifFd, unix.I_PUSH, "ip"); err != nil {
-		return ipLink{muxFd: -1}, fmt.Errorf("could not push the ip module onto %s for %s: %w", name, family, err)
+		return notPlumbed, fmt.Errorf("could not push the ip module onto %s for %s: %w", name, family, err)
 	}
 
 	if !v6 {
 		// IPv4 is what IF_UNITSEL selects; OpenVPN plumbs its tun interfaces this way.
 		if err = unix.IoctlSetPointerInt(ifFd, unix.IF_UNITSEL, ppa); err != nil {
-			return ipLink{muxFd: -1}, fmt.Errorf("could not select unit %d: %w", ppa, err)
+			return notPlumbed, fmt.Errorf("could not select unit %d: %w", ppa, err)
 		}
 	} else {
 		// IPv6 has to be named explicitly, the way ifconfig(8) plumbs any interface:
@@ -250,30 +257,29 @@ func plumbFamily(name string, ppa int, v6 bool) (_ ipLink, err error) {
 		flags := (lifrFlags(&lifr) | unix.IFF_IPV6) &^ (unix.IFF_IPV4 | unix.IFF_BROADCAST)
 		lifr = unix.Lifreq{}
 		if err = lifr.SetName(name); err != nil {
-			return ipLink{muxFd: -1}, err
+			return notPlumbed, err
 		}
-		*(*uint32)(unsafe.Pointer(&lifr.Lifru1[0])) = uint32(ppa) // lifr_ppa
+		setLifrPPA(&lifr, ppa)
 		setLifrFlags(&lifr, flags)
 		if err = unix.IoctlLifreq(ifFd, unix.SIOCSLIFNAME, &lifr); err != nil {
-			return ipLink{muxFd: -1}, fmt.Errorf("could not name %s for IPv6: %w", name, err)
+			return notPlumbed, fmt.Errorf("could not name %s for IPv6: %w", name, err)
 		}
 	}
 
 	muxID, err := unix.IoctlSetIntRetInt(muxFd, unix.I_PLINK, ifFd)
 	if err != nil {
-		return ipLink{muxFd: -1}, fmt.Errorf("could not link %s into %s: %w", name, family, err)
+		return notPlumbed, fmt.Errorf("could not link %s into %s: %w", name, family, err)
 	}
 
 	var lifr unix.Lifreq
 	if err = lifr.SetName(name); err != nil {
 		_, _ = unix.IoctlSetIntRetInt(muxFd, unix.I_PUNLINK, muxID)
-		return ipLink{muxFd: -1}, err
+		return notPlumbed, err
 	}
-	// lifr_ip_muxid is lif_muxid[0], an int at the start of the lifr_lifru union
-	*(*int32)(unsafe.Pointer(&lifr.Lifru[0])) = int32(muxID)
+	setLifrInt(&lifr, 0, muxID) // lifr_ip_muxid
 	if err = unix.IoctlLifreq(muxFd, unix.SIOCSLIFMUXID, &lifr); err != nil {
 		_, _ = unix.IoctlSetIntRetInt(muxFd, unix.I_PUNLINK, muxID)
-		return ipLink{muxFd: -1}, fmt.Errorf("could not set the %s mux id of %s: %w", family, name, err)
+		return notPlumbed, fmt.Errorf("could not set the %s mux id of %s: %w", family, name, err)
 	}
 
 	return ipLink{muxFd: muxFd, muxID: muxID}, nil
@@ -305,8 +311,7 @@ func removeStaleIf(l *slog.Logger, muxDev, name, family string) error {
 	}
 
 	// lif_muxid[0] is the ip stream, lif_muxid[1] an arp stream, if there is one
-	ipMuxID := int(*(*int32)(unsafe.Pointer(&lifr.Lifru[0])))
-	arpMuxID := int(*(*int32)(unsafe.Pointer(&lifr.Lifru[4])))
+	ipMuxID, arpMuxID := lifrInt(&lifr, 0), lifrInt(&lifr, 1)
 	l.Warn("removing a stale interface, probably left by a nebula that did not shut down cleanly",
 		"interface", name, "family", family)
 	if arpMuxID > 0 {
@@ -325,7 +330,7 @@ func removeStaleIf(l *slog.Logger, muxDev, name, family string) error {
 func (t *tun) unplumb() error {
 	var errs []error
 	for _, link := range []*ipLink{&t.ip6, &t.ip4} {
-		if link.muxFd < 0 {
+		if !link.plumbed() {
 			continue
 		}
 		if _, err := unix.IoctlSetIntRetInt(link.muxFd, unix.I_PUNLINK, link.muxID); err != nil {
@@ -442,27 +447,30 @@ func (t *tun) Activate() error {
 		return err
 	}
 
-	s4, err := unix.Socket(unix.AF_INET, unix.SOCK_DGRAM, 0)
-	if err != nil {
-		return fmt.Errorf("could not open an IPv4 socket: %w", err)
-	}
-	defer unix.Close(s4)
-	s6, err := unix.Socket(unix.AF_INET6, unix.SOCK_DGRAM, 0)
-	if err != nil {
-		return fmt.Errorf("could not open an IPv6 socket: %w", err)
-	}
-	defer unix.Close(s6)
+	// One socket per family in use; the SIOC*LIF* ioctls act on the family it is of
+	socks := map[bool]int{}
+	defer func() {
+		for _, sock := range socks {
+			_ = unix.Close(sock)
+		}
+	}()
 
-	var first4, first6 = true, true
 	for _, cidr := range t.vpnNetworks {
-		sock, first := s4, &first4
-		if cidr.Addr().Is6() {
-			sock, first = s6, &first6
+		v6 := cidr.Addr().Is6()
+		sock, seen := socks[v6]
+		if !seen {
+			var err error
+			if sock, err = familySocket(v6); err != nil {
+				return err
+			}
+			socks[v6] = sock
 		}
 
+		// The first network of a family goes on the interface itself, every further one
+		// gets a logical interface of its own.
 		name := t.Device
-		if !*first {
-			// Every further network of the family gets a logical interface of its own.
+		if seen {
+			var err error
 			if name, err = addLogicalIf(sock, t.Device); err != nil {
 				return fmt.Errorf("failed to add a logical interface for %v: %w", cidr, err)
 			}
@@ -471,7 +479,6 @@ func (t *tun) Activate() error {
 		if err := configureIf(sock, name, cidr); err != nil {
 			return fmt.Errorf("failed to configure %s for %v: %w", name, cidr, err)
 		}
-		*first = false
 
 		t.l.Info("Configured vpn network", "interface", name, "network", cidr)
 	}
@@ -493,30 +500,54 @@ func (t *tun) Activate() error {
 // setMTU sets the MTU of the interface for every family it is plumbed for. Logical
 // interfaces share it.
 func (t *tun) setMTU(mtu int) error {
-	for _, f := range []struct {
-		link   ipLink
-		family int
-		name   string
-	}{{t.ip4, unix.AF_INET, "IPv4"}, {t.ip6, unix.AF_INET6, "IPv6"}} {
-		if f.link.muxFd < 0 {
+	for _, v6 := range []bool{false, true} {
+		if !t.link(v6).plumbed() {
 			continue
 		}
-		sock, err := unix.Socket(f.family, unix.SOCK_DGRAM, 0)
+		sock, err := familySocket(v6)
 		if err != nil {
-			return fmt.Errorf("could not open an %s socket: %w", f.name, err)
+			return err
 		}
 		var lifr unix.Lifreq
 		err = lifr.SetName(t.Device)
 		if err == nil {
-			*(*uint32)(unsafe.Pointer(&lifr.Lifru[0])) = uint32(mtu) // lifr_mtu
+			setLifrInt(&lifr, 0, mtu) // lifr_mtu
 			err = unix.IoctlLifreq(sock, unix.SIOCSLIFMTU, &lifr)
 		}
 		_ = unix.Close(sock)
 		if err != nil {
-			return fmt.Errorf("could not set the %s mtu of %s to %d: %w", f.name, t.Device, mtu, err)
+			return fmt.Errorf("could not set the %s mtu of %s to %d: %w", familyName(v6), t.Device, mtu, err)
 		}
 	}
 	return nil
+}
+
+// link returns the stream of the interface for one address family.
+func (t *tun) link(v6 bool) *ipLink {
+	if v6 {
+		return &t.ip6
+	}
+	return &t.ip4
+}
+
+func familyName(v6 bool) string {
+	if v6 {
+		return "IPv6"
+	}
+	return "IPv4"
+}
+
+// familySocket opens the datagram socket the SIOC*LIF* ioctls of a family go through.
+func familySocket(v6 bool) (int, error) {
+	af := unix.AF_INET
+	if v6 {
+		af = unix.AF_INET6
+	}
+	sock, err := unix.Socket(af, unix.SOCK_DGRAM|unix.SOCK_CLOEXEC, 0)
+	if err != nil {
+		return -1, fmt.Errorf("could not open an %s socket: %w", familyName(v6), err)
+	}
+	return sock, nil
 }
 
 // configureIf gives the (possibly logical) interface name the address of cidr, as a point
@@ -581,19 +612,30 @@ func lifrName(l *unix.Lifreq) string {
 	return string(b)
 }
 
-// lifr_flags is a uint64 at the start of the lifr_lifru union.
-func lifrFlags(l *unix.Lifreq) uint64 { return *(*uint64)(unsafe.Pointer(&l.Lifru[0])) }
+// The members of struct lifreq's two unions are read and written as bytes in host order,
+// which keeps the accesses aligned whatever Go makes of the [N]byte fields x/sys gives
+// them as. Every member nebula uses starts at the beginning of its union.
 
-func setLifrFlags(l *unix.Lifreq, f uint64) { *(*uint64)(unsafe.Pointer(&l.Lifru[0])) = f }
+// lifrFlags reads lifr_flags, a uint64_t in lifr_lifru.
+func lifrFlags(l *unix.Lifreq) uint64 { return binary.NativeEndian.Uint64(l.Lifru[0:8]) }
+
+func setLifrFlags(l *unix.Lifreq, f uint64) { binary.NativeEndian.PutUint64(l.Lifru[0:8], f) }
+
+// lifrInt reads the i-th int of lifr_lifru: lifr_mtu and lifr_index are the first,
+// lif_muxid[0] and lif_muxid[1] the first two.
+func lifrInt(l *unix.Lifreq, i int) int {
+	return int(int32(binary.NativeEndian.Uint32(l.Lifru[4*i : 4*i+4])))
+}
+
+func setLifrInt(l *unix.Lifreq, i int, v int) {
+	binary.NativeEndian.PutUint32(l.Lifru[4*i:4*i+4], uint32(int32(v)))
+}
+
+// setLifrPPA writes lifr_ppa, a uint_t in lifr_lifru1.
+func setLifrPPA(l *unix.Lifreq, ppa int) { binary.NativeEndian.PutUint32(l.Lifru1[0:4], uint32(ppa)) }
 
 // setLifrAddr writes a into lifr_addr, the sockaddr_storage at the start of lifr_lifru.
-func setLifrAddr(l *unix.Lifreq, a netip.Addr) {
-	if a.Is4() {
-		*(*unix.RawSockaddrInet4)(unsafe.Pointer(&l.Lifru[0])) = unix.RawSockaddrInet4{Family: unix.AF_INET, Addr: a.As4()}
-		return
-	}
-	*(*unix.RawSockaddrInet6)(unsafe.Pointer(&l.Lifru[0])) = unix.RawSockaddrInet6{Family: unix.AF_INET6, Addr: a.As16()}
-}
+func setLifrAddr(l *unix.Lifreq, a netip.Addr) { copy(l.Lifru[:], appendSockaddr(nil, a)) }
 
 // checkOverlap refuses vpn networks that contain an address already on another
 // interface. The kernel would then have two ways to reach that network, and the
@@ -866,11 +908,20 @@ func buildRouteMsg(typ uint8, seq int32, prefix netip.Prefix, local netip.Addr, 
 	return msg
 }
 
+// appendSockaddr appends a as a sockaddr_in or sockaddr_in6 with port, flow info and
+// scope zero: { family, port, addr, zero[8] } and { family, port, flowinfo, addr,
+// scope_id, __sin6_src_id }.
 func appendSockaddr(b []byte, a netip.Addr) []byte {
 	if a.Is4() {
-		sa := unix.RawSockaddrInet4{Family: unix.AF_INET, Addr: a.As4()}
-		return append(b, unsafe.Slice((*byte)(unsafe.Pointer(&sa)), unix.SizeofSockaddrInet4)...)
+		sa := make([]byte, unix.SizeofSockaddrInet4)
+		binary.NativeEndian.PutUint16(sa[0:2], unix.AF_INET)
+		a4 := a.As4()
+		copy(sa[4:8], a4[:])
+		return append(b, sa...)
 	}
-	sa := unix.RawSockaddrInet6{Family: unix.AF_INET6, Addr: a.As16()}
-	return append(b, unsafe.Slice((*byte)(unsafe.Pointer(&sa)), unix.SizeofSockaddrInet6)...)
+	sa := make([]byte, unix.SizeofSockaddrInet6)
+	binary.NativeEndian.PutUint16(sa[0:2], unix.AF_INET6)
+	a16 := a.As16()
+	copy(sa[8:24], a16[:])
+	return append(b, sa...)
 }
