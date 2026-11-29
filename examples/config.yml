@@ -138,7 +138,9 @@ listen:
   # superpacket, so the receive scratch is batch * 64KiB per listening socket (~4MiB per routine at the
   # default of 64). Lower this to trade peak per-syscall throughput for memory on constrained hosts.
   #batch: 64
-  # Linux only. Reloadable, but removing a value leaves the socket at the old size until Nebula restarts.
+  # Linux and illumos only. Reloadable, but removing a value leaves the socket at the old size until Nebula restarts.
+  # On illumos a size above the udp max_buf property (2MiB by default, `ipadm show-prop -p max_buf udp`) is halved
+  # until it fits, with a warning. The default receive buffer there is small enough to lose packets at high rates.
   # Configure socket buffers for the udp side (outside), leave unset to use the system defaults. Values will be doubled by the kernel
   # Default is net.core.rmem_default and net.core.wmem_default (/proc/sys/net/core/rmem_default and /proc/sys/net/core/rmem_default)
   # Maximum is limited by memory in the system, SO_RCVBUFFORCE and SO_SNDBUFFORCE is used to avoid having to raise the system wide
