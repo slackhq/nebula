@@ -253,7 +253,9 @@ func plumbFamily(name string, ppa int, v6 bool) (_ ipLink, err error) {
 		// itself as IPv4, so swap that for IFF_IPV6 (and drop IFF_BROADCAST, which IPv6
 		// has no use for). The kernel refuses a name with both families set.
 		var lifr unix.Lifreq
-		_ = unix.IoctlLifreq(ifFd, unix.SIOCGLIFFLAGS, &lifr)
+		if err = unix.IoctlLifreq(ifFd, unix.SIOCGLIFFLAGS, &lifr); err != nil {
+			return notPlumbed, fmt.Errorf("could not read the flags of the new %s stream: %w", family, err)
+		}
 		flags := (lifrFlags(&lifr) | unix.IFF_IPV6) &^ (unix.IFF_IPV4 | unix.IFF_BROADCAST)
 		lifr = unix.Lifreq{}
 		if err = lifr.SetName(name); err != nil {
@@ -266,20 +268,24 @@ func plumbFamily(name string, ppa int, v6 bool) (_ ipLink, err error) {
 		}
 	}
 
+	var lifr unix.Lifreq
+	if err = lifr.SetName(name); err != nil {
+		return notPlumbed, err
+	}
+
 	muxID, err := unix.IoctlSetIntRetInt(muxFd, unix.I_PLINK, ifFd)
 	if err != nil {
 		return notPlumbed, fmt.Errorf("could not link %s into %s: %w", name, family, err)
 	}
 
-	var lifr unix.Lifreq
-	if err = lifr.SetName(name); err != nil {
-		_, _ = unix.IoctlSetIntRetInt(muxFd, unix.I_PUNLINK, muxID)
-		return notPlumbed, err
-	}
 	setLifrInt(&lifr, 0, muxID) // lifr_ip_muxid
 	if err = unix.IoctlLifreq(muxFd, unix.SIOCSLIFMUXID, &lifr); err != nil {
-		_, _ = unix.IoctlSetIntRetInt(muxFd, unix.I_PUNLINK, muxID)
-		return notPlumbed, fmt.Errorf("could not set the %s mux id of %s: %w", family, name, err)
+		err = fmt.Errorf("could not set the %s mux id of %s: %w", family, name, err)
+		if _, unlinkErr := unix.IoctlSetIntRetInt(muxFd, unix.I_PUNLINK, muxID); unlinkErr != nil {
+			// The link outlives this process; the next start removes it as stale
+			err = errors.Join(err, fmt.Errorf("could not undo the link, %s stays behind until nebula starts again: %w", name, unlinkErr))
+		}
+		return notPlumbed, err
 	}
 
 	return ipLink{muxFd: muxFd, muxID: muxID}, nil
@@ -314,13 +320,22 @@ func removeStaleIf(l *slog.Logger, muxDev, name, family string) error {
 	ipMuxID, arpMuxID := lifrInt(&lifr, 0), lifrInt(&lifr, 1)
 	l.Warn("removing a stale interface, probably left by a nebula that did not shut down cleanly",
 		"interface", name, "family", family)
+	// Failing here stops nebula rather than moving on to another unit: the driver has
+	// only illumosTunUnits of them, and every start would strand one more.
+	fail := func(err error) error {
+		cmd := "ifconfig " + name + " unplumb"
+		if family == "IPv6" {
+			cmd = "ifconfig " + name + " inet6 unplumb"
+		}
+		return fmt.Errorf("could not remove the stale %s %s interface, remove it with `%s`: %w", family, name, cmd, err)
+	}
 	if arpMuxID > 0 {
 		if _, err := unix.IoctlSetIntRetInt(muxFd, unix.I_PUNLINK, arpMuxID); err != nil {
-			return fmt.Errorf("could not remove the stale %s %s interface: %w", family, name, err)
+			return fail(err)
 		}
 	}
 	if _, err := unix.IoctlSetIntRetInt(muxFd, unix.I_PUNLINK, ipMuxID); err != nil {
-		return fmt.Errorf("could not remove the stale %s %s interface: %w", family, name, err)
+		return fail(err)
 	}
 	return nil
 }
@@ -387,6 +402,12 @@ func (t *tun) Close() error {
 }
 
 // Read pulls one IP packet, one STREAMS message, off the tun device.
+//
+// getmsg is given no control buffer: tuntap passes only M_DATA messages up the control
+// stream, each one packet, which IP keeps within the interface MTU, so every message is
+// a data part that fits to. A message with no data part would make x/sys's Getmsg
+// slice to -1 and panic, and one with a control part would stay at the head of the
+// queue; neither comes from this driver.
 func (t *tun) Read(to []byte) (int, error) {
 	rc, err := t.f.SyscallConn()
 	if err != nil {
@@ -413,9 +434,12 @@ func (t *tun) Read(to []byte) (int, error) {
 	return n, nil
 }
 
-// Write pushes one IP packet onto the tun device.
+// Write pushes one IP packet onto the tun device, as one STREAMS message. tuntap takes
+// at most 2048 bytes in a message (its mi_maxpsz), so putmsg refuses anything larger
+// with ERANGE.
 func (t *tun) Write(from []byte) (int, error) {
 	if len(from) == 0 {
+		// tuntap reads the IP version from the first byte without checking the length
 		return 0, syscall.EIO
 	}
 
