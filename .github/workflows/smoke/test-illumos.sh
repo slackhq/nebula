@@ -10,14 +10,15 @@ cd "$(dirname "$0")/../../.."
 OUT=build/illumos-tests
 VMSRC=/tmp/nebula-src
 
-# Tests the illumos port documents as not applying there
-SKIP='TestConsumeInsidePacketSelfTrafficChecksum|TestNewAESGCM|TestRemovingTheGroupHandsTheSocketBack'
+# A hung VM fails the step instead of running into the job timeout
+SSH_OPTS="-o ConnectTimeout=10 -o ServerAliveInterval=15 -o ServerAliveCountMax=4"
 
 rm -rf "$OUT"
 mkdir -p "$OUT"
 
 : >"$OUT/manifest"
-for pkg in $(go list ./...); do
+# Only the packages that build for illumos; a package with no illumos files would fail go test -c
+for pkg in $(GOOS=illumos go list ./...); do
     dir="${pkg#github.com/slackhq/nebula}"
     dir="${dir#/}"
     [ -n "$dir" ] || dir=.
@@ -28,15 +29,16 @@ for pkg in $(go list ./...); do
     fi
 done
 
-ssh omnios "rm -rf $VMSRC"
-rsync -a --exclude .git ./ "omnios:$VMSRC/"
+ssh $SSH_OPTS omnios "rm -rf $VMSRC"
+rsync -a -e "ssh $SSH_OPTS" --exclude .git ./ "omnios:$VMSRC/"
 
 # The VM logs in as root, but the tests expect an unprivileged user like every other CI run: root passes the control
 # socket's peer check and may create directories a normal user cannot
 TESTUSER=nebulatest
-ssh omnios "id $TESTUSER >/dev/null 2>&1 || useradd -m -d /export/home/$TESTUSER $TESTUSER; chown -R $TESTUSER $VMSRC"
+ssh $SSH_OPTS omnios "id $TESTUSER >/dev/null 2>&1 || useradd -m -d /export/home/$TESTUSER $TESTUSER; chown -R $TESTUSER $VMSRC"
 
-ssh omnios "su $TESTUSER -c 'cd $VMSRC && fail=0; while read -r name dir; do
+# Tests that do not apply on illumos skip themselves, and say why in the log
+ssh $SSH_OPTS omnios "su $TESTUSER -c 'cd $VMSRC && fail=0; while read -r name dir; do
     echo \"=== \$dir\"
-    (cd \"\$dir\" && $VMSRC/$OUT/\$name.test -test.skip \"$SKIP\") || fail=1
+    (cd \"\$dir\" && $VMSRC/$OUT/\$name.test) || fail=1
 done <$OUT/manifest; exit \$fail'"

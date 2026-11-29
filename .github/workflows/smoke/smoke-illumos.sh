@@ -7,6 +7,9 @@ set -e -x
 TARGET="$1"
 VMDIR=/tmp/nebula-smoke
 
+# A hung VM fails the step instead of running into the job timeout
+SSH_OPTS="-o ConnectTimeout=10 -o ServerAliveInterval=15 -o ServerAliveCountMax=4"
+
 mkdir -p logs
 
 NETWORK="nebula-smoke"
@@ -21,7 +24,7 @@ cleanup() {
     then
         docker kill lighthouse1 host2
     fi
-    ssh omnios "test -f $VMDIR/pid && $VMSUDO xargs kill <$VMDIR/pid"
+    ssh $SSH_OPTS omnios "test -f $VMDIR/pid && $VMSUDO xargs kill <$VMDIR/pid"
     docker network rm "$NETWORK" >/dev/null 2>&1
 }
 
@@ -52,20 +55,20 @@ done
 CONTAINER="nebula:${NAME:-smoke}"
 
 # nebula needs root to plumb the tun device
-VMSUDO="$(ssh omnios 'test "$(id -u)" = 0 || echo sudo')"
+VMSUDO="$(ssh $SSH_OPTS omnios 'test "$(id -u)" = 0 || echo sudo')"
 
-ssh omnios "rm -rf $VMDIR && mkdir -p $VMDIR"
-rsync -a build/ "omnios:$VMDIR/"
+ssh $SSH_OPTS omnios "rm -rf $VMDIR && mkdir -p $VMDIR"
+rsync -a -e "ssh $SSH_OPTS" build/ "omnios:$VMDIR/"
 
 docker run --name lighthouse1 --rm "$CONTAINER" -config lighthouse1.yml -test
 docker run --name host2 --rm -v "$PWD/build/host2.yml:/nebula/host2.yml:ro" "$CONTAINER" -config host2.yml -test
-ssh omnios "cd $VMDIR && ./$TARGET-nebula -config host3.yml -test"
+ssh $SSH_OPTS omnios "cd $VMDIR && ./$TARGET-nebula -config host3.yml -test"
 
 docker run --name lighthouse1 --network "$NETWORK" --ip "$LIGHTHOUSE_IP" --device /dev/net/tun:/dev/net/tun --cap-add NET_ADMIN --rm "$CONTAINER" -config lighthouse1.yml 2>&1 | tee logs/lighthouse1 | sed -u 's/^/  [lighthouse1]  /' &
 sleep 1
 docker run --name host2 --network "$NETWORK" --ip "$HOST2_IP" -v "$PWD/build/host2.yml:/nebula/host2.yml:ro" --device /dev/net/tun:/dev/net/tun --cap-add NET_ADMIN --rm "$CONTAINER" -config host2.yml 2>&1 | tee logs/host2 | sed -u 's/^/  [host2]  /' &
 sleep 1
-ssh omnios "cd $VMDIR && $VMSUDO sh -c 'echo \$\$ >$VMDIR/pid && exec ./$TARGET-nebula -config host3.yml'" 2>&1 | tee logs/host3 | sed -u 's/^/  [host3]  /' &
+ssh $SSH_OPTS omnios "cd $VMDIR && $VMSUDO sh -c 'echo \$\$ >$VMDIR/pid && exec ./$TARGET-nebula -config host3.yml'" 2>&1 | tee logs/host3 | sed -u 's/^/  [host3]  /' &
 sleep 15
 
 set +x
@@ -91,10 +94,20 @@ echo " *** Testing ping from host3"
 echo
 set -x
 # illumos ping takes a timeout in seconds, -c is the traffic class
-ssh omnios "/usr/sbin/ping 192.168.100.1 5"
-ssh omnios "/usr/sbin/ping 192.168.100.2 5"
+ssh $SSH_OPTS omnios "/usr/sbin/ping 192.168.100.1 5"
+ssh $SSH_OPTS omnios "/usr/sbin/ping 192.168.100.2 5"
 
-ssh omnios "$VMSUDO xargs kill <$VMDIR/pid && rm -f $VMDIR/pid"
+set +x
+echo
+echo " *** Testing a config reload on host3"
+echo
+set -x
+ssh $SSH_OPTS omnios "$VMSUDO kill -HUP \$(cat $VMDIR/pid)"
+sleep 2
+ssh $SSH_OPTS omnios "/usr/sbin/ping 192.168.100.1 5"
+docker exec lighthouse1 ping -c1 192.168.100.3
+
+ssh $SSH_OPTS omnios "$VMSUDO xargs kill <$VMDIR/pid && rm -f $VMDIR/pid"
 docker exec host2 sh -c 'kill 1'
 docker exec lighthouse1 sh -c 'kill 1'
 
