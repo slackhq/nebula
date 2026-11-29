@@ -58,6 +58,12 @@ const (
 	illumosIP6Mux = "/dev/udp6"
 )
 
+// illumosTunUnits is how many units the tuntap driver has, TUNMAXPPA in its if_tun.h.
+// Units are shared by every zone on the host. The driver's own range check lets unit
+// TUNMAXPPA through and then writes past the end of its unit table, so nebula must
+// never ask for a unit at or above this, whatever tun.dev says.
+const illumosTunUnits = 20
+
 var illumosTunNameRE = regexp.MustCompile(`^tun([0-9]+)$`)
 
 type tun struct {
@@ -85,12 +91,7 @@ func newTunFromFd(_ *config.C, _ *slog.Logger, _ int, _ []netip.Prefix) (*tun, e
 func newTun(c *config.C, l *slog.Logger, vpnNetworks []netip.Prefix, _ bool) (*tun, error) {
 	want := -1
 	if name := c.GetString("tun.dev", ""); name != "" {
-		m := illumosTunNameRE.FindStringSubmatch(name)
-		if m == nil {
-			l.Warn("interface name must be tun[0-9]+ on illumos, ignoring", "name", name)
-		} else {
-			want, _ = strconv.Atoi(m[1])
-		}
+		want = tunUnitFromName(l, name)
 	}
 
 	t := &tun{
@@ -119,6 +120,22 @@ func newTun(c *config.C, l *slog.Logger, vpnNetworks []netip.Prefix, _ bool) (*t
 	})
 
 	return t, nil
+}
+
+// tunUnitFromName returns the unit tun.dev asks for, or -1 for the first free one when
+// the name is not one the driver can give out.
+func tunUnitFromName(l *slog.Logger, name string) int {
+	m := illumosTunNameRE.FindStringSubmatch(name)
+	if m == nil {
+		l.Warn("interface name must be tun0 to tun19 on illumos, using the first free unit", "name", name)
+		return -1
+	}
+	unit, err := strconv.Atoi(m[1])
+	if err != nil || unit >= illumosTunUnits {
+		l.Warn("interface name must be tun0 to tun19 on illumos, using the first free unit", "name", name)
+		return -1
+	}
+	return unit
 }
 
 // ipLink is one address family's stream of the interface, linked under that family's IP mux.
@@ -321,40 +338,31 @@ func (t *tun) unplumb() error {
 }
 
 // newPPA asks the tun driver for unit want, or for the first free unit when want is -1.
+// The driver picks the free unit itself; nebula never walks the units, as asking for
+// one past the driver's last corrupts kernel memory, see illumosTunUnits.
 func newPPA(fd int, want int) (int, error) {
-	try := func(n int32) (int, error) {
-		s := unix.Strioctl{
-			Cmd: unix.TUNNEWPPA,
-			Len: int32(unsafe.Sizeof(n)),
-			Dp:  (*int8)(unsafe.Pointer(&n)),
-		}
-		return unix.IoctlSetStrioctlRetInt(fd, unix.I_STR, &s)
+	if want < -1 || want >= illumosTunUnits {
+		return -1, fmt.Errorf("tun%d is not a unit the tun driver has", want)
 	}
 
-	if want >= 0 {
-		ppa, err := try(int32(want))
-		if err != nil {
-			return -1, fmt.Errorf("could not allocate tun%d: %w", want, err)
-		}
-		return ppa, nil
+	n := int32(want)
+	s := unix.Strioctl{
+		Cmd: unix.TUNNEWPPA,
+		Len: int32(unsafe.Sizeof(n)),
+		Dp:  (*int8)(unsafe.Pointer(&n)),
 	}
-
-	ppa, err := try(-1)
-	if err == nil {
+	ppa, err := unix.IoctlSetStrioctlRetInt(fd, unix.I_STR, &s)
+	switch {
+	case err == nil:
 		return ppa, nil
+	case want >= 0:
+		return -1, fmt.Errorf("could not allocate tun%d: %w", want, err)
+	case errors.Is(err, unix.ENOMEM):
+		// The driver's answer when every unit is taken
+		return -1, fmt.Errorf("could not allocate a tun unit: all %d are in use on this host, in any zone", illumosTunUnits)
+	default:
+		return -1, fmt.Errorf("could not allocate a tun unit: %w", err)
 	}
-	// Some builds of the driver do not take -1; walk the units instead
-	for n := int32(0); n < 256; n++ {
-		ppa, err = try(n)
-		if errors.Is(err, unix.EEXIST) {
-			continue
-		}
-		if err != nil {
-			return -1, fmt.Errorf("could not allocate a tun unit: %w", err)
-		}
-		return ppa, nil
-	}
-	return -1, fmt.Errorf("could not allocate a tun unit: all are in use")
 }
 
 func (t *tun) Close() error {
