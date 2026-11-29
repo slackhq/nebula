@@ -23,6 +23,9 @@ package overlay
 //
 // Addresses, netmasks, the MTU and the UP flag are set with the SIOC*LIF* ioctls, and
 // routes with routing socket messages, the same interfaces ifconfig(8) and route(8) use.
+// Every routing message names the interface (RTA_IFP), so the kernel only ever adds,
+// changes or deletes routes on it: a route another interface has for the same prefix is
+// left as it is.
 // As on Linux, the interface MTU is the largest of tun.mtu and every route MTU, and each
 // route nebula installs carries its own MTU (tun.mtu unless the route sets one), so
 // tun.routes and unsafe_routes MTUs take effect in both directions.
@@ -81,6 +84,14 @@ type tun struct {
 	ip4 ipLink   // the IPv4 side of the interface, if any vpn network is IPv4
 	ip6 ipLink   // the IPv6 side of the interface, if any vpn network is IPv6
 	seq atomic.Int32
+
+	// mu serialises what changes the interface and the routing table: Activate, the
+	// system half of a reload, and Close, which can each run on their own goroutine.
+	// It guards maxMTU, active and the ipLinks once plumb has returned.
+	mu sync.Mutex
+	// active is set once Activate has configured the interface, and cleared by Close.
+	// A reload before then only updates what Activate is about to apply.
+	active bool
 
 	closeOnce sync.Once
 	closeErr  error
@@ -151,6 +162,7 @@ func tunUnitFromName(l *slog.Logger, name string) int {
 type ipLink struct {
 	muxFd int // -1 when the family is not plumbed
 	muxID int
+	index int // the interface index, which routing messages name the interface by
 }
 
 var notPlumbed = ipLink{muxFd: -1}
@@ -208,6 +220,13 @@ func (t *tun) plumb(want int) (err error) {
 		}
 	}
 
+	for _, v6 := range []bool{false, true} {
+		if link := t.link(v6); link.plumbed() {
+			if link.index, err = lifGetInt(v6, t.Device, unix.SIOCGLIFINDEX); err != nil {
+				return fmt.Errorf("could not read the %s interface index of %s: %w", familyName(v6), t.Device, err)
+			}
+		}
+	}
 	if t.mtuLimit, err = t.readMTULimit(); err != nil {
 		return err
 	}
@@ -398,9 +417,12 @@ func newPPA(fd int, want int) (int, error) {
 func (t *tun) Close() error {
 	t.closeOnce.Do(func() {
 		var errs []error
+		t.mu.Lock()
+		t.active = false
 		if err := t.unplumb(); err != nil {
 			errs = append(errs, err)
 		}
+		t.mu.Unlock()
 		if t.f != nil {
 			if err := t.f.Close(); err != nil {
 				errs = append(errs, fmt.Errorf("error closing tun file: %w", err))
@@ -481,6 +503,9 @@ func (t *tun) Activate() error {
 		return err
 	}
 
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
 	// One socket per family in use; the SIOC*LIF* ioctls act on the family it is of
 	socks := map[bool]int{}
 	defer func() {
@@ -528,7 +553,11 @@ func (t *tun) Activate() error {
 		}
 	}
 
-	return t.addRoutes(false, nil)
+	if err := t.addRoutes(false, nil); err != nil {
+		return err
+	}
+	t.active = true
+	return nil
 }
 
 // setMTU sets the MTU of the interface for every family it is plumbed for. Logical
@@ -565,20 +594,11 @@ func (t *tun) readMTULimit() (int, error) {
 		if !t.link(v6).plumbed() {
 			continue
 		}
-		sock, err := familySocket(v6)
-		if err != nil {
-			return 0, err
-		}
-		var lifr unix.Lifreq
-		err = lifr.SetName(t.Device)
-		if err == nil {
-			err = unix.IoctlLifreq(sock, unix.SIOCGLIFMTU, &lifr)
-		}
-		_ = unix.Close(sock)
+		mtu, err := lifGetInt(v6, t.Device, unix.SIOCGLIFMTU)
 		if err != nil {
 			return 0, fmt.Errorf("could not read the %s mtu of %s: %w", familyName(v6), t.Device, err)
 		}
-		if mtu := lifrInt(&lifr, 0); limit == 0 || mtu < limit {
+		if limit == 0 || mtu < limit {
 			limit = mtu
 		}
 	}
@@ -586,6 +606,25 @@ func (t *tun) readMTULimit() (int, error) {
 		return 0, fmt.Errorf("%s reports no usable mtu", t.Device)
 	}
 	return limit, nil
+}
+
+// lifGetInt runs a SIOCGLIF* ioctl that answers with an int at the start of lifr_lifru,
+// lifr_mtu or lifr_index, for the interface name in one family.
+func lifGetInt(v6 bool, name string, req int) (int, error) {
+	sock, err := familySocket(v6)
+	if err != nil {
+		return 0, err
+	}
+	defer unix.Close(sock)
+
+	var lifr unix.Lifreq
+	if err := lifr.SetName(name); err != nil {
+		return 0, err
+	}
+	if err := unix.IoctlLifreq(sock, req, &lifr); err != nil {
+		return 0, err
+	}
+	return lifrInt(&lifr, 0), nil
 }
 
 // link returns the stream of the interface for one address family.
@@ -765,6 +804,9 @@ func (t *tun) reload(c *config.C, initial bool, r *config.Reload) error {
 			t.l.Warn("route mtu is above the largest the tun driver allows, using that instead",
 				"route", route, "limit", t.mtuLimit)
 		}
+		if route.Metric != 0 {
+			t.l.Warn("route metrics are not supported on illumos, ignoring it", "route", route)
+		}
 		maxMTU = max(maxMTU, t.routeMTU(route))
 	}
 
@@ -772,8 +814,12 @@ func (t *tun) reload(c *config.C, initial bool, r *config.Reload) error {
 	oldRoutes := t.Routes.Swap(&routes)
 	t.routeTree.Store(routeTree)
 
-	if initial {
-		// Activate sets it on the interface
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	if initial || !t.active {
+		// Activate sets it on the interface, and installs the routes just stored. After
+		// Close there is no interface left to change.
 		t.maxMTU = maxMTU
 		return nil
 	}
@@ -914,13 +960,20 @@ func (t *tun) routeMTU(r Route) int {
 }
 
 // addRoute sends everything in prefix straight into the tun interface. local is one of
-// this host's own vpn addresses of the same family; it names the interface, so the route
-// is an interface route (RTF_GATEWAY clear), what route(8) calls -interface. mtu is the
-// route's MTU, 0 to leave it to the interface.
+// this host's own vpn addresses of the same family, so the route is an interface route
+// (RTF_GATEWAY clear), what route(8) calls -interface. mtu is the route's MTU, 0 to
+// leave it to the interface.
+//
+// RTM_ADD only reports EEXIST for an identical route, same prefix, gateway and
+// interface, which is one nebula added before, on this interface; RTM_CHANGE then sets
+// its MTU. A route another interface has for the prefix does not stop the add, and is
+// not what the change finds: RTM_CHANGE looks a route up by prefix alone, and the
+// RTA_IFP every message carries holds that lookup to this interface.
 func (t *tun) addRoute(prefix netip.Prefix, local netip.Addr, mtu int) error {
-	err := t.writeRouteMsg(buildRouteMsg(unix.RTM_ADD, t.seq.Add(1), prefix, local, mtu))
+	index := t.link(prefix.Addr().Is6()).index
+	err := t.writeRouteMsg(buildRouteMsg(unix.RTM_ADD, t.seq.Add(1), prefix, local, index, mtu))
 	if errors.Is(err, unix.EEXIST) {
-		err = t.writeRouteMsg(buildRouteMsg(unix.RTM_CHANGE, t.seq.Add(1), prefix, local, mtu))
+		err = t.writeRouteMsg(buildRouteMsg(unix.RTM_CHANGE, t.seq.Add(1), prefix, local, index, mtu))
 	}
 	if err != nil {
 		return fmt.Errorf("routing socket refused the route for %v: %w", prefix.Masked(), err)
@@ -928,9 +981,11 @@ func (t *tun) addRoute(prefix netip.Prefix, local netip.Addr, mtu int) error {
 	return nil
 }
 
-// delRoute removes a route addRoute installed. It returns unix.ESRCH if there was none.
+// delRoute removes a route addRoute installed, and nothing else: the gateway and the
+// interface have to match too. It returns unix.ESRCH if there was none.
 func (t *tun) delRoute(prefix netip.Prefix, local netip.Addr) error {
-	if err := t.writeRouteMsg(buildRouteMsg(unix.RTM_DELETE, t.seq.Add(1), prefix, local, 0)); err != nil {
+	index := t.link(prefix.Addr().Is6()).index
+	if err := t.writeRouteMsg(buildRouteMsg(unix.RTM_DELETE, t.seq.Add(1), prefix, local, index, 0)); err != nil {
 		return fmt.Errorf("routing socket refused to remove the route for %v: %w", prefix.Masked(), err)
 	}
 	return nil
@@ -950,14 +1005,15 @@ func (t *tun) writeRouteMsg(msg []byte) error {
 // buildRouteMsg lays out one routing socket message. illumos sockaddrs carry no length,
 // so each one is the size of its family's sockaddr, appended right after the header in
 // RTA_* bit order, as route(8) lays them out. A single address prefix becomes a host
-// route, which takes no netmask. mtu above 0 sets the route's MTU.
-func buildRouteMsg(typ uint8, seq int32, prefix netip.Prefix, local netip.Addr, mtu int) []byte {
+// route, which takes no netmask. index is the interface the route is on, mtu above 0
+// sets the route's MTU.
+func buildRouteMsg(typ uint8, seq int32, prefix netip.Prefix, local netip.Addr, index int, mtu int) []byte {
 	prefix = prefix.Masked()
 	hdr := unix.RtMsghdr{
 		Version: unix.RTM_VERSION,
 		Type:    typ,
 		Flags:   unix.RTF_UP | unix.RTF_STATIC,
-		Addrs:   unix.RTA_DST | unix.RTA_GATEWAY,
+		Addrs:   unix.RTA_DST | unix.RTA_GATEWAY | unix.RTA_IFP,
 		Pid:     int32(os.Getpid()),
 		Seq:     seq,
 	}
@@ -966,7 +1022,7 @@ func buildRouteMsg(typ uint8, seq int32, prefix netip.Prefix, local netip.Addr, 
 		hdr.Rmx.Mtu = uint32(mtu)
 	}
 
-	msg := make([]byte, unix.SizeofRtMsghdr, unix.SizeofRtMsghdr+3*unix.SizeofSockaddrInet6)
+	msg := make([]byte, unix.SizeofRtMsghdr, unix.SizeofRtMsghdr+3*unix.SizeofSockaddrInet6+unix.SizeofSockaddrDatalink)
 	msg = appendSockaddr(msg, prefix.Addr())
 	msg = appendSockaddr(msg, local)
 	if prefix.IsSingleIP() {
@@ -975,9 +1031,19 @@ func buildRouteMsg(typ uint8, seq int32, prefix netip.Prefix, local netip.Addr, 
 		hdr.Addrs |= unix.RTA_NETMASK
 		msg = appendSockaddr(msg, prefixToMask(prefix))
 	}
+	msg = appendSockaddrDl(msg, index)
 	hdr.Msglen = uint16(len(msg))
 	copy(msg, unsafe.Slice((*byte)(unsafe.Pointer(&hdr)), unix.SizeofRtMsghdr))
 	return msg
+}
+
+// appendSockaddrDl appends a sockaddr_dl that names an interface by index alone,
+// { family, index, type, nlen, alen, slen, data[244] }, which is all RTA_IFP reads.
+func appendSockaddrDl(b []byte, index int) []byte {
+	sa := make([]byte, unix.SizeofSockaddrDatalink)
+	binary.NativeEndian.PutUint16(sa[0:2], unix.AF_LINK)
+	binary.NativeEndian.PutUint16(sa[2:4], uint16(index))
+	return append(b, sa...)
 }
 
 // appendSockaddr appends a as a sockaddr_in or sockaddr_in6 with port, flow info and
