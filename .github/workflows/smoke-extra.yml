@@ -48,8 +48,22 @@ jobs:
         sudo chmod 666 /var/run/libvirt/libvirt-sock
         vagrant plugin install vagrant-libvirt
 
+    # libvirt >= 10.4 keeps its forward rules in its own nftables table, which
+    # can't override Docker's FORWARD DROP policy, so VM <-> container traffic
+    # is dropped unless allowed in DOCKER-USER.
+    - name: allow libvirt <-> docker forwarding
+      run: |
+        sudo iptables -I DOCKER-USER -i virbr+ -j ACCEPT
+        sudo iptables -I DOCKER-USER -o virbr+ -j ACCEPT
+
     - name: ${{ matrix.target }}
       run: make smoke-vagrant/${{ matrix.target }}
+
+    - name: dump firewall state
+      if: failure()
+      run: |
+        sudo iptables -S
+        sudo nft list ruleset
 
     timeout-minutes: 30
 
