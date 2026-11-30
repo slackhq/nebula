@@ -10,12 +10,32 @@ mkdir -p logs
 
 NETWORK="nebula-smoke"
 
+dump_runner_network() {
+    echo
+    echo " *** runner network state"
+    echo
+    ip -br addr
+    ip route
+    sudo iptables-save -c
+    sudo nft list ruleset
+    sudo pkill -f 'tcpdump -i any' && sleep 1
+    echo
+    echo " *** runner udp/4242 capture"
+    echo
+    cat logs/runner.4242.txt
+}
+
 cleanup() {
+    rc=$?
+    set +e
+    if [ "$rc" -ne 0 ]; then
+        dump_runner_network
+    fi
+
     echo
     echo " *** cleanup"
     echo
 
-    set +e
     if [ "$(jobs -r)" ]
     then
         docker kill lighthouse1 host2
@@ -62,6 +82,9 @@ docker run --name host2 --rm -v "$PWD/build/host2.yml:/nebula/host2.yml:ro" "$CO
 
 vagrant up
 vagrant ssh -c "cd /nebula && /nebula/$1-nebula -config host3.yml -test" -- -T
+
+# see where host3's underlay packets die on the runner if the test fails
+sudo tcpdump -i any -n -l -U udp port 4242 >logs/runner.4242.txt 2>&1 &
 
 docker run --name lighthouse1 --network "$NETWORK" --ip "$LIGHTHOUSE_IP" --device /dev/net/tun:/dev/net/tun --cap-add NET_ADMIN --rm "$CONTAINER" -config lighthouse1.yml 2>&1 | tee logs/lighthouse1 | sed -u 's/^/  [lighthouse1]  /' &
 sleep 1
