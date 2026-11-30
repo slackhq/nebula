@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- `listen.host` defaults to `::`, listening on both IPv4 and IPv6, except on OpenBSD, which has no dual stack sockets
+  and keeps `0.0.0.0`. Nodes on the default config now advertise, handshake and roam over their IPv6 underlay
+  addresses too. If `::` cannot be bound, for example because IPv6 is disabled, Nebula logs a warning and listens on
+  `0.0.0.0`. Set `listen.host: 0.0.0.0` to stay IPv4 only. (#2032)
+
 ## [1.12.0] - 2026-10-29
 
 This release introduces udp/tun offloading support that can be enabled for greater performance. This will be enabled by default in a future release. See the `listen.udp_offloads` and `tun.use_offloads` example config settings for more details.
