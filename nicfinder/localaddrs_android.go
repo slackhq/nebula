@@ -10,8 +10,8 @@ import (
 	"net/netip"
 	"os"
 
-	"github.com/DefinedNet/netlink"
-	"github.com/DefinedNet/netlink/nl"
+	"github.com/vishvananda/netlink"
+	"github.com/vishvananda/netlink/nl"
 	"golang.org/x/sys/unix"
 )
 
