@@ -49,9 +49,12 @@ trap cleanup EXIT
 # Create a dedicated smoke network with an explicit subnet (required for --ip
 # below). Probe a short list of candidates so a locally-used range doesn't
 # fail the whole test — we only need one to be free.
+# host3 reaches the containers from the libvirt bridge, so turn off Docker's
+# direct-access protection (a raw PREROUTING drop for container IPs arriving
+# on any other interface).
 docker network rm "$NETWORK" >/dev/null 2>&1 || true
 for candidate in 172.30.0.0/24 172.31.0.0/24 10.98.0.0/24 10.99.0.0/24 192.168.230.0/24; do
-    if docker network create --subnet "$candidate" "$NETWORK" >/dev/null 2>&1; then
+    if docker network create --subnet "$candidate" -o com.docker.network.bridge.gateway_mode_ipv4=nat-unprotected "$NETWORK" >/dev/null 2>&1; then
         break
     fi
 done
