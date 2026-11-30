@@ -22,12 +22,17 @@
         svcadm refresh nebula
 
     Nebula runs as root, which it needs to open /dev/tun (mode 0600). Beyond
-    the basic set it only uses sys_ip_config, for the interface and routes,
-    and net_privaddr if listen.port is below 1024; in a zone it needs an
+    the basic set it only uses net_rawaccess, to push the ip module onto the
+    tun stream, sys_ip_config, for the interface and routes, and
+    net_privaddr if listen.port is below 1024; in a zone it needs an
     exclusive IP stack for sys_ip_config. The credentials are on the start
     method, so its privileges can be narrowed to those:
-        svccfg -s nebula 'setprop start/privileges = astring: "basic,!proc_info,!proc_session,!file_link_any,sys_ip_config"'
+        svccfg -s nebula 'setprop start/privileges = astring: "basic,!proc_info,!proc_session,!file_link_any,net_rawaccess,sys_ip_config"'
         svcadm refresh nebula
+        svcadm restart nebula
+    With local_api.control.group set, nebula also has to be in that group to
+    hand the control socket to it without file_chown:
+        svccfg -s nebula 'setprop start/supp_groups = astring: <group>'
     If nebula then fails to start, running it under ppriv -D logs every
     privilege check that fails:
         svccfg -s nebula 'setprop start/exec = astring: "/usr/bin/ppriv -D -e /usr/local/bin/nebula -config %{config/file}"'
