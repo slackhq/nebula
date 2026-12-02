@@ -157,11 +157,11 @@ func TestLifreqAccessors(t *testing.T) {
 	assert.Equal(t, uint64(unix.IFF_UP|unix.IFF_IPV6), lifrFlags(&l))
 
 	l = unix.Lifreq{}
-	setLifrInt(&l, 0, 1300)
+	setLifrInt(&l, 1300)
 	assert.Equal(t, int32(1300), *(*int32)(unsafe.Pointer(&l.Lifru[0])))
-	*(*int32)(unsafe.Pointer(&l.Lifru[4])) = -1
-	assert.Equal(t, 1300, lifrInt(&l, 0))
-	assert.Equal(t, -1, lifrInt(&l, 1))
+	assert.Equal(t, 1300, lifrInt(&l))
+	*(*int32)(unsafe.Pointer(&l.Lifru[0])) = -1
+	assert.Equal(t, -1, lifrInt(&l), "an int, not a uint")
 
 	l = unix.Lifreq{}
 	setLifrPPA(&l, 7)

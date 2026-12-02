@@ -17,7 +17,7 @@ package overlay
 //     lasts as long as the mux fd, which nebula keeps open, so the kernel unplumbs the
 //     interface whenever nebula exits, a kill -9 or a crash included. ifconfig(8), which
 //     exits right after plumbing, uses a persistent I_PLINK instead
-//  4. on Close, I_UNLINK the mux ids and close the mux fds, which unplumbs the interface
+//  4. on Close, close the mux fds, which unplumbs the interface
 //
 // In tun mode the driver hands over bare IP packets of both families, one per STREAMS
 // message, without the 4 byte address family header the BSDs use, so packets are moved
@@ -77,7 +77,7 @@ type tun struct {
 	vpnNetworks []netip.Prefix
 	MTU         int // tun.mtu, the MTU of routes that do not set one
 	maxMTU      int // the interface MTU: the largest of MTU and every route MTU
-	mtuLimit    int // the largest MTU the driver allows the interface, see readMTULimit
+	mtuLimit    int // the largest MTU the driver allows the interface, read in plumb
 	Routes      atomic.Pointer[[]Route]
 	routeTree   atomic.Pointer[bart.Table[routing.Gateways]]
 	l           *slog.Logger
@@ -145,25 +145,20 @@ func newTun(c *config.C, l *slog.Logger, vpnNetworks []netip.Prefix, _ bool) (*t
 // tunUnitFromName returns the unit tun.dev asks for, or -1 for the first free one when
 // the name is not one the driver can give out.
 func tunUnitFromName(l *slog.Logger, name string) int {
-	m := illumosTunNameRE.FindStringSubmatch(name)
-	if m == nil {
-		l.Warn("interface name must be tun0 to tun19 on illumos, using the first free unit", "name", name)
-		return -1
+	if m := illumosTunNameRE.FindStringSubmatch(name); m != nil {
+		if unit, err := strconv.Atoi(m[1]); err == nil && unit < illumosTunUnits {
+			return unit
+		}
 	}
-	unit, err := strconv.Atoi(m[1])
-	if err != nil || unit >= illumosTunUnits {
-		l.Warn("interface name must be tun0 to tun19 on illumos, using the first free unit", "name", name)
-		return -1
-	}
-	return unit
+	l.Warn("interface name must be tun0 to tun19 on illumos, using the first free unit", "name", name)
+	return -1
 }
 
 // ipLink is one address family's stream of the interface, linked under that family's IP mux.
 // The zero value is not "not plumbed": muxFd 0 is a real descriptor, so every ipLink
 // that is not linked is made as notPlumbed.
 type ipLink struct {
-	muxFd int // -1 when the family is not plumbed
-	muxID int
+	muxFd int // -1 when the family is not plumbed; closing it unplumbs the family
 	index int // the interface index, which routing messages name the interface by
 }
 
@@ -199,13 +194,6 @@ func (t *tun) plumb(want int) (err error) {
 	}
 	t.Device = fmt.Sprintf("tun%d", ppa)
 
-	// In both families, whichever this config uses, so nothing of an old interface lingers
-	for _, f := range []struct{ muxDev, family string }{{illumosIPMux, "IPv4"}, {illumosIP6Mux, "IPv6"}} {
-		if err = removeStaleIf(t.l, f.muxDev, t.Device, f.family); err != nil {
-			return err
-		}
-	}
-
 	var want4, want6 bool
 	for _, n := range t.vpnNetworks {
 		want4 = want4 || n.Addr().Is4()
@@ -222,15 +210,28 @@ func (t *tun) plumb(want int) (err error) {
 		}
 	}
 
+	// Routing messages name the interface by index. The MTU of a freshly plumbed interface
+	// is the largest it can be given: IP takes it from the driver's dl_max_sdu, which
+	// tuntap fixes at 1500, and refuses a larger MTU with EINVAL.
 	for _, v6 := range []bool{false, true} {
-		if link := t.link(v6); link.plumbed() {
-			if link.index, err = lifGetInt(v6, t.Device, unix.SIOCGLIFINDEX); err != nil {
-				return fmt.Errorf("could not read the %s interface index of %s: %w", familyName(v6), t.Device, err)
-			}
+		link := t.link(v6)
+		if !link.plumbed() {
+			continue
+		}
+		var lifr *unix.Lifreq
+		if lifr, err = lifIoctl(v6, t.Device, unix.SIOCGLIFINDEX, nil); err != nil {
+			return fmt.Errorf("could not read the %s interface index of %s: %w", familyName(v6), t.Device, err)
+		}
+		link.index = lifrInt(lifr)
+		if lifr, err = lifIoctl(v6, t.Device, unix.SIOCGLIFMTU, nil); err != nil {
+			return fmt.Errorf("could not read the %s mtu of %s: %w", familyName(v6), t.Device, err)
+		}
+		if mtu := lifrInt(lifr); t.mtuLimit == 0 || mtu < t.mtuLimit {
+			t.mtuLimit = mtu
 		}
 	}
-	if t.mtuLimit, err = t.readMTULimit(); err != nil {
-		return err
+	if t.mtuLimit <= 0 {
+		return fmt.Errorf("%s reports no usable mtu", t.Device)
 	}
 
 	// Non blocking, so the fd goes through the runtime poller (event ports) and
@@ -276,7 +277,7 @@ func plumbFamily(name string, ppa int, v6 bool) (_ ipLink, err error) {
 	if !v6 {
 		// IPv4 is what IF_UNITSEL selects; OpenVPN plumbs its tun interfaces this way.
 		if err = unix.IoctlSetPointerInt(ifFd, unix.IF_UNITSEL, ppa); err != nil {
-			return notPlumbed, fmt.Errorf("could not select unit %d: %w", ppa, err)
+			return notPlumbed, nameErr(name, family, err)
 		}
 	} else {
 		// IPv6 has to be named explicitly, the way ifconfig(8) plumbs any interface:
@@ -295,7 +296,7 @@ func plumbFamily(name string, ppa int, v6 bool) (_ ipLink, err error) {
 		setLifrPPA(&lifr, ppa)
 		setLifrFlags(&lifr, flags)
 		if err = unix.IoctlLifreq(ifFd, unix.SIOCSLIFNAME, &lifr); err != nil {
-			return notPlumbed, fmt.Errorf("could not name %s for IPv6: %w", name, err)
+			return notPlumbed, nameErr(name, family, err)
 		}
 	}
 
@@ -310,80 +311,40 @@ func plumbFamily(name string, ppa int, v6 bool) (_ ipLink, err error) {
 		return notPlumbed, fmt.Errorf("could not link %s into %s: %w", name, family, err)
 	}
 
-	setLifrInt(&lifr, 0, muxID) // lifr_ip_muxid
+	setLifrInt(&lifr, muxID) // lifr_ip_muxid
 	if err = unix.IoctlLifreq(muxFd, unix.SIOCSLIFMUXID, &lifr); err != nil {
 		// Closing muxFd on the way out undoes the link
 		return notPlumbed, fmt.Errorf("could not set the %s mux id of %s: %w", family, name, err)
 	}
 
-	return ipLink{muxFd: muxFd, muxID: muxID}, nil
+	return ipLink{muxFd: muxFd}, nil
 }
 
-// removeStaleIf unplumbs an interface called name that is left over in one family, and
-// that keeps the unit from being named again. nebula's own links go away with the
-// process, but a persistent link does not: one made by `ifconfig tunN plumb`, or by a
-// nebula from before it switched to I_LINK that died without running Close. The caller
-// has just been given this unit by the tun driver, so nothing holds it there anymore:
-// whatever still carries its name is stale. This is what ifconfig(8) unplumb does.
-func removeStaleIf(l *slog.Logger, muxDev, name, family string) error {
-	muxFd, err := unix.Open(muxDev, unix.O_RDWR|unix.O_CLOEXEC, 0)
-	if err != nil {
-		return fmt.Errorf("could not open %s: %w", muxDev, err)
+// nameErr explains a failure to name the stream tunN. nebula's own interfaces go away
+// with the process, so one that is already there was plumbed persistently by something
+// else, `ifconfig tunN plumb` or a nebula from before it used I_LINK, while the tun
+// driver had this unit free.
+func nameErr(name, family string, err error) error {
+	if !errors.Is(err, unix.EEXIST) {
+		return fmt.Errorf("could not name %s for %s: %w", name, family, err)
 	}
-	defer unix.Close(muxFd)
-
-	var lifr unix.Lifreq
-	if err := lifr.SetName(name); err != nil {
-		return err
+	cmd := "ifconfig " + name + " unplumb"
+	if family == "IPv6" {
+		cmd = "ifconfig " + name + " inet6 unplumb"
 	}
-	err = unix.IoctlLifreq(muxFd, unix.SIOCGLIFMUXID, &lifr)
-	if errors.Is(err, unix.ENXIO) {
-		return nil // nothing left over, the usual case
-	}
-	if err != nil {
-		return fmt.Errorf("could not check for a stale %s %s interface: %w", family, name, err)
-	}
-
-	// lif_muxid[0] is the ip stream, lif_muxid[1] an arp stream, if there is one
-	ipMuxID, arpMuxID := lifrInt(&lifr, 0), lifrInt(&lifr, 1)
-	l.Warn("removing a stale interface, left by ifconfig or an older nebula that did not shut down cleanly",
-		"interface", name, "family", family)
-	// Failing here stops nebula rather than moving on to another unit: the driver has
-	// only illumosTunUnits of them, and every start would strand one more.
-	fail := func(err error) error {
-		cmd := "ifconfig " + name + " unplumb"
-		if family == "IPv6" {
-			cmd = "ifconfig " + name + " inet6 unplumb"
-		}
-		return fmt.Errorf("could not remove the stale %s %s interface, remove it with `%s`: %w", family, name, cmd, err)
-	}
-	if arpMuxID > 0 {
-		if _, err := unix.IoctlSetIntRetInt(muxFd, unix.I_PUNLINK, arpMuxID); err != nil {
-			return fail(err)
-		}
-	}
-	if _, err := unix.IoctlSetIntRetInt(muxFd, unix.I_PUNLINK, ipMuxID); err != nil {
-		return fail(err)
-	}
-	return nil
+	return fmt.Errorf("an %s interface %s is left over from before, remove it with `%s`: %w", family, name, cmd, err)
 }
 
-// unplumb removes the interface from every family it was linked into. Logical
-// interfaces, addresses and the routes through the interface go with it. Closing the
-// mux fd alone would do the same; the explicit unlink is there to report a failure.
-func (t *tun) unplumb() error {
-	var errs []error
+// unplumb removes the interface from every family it was linked into by closing the mux
+// fds; the kernel unlinks the streams on them. Logical interfaces, addresses and the
+// routes through the interface go with it.
+func (t *tun) unplumb() {
 	for _, link := range []*ipLink{&t.ip6, &t.ip4} {
-		if !link.plumbed() {
-			continue
+		if link.plumbed() {
+			_ = unix.Close(link.muxFd)
+			link.muxFd = -1
 		}
-		if _, err := unix.IoctlSetIntRetInt(link.muxFd, unix.I_UNLINK, link.muxID); err != nil {
-			errs = append(errs, fmt.Errorf("could not unplumb %s: %w", t.Device, err))
-		}
-		_ = unix.Close(link.muxFd)
-		link.muxFd = -1
 	}
-	return errors.Join(errs...)
 }
 
 // newPPA asks the tun driver for unit want, or for the first free unit when want is -1.
@@ -416,19 +377,15 @@ func newPPA(fd int, want int) (int, error) {
 
 func (t *tun) Close() error {
 	t.closeOnce.Do(func() {
-		var errs []error
 		t.mu.Lock()
 		t.active = false
-		if err := t.unplumb(); err != nil {
-			errs = append(errs, err)
-		}
+		t.unplumb()
 		t.mu.Unlock()
 		if t.f != nil {
 			if err := t.f.Close(); err != nil {
-				errs = append(errs, fmt.Errorf("error closing tun file: %w", err))
+				t.closeErr = fmt.Errorf("error closing tun file: %w", err)
 			}
 		}
-		t.closeErr = errors.Join(errs...)
 	})
 	return t.closeErr
 }
@@ -506,36 +463,23 @@ func (t *tun) Activate() error {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
-	// One socket per family in use; the SIOC*LIF* ioctls act on the family it is of
-	socks := map[bool]int{}
-	defer func() {
-		for _, sock := range socks {
-			_ = unix.Close(sock)
-		}
-	}()
-
+	seen := map[bool]bool{}
 	for _, cidr := range t.vpnNetworks {
 		v6 := cidr.Addr().Is6()
-		sock, seen := socks[v6]
-		if !seen {
-			var err error
-			if sock, err = familySocket(v6); err != nil {
-				return err
-			}
-			socks[v6] = sock
-		}
 
 		// The first network of a family goes on the interface itself, every further one
 		// gets a logical interface of its own.
 		name := t.Device
-		if seen {
-			var err error
-			if name, err = addLogicalIf(sock, t.Device); err != nil {
+		if seen[v6] {
+			lifr, err := lifIoctl(v6, t.Device, unix.SIOCLIFADDIF, nil)
+			if err != nil {
 				return fmt.Errorf("failed to add a logical interface for %v: %w", cidr, err)
 			}
+			name = lifrName(lifr)
 		}
+		seen[v6] = true
 
-		if err := configureIf(sock, name, cidr); err != nil {
+		if err := configureIf(name, cidr); err != nil {
 			return fmt.Errorf("failed to configure %s for %v: %w", name, cidr, err)
 		}
 
@@ -567,64 +511,38 @@ func (t *tun) setMTU(mtu int) error {
 		if !t.link(v6).plumbed() {
 			continue
 		}
-		sock, err := familySocket(v6)
-		if err != nil {
-			return err
-		}
-		var lifr unix.Lifreq
-		err = lifr.SetName(t.Device)
-		if err == nil {
-			setLifrInt(&lifr, 0, mtu) // lifr_mtu
-			err = unix.IoctlLifreq(sock, unix.SIOCSLIFMTU, &lifr)
-		}
-		_ = unix.Close(sock)
-		if err != nil {
+		if _, err := lifIoctl(v6, t.Device, unix.SIOCSLIFMTU, func(l *unix.Lifreq) { setLifrInt(l, mtu) }); err != nil {
 			return fmt.Errorf("could not set the %s mtu of %s to %d: %w", familyName(v6), t.Device, mtu, err)
 		}
 	}
 	return nil
 }
 
-// readMTULimit returns the largest MTU the interface can be given. A freshly plumbed
-// interface starts out at it: IP takes it from the driver's dl_max_sdu, which tuntap
-// fixes at 1500, and refuses a larger MTU with EINVAL. Both families get the same.
-func (t *tun) readMTULimit() (int, error) {
-	limit := 0
-	for _, v6 := range []bool{false, true} {
-		if !t.link(v6).plumbed() {
-			continue
-		}
-		mtu, err := lifGetInt(v6, t.Device, unix.SIOCGLIFMTU)
-		if err != nil {
-			return 0, fmt.Errorf("could not read the %s mtu of %s: %w", familyName(v6), t.Device, err)
-		}
-		if limit == 0 || mtu < limit {
-			limit = mtu
-		}
+// lifIoctl runs one SIOC*LIF* ioctl for the interface name in one family, through a
+// socket of that family, and returns the request as the kernel left it. set fills in
+// the request before it goes out.
+func lifIoctl(v6 bool, name string, req int, set func(*unix.Lifreq)) (*unix.Lifreq, error) {
+	af := unix.AF_INET
+	if v6 {
+		af = unix.AF_INET6
 	}
-	if limit <= 0 {
-		return 0, fmt.Errorf("%s reports no usable mtu", t.Device)
-	}
-	return limit, nil
-}
-
-// lifGetInt runs a SIOCGLIF* ioctl that answers with an int at the start of lifr_lifru,
-// lifr_mtu or lifr_index, for the interface name in one family.
-func lifGetInt(v6 bool, name string, req int) (int, error) {
-	sock, err := familySocket(v6)
+	sock, err := unix.Socket(af, unix.SOCK_DGRAM|unix.SOCK_CLOEXEC, 0)
 	if err != nil {
-		return 0, err
+		return nil, fmt.Errorf("could not open an %s socket: %w", familyName(v6), err)
 	}
 	defer unix.Close(sock)
 
 	var lifr unix.Lifreq
 	if err := lifr.SetName(name); err != nil {
-		return 0, err
+		return nil, err
+	}
+	if set != nil {
+		set(&lifr)
 	}
 	if err := unix.IoctlLifreq(sock, req, &lifr); err != nil {
-		return 0, err
+		return nil, err
 	}
-	return lifrInt(&lifr, 0), nil
+	return &lifr, nil
 }
 
 // link returns the stream of the interface for one address family.
@@ -642,68 +560,34 @@ func familyName(v6 bool) string {
 	return "IPv4"
 }
 
-// familySocket opens the datagram socket the SIOC*LIF* ioctls of a family go through.
-func familySocket(v6 bool) (int, error) {
-	af := unix.AF_INET
-	if v6 {
-		af = unix.AF_INET6
-	}
-	sock, err := unix.Socket(af, unix.SOCK_DGRAM|unix.SOCK_CLOEXEC, 0)
-	if err != nil {
-		return -1, fmt.Errorf("could not open an %s socket: %w", familyName(v6), err)
-	}
-	return sock, nil
-}
-
 // configureIf gives the (possibly logical) interface name the address of cidr, as a point
 // to point link whose far end is this host itself, and brings it up; addRoute then sends
 // the whole network through it. This is the "topology subnet" setup OpenVPN uses.
-func configureIf(sock int, name string, cidr netip.Prefix) error {
-	steps := []struct {
+func configureIf(name string, cidr netip.Prefix) error {
+	v6 := cidr.Addr().Is6()
+	for _, step := range []struct {
 		what string
 		req  int
-		set  func(*unix.Lifreq)
+		addr netip.Addr
 	}{
-		{"address", unix.SIOCSLIFADDR, func(l *unix.Lifreq) { setLifrAddr(l, cidr.Addr()) }},
-		{"destination", unix.SIOCSLIFDSTADDR, func(l *unix.Lifreq) { setLifrAddr(l, cidr.Addr()) }},
-		{"netmask", unix.SIOCSLIFNETMASK, func(l *unix.Lifreq) { setLifrAddr(l, prefixToMask(cidr)) }},
-	}
-
-	for _, step := range steps {
-		var lifr unix.Lifreq
-		if err := lifr.SetName(name); err != nil {
-			return err
-		}
-		step.set(&lifr)
-		if err := unix.IoctlLifreq(sock, step.req, &lifr); err != nil {
+		{"address", unix.SIOCSLIFADDR, cidr.Addr()},
+		{"destination", unix.SIOCSLIFDSTADDR, cidr.Addr()},
+		{"netmask", unix.SIOCSLIFNETMASK, prefixToMask(cidr)},
+	} {
+		if _, err := lifIoctl(v6, name, step.req, func(l *unix.Lifreq) { setLifrAddr(l, step.addr) }); err != nil {
 			return fmt.Errorf("could not set the %s: %w", step.what, err)
 		}
 	}
 
-	var lifr unix.Lifreq
-	if err := lifr.SetName(name); err != nil {
-		return err
-	}
-	if err := unix.IoctlLifreq(sock, unix.SIOCGLIFFLAGS, &lifr); err != nil {
+	lifr, err := lifIoctl(v6, name, unix.SIOCGLIFFLAGS, nil)
+	if err != nil {
 		return fmt.Errorf("could not read the flags: %w", err)
 	}
-	setLifrFlags(&lifr, lifrFlags(&lifr)|unix.IFF_UP)
-	if err := unix.IoctlLifreq(sock, unix.SIOCSLIFFLAGS, &lifr); err != nil {
+	up := lifrFlags(lifr) | unix.IFF_UP
+	if _, err := lifIoctl(v6, name, unix.SIOCSLIFFLAGS, func(l *unix.Lifreq) { setLifrFlags(l, up) }); err != nil {
 		return fmt.Errorf("could not bring it up: %w", err)
 	}
 	return nil
-}
-
-// addLogicalIf adds the next free logical interface to dev and returns its name, tunN:k.
-func addLogicalIf(sock int, dev string) (string, error) {
-	var lifr unix.Lifreq
-	if err := lifr.SetName(dev); err != nil {
-		return "", err
-	}
-	if err := unix.IoctlLifreq(sock, unix.SIOCLIFADDIF, &lifr); err != nil {
-		return "", err
-	}
-	return lifrName(&lifr), nil
 }
 
 func lifrName(l *unix.Lifreq) string {
@@ -726,15 +610,11 @@ func lifrFlags(l *unix.Lifreq) uint64 { return binary.NativeEndian.Uint64(l.Lifr
 
 func setLifrFlags(l *unix.Lifreq, f uint64) { binary.NativeEndian.PutUint64(l.Lifru[0:8], f) }
 
-// lifrInt reads the i-th int of lifr_lifru: lifr_mtu and lifr_index are the first,
-// lif_muxid[0] and lif_muxid[1] the first two.
-func lifrInt(l *unix.Lifreq, i int) int {
-	return int(int32(binary.NativeEndian.Uint32(l.Lifru[4*i : 4*i+4])))
-}
+// lifrInt reads the int at the start of lifr_lifru: lifr_mtu, lifr_index or
+// lif_muxid[0], the ip mux id.
+func lifrInt(l *unix.Lifreq) int { return int(int32(binary.NativeEndian.Uint32(l.Lifru[0:4]))) }
 
-func setLifrInt(l *unix.Lifreq, i int, v int) {
-	binary.NativeEndian.PutUint32(l.Lifru[4*i:4*i+4], uint32(int32(v)))
-}
+func setLifrInt(l *unix.Lifreq, v int) { binary.NativeEndian.PutUint32(l.Lifru[0:4], uint32(int32(v))) }
 
 // setLifrPPA writes lifr_ppa, a uint_t in lifr_lifru1.
 func setLifrPPA(l *unix.Lifreq, ppa int) { binary.NativeEndian.PutUint32(l.Lifru1[0:4], uint32(ppa)) }
@@ -836,10 +716,7 @@ func (t *tun) reload(c *config.C, initial bool, r *config.Reload) error {
 	}()
 
 	// Remove first, if the system removes a wanted route hopefully it will be re-added next
-	if err := t.removeRoutes(findRemovedRoutes(routes, *oldRoutes), r); err != nil {
-		util.LogWithContextIfNeeded("Failed to remove routes", err, t.l)
-		r.Failed()
-	}
+	t.removeRoutes(findRemovedRoutes(routes, *oldRoutes), r)
 
 	// Ensure any routes we actually want are installed
 	if err := t.addRoutes(true, r); err != nil {
@@ -898,7 +775,7 @@ func (t *tun) addRoutes(logErrors bool, rl *config.Reload) error {
 	return nil
 }
 
-func (t *tun) removeRoutes(routes []Route, rl *config.Reload) error {
+func (t *tun) removeRoutes(routes []Route, rl *config.Reload) {
 	for _, r := range routes {
 		if !r.Install {
 			// addRoutes never installs these
@@ -926,7 +803,6 @@ func (t *tun) removeRoutes(routes []Route, rl *config.Reload) error {
 			t.l.Info("Removed route", "route", r)
 		}
 	}
-	return nil
 }
 
 func (t *tun) reloadMTU(mtu int, r *config.Reload) {
