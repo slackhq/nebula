@@ -5,17 +5,19 @@ package overlay
 // illumos tun support, on top of the STREAMS based tuntap driver (/dev/tun), which
 // OmniOS, OpenIndiana and SmartOS ship or package.
 //
-// Plumbing follows what ifconfig(8), OpenVPN and the Joyent wireguard-go port do:
+// Plumbing follows what ifconfig(8), OpenVPN, tinc and the illumos wireguard-go port do:
 //
 //  1. open /dev/tun and ask it for a PPA (unit number) with I_STR/TUNNEWPPA;
 //     this fd is the one packets are read from and written to
 //  2. for each address family in use, open /dev/tun again, push the "ip" module onto
 //     it and name it tunN for that family (IF_UNITSEL for IPv4, SIOCSLIFNAME with
 //     IFF_IPV6 for IPv6)
-//  3. I_PLINK that stream under an IP mux of the family (/dev/udp, /dev/udp6) and record
-//     the mux id on the interface with SIOCSLIFMUXID; the link is persistent, so the
-//     stream's own fd is closed
-//  4. on Close, I_PUNLINK the mux ids, which unplumbs the interface
+//  3. I_LINK that stream under an IP mux of the family (/dev/udp, /dev/udp6) and record
+//     the mux id on the interface with SIOCSLIFMUXID. The link is not persistent: it
+//     lasts as long as the mux fd, which nebula keeps open, so the kernel unplumbs the
+//     interface whenever nebula exits, a kill -9 or a crash included. ifconfig(8), which
+//     exits right after plumbing, uses a persistent I_PLINK instead
+//  4. on Close, I_UNLINK the mux ids and close the mux fds, which unplumbs the interface
 //
 // In tun mode the driver hands over bare IP packets of both families, one per STREAMS
 // message, without the 4 byte address family header the BSDs use, so packets are moved
@@ -264,7 +266,7 @@ func plumbFamily(name string, ppa int, v6 bool) (_ ipLink, err error) {
 	if err != nil {
 		return notPlumbed, fmt.Errorf("could not open %s for %s: %w", illumosTunDev, family, err)
 	}
-	// The I_PLINK below is persistent, it survives closing this fd
+	// Once linked the stream belongs to the mux, closing this fd does not undo the link
 	defer unix.Close(ifFd)
 
 	if err = unix.IoctlSetString(ifFd, unix.I_PUSH, "ip"); err != nil {
@@ -302,30 +304,27 @@ func plumbFamily(name string, ppa int, v6 bool) (_ ipLink, err error) {
 		return notPlumbed, err
 	}
 
-	muxID, err := unix.IoctlSetIntRetInt(muxFd, unix.I_PLINK, ifFd)
+	// Not I_PLINK: the link has to go away with muxFd, see the top of this file
+	muxID, err := unix.IoctlSetIntRetInt(muxFd, unix.I_LINK, ifFd)
 	if err != nil {
 		return notPlumbed, fmt.Errorf("could not link %s into %s: %w", name, family, err)
 	}
 
 	setLifrInt(&lifr, 0, muxID) // lifr_ip_muxid
 	if err = unix.IoctlLifreq(muxFd, unix.SIOCSLIFMUXID, &lifr); err != nil {
-		err = fmt.Errorf("could not set the %s mux id of %s: %w", family, name, err)
-		if _, unlinkErr := unix.IoctlSetIntRetInt(muxFd, unix.I_PUNLINK, muxID); unlinkErr != nil {
-			// The link outlives this process; the next start removes it as stale
-			err = errors.Join(err, fmt.Errorf("could not undo the link, %s stays behind until nebula starts again: %w", name, unlinkErr))
-		}
-		return notPlumbed, err
+		// Closing muxFd on the way out undoes the link
+		return notPlumbed, fmt.Errorf("could not set the %s mux id of %s: %w", family, name, err)
 	}
 
 	return ipLink{muxFd: muxFd, muxID: muxID}, nil
 }
 
-// removeStaleIf unplumbs an interface called name that is left over in one family. The
-// links made by plumbFamily outlive the process that made them, so a nebula that dies
-// without running Close (kill -9, a crash) leaves its interface behind, and the unit
-// can't be named again. The caller has just been given this unit by the tun driver, so
-// nothing holds it there anymore: whatever still carries its name is stale. This is
-// what ifconfig(8) unplumb does.
+// removeStaleIf unplumbs an interface called name that is left over in one family, and
+// that keeps the unit from being named again. nebula's own links go away with the
+// process, but a persistent link does not: one made by `ifconfig tunN plumb`, or by a
+// nebula from before it switched to I_LINK that died without running Close. The caller
+// has just been given this unit by the tun driver, so nothing holds it there anymore:
+// whatever still carries its name is stale. This is what ifconfig(8) unplumb does.
 func removeStaleIf(l *slog.Logger, muxDev, name, family string) error {
 	muxFd, err := unix.Open(muxDev, unix.O_RDWR|unix.O_CLOEXEC, 0)
 	if err != nil {
@@ -347,7 +346,7 @@ func removeStaleIf(l *slog.Logger, muxDev, name, family string) error {
 
 	// lif_muxid[0] is the ip stream, lif_muxid[1] an arp stream, if there is one
 	ipMuxID, arpMuxID := lifrInt(&lifr, 0), lifrInt(&lifr, 1)
-	l.Warn("removing a stale interface, probably left by a nebula that did not shut down cleanly",
+	l.Warn("removing a stale interface, left by ifconfig or an older nebula that did not shut down cleanly",
 		"interface", name, "family", family)
 	// Failing here stops nebula rather than moving on to another unit: the driver has
 	// only illumosTunUnits of them, and every start would strand one more.
@@ -370,14 +369,15 @@ func removeStaleIf(l *slog.Logger, muxDev, name, family string) error {
 }
 
 // unplumb removes the interface from every family it was linked into. Logical
-// interfaces, addresses and the routes through the interface go with it.
+// interfaces, addresses and the routes through the interface go with it. Closing the
+// mux fd alone would do the same; the explicit unlink is there to report a failure.
 func (t *tun) unplumb() error {
 	var errs []error
 	for _, link := range []*ipLink{&t.ip6, &t.ip4} {
 		if !link.plumbed() {
 			continue
 		}
-		if _, err := unix.IoctlSetIntRetInt(link.muxFd, unix.I_PUNLINK, link.muxID); err != nil {
+		if _, err := unix.IoctlSetIntRetInt(link.muxFd, unix.I_UNLINK, link.muxID); err != nil {
 			errs = append(errs, fmt.Errorf("could not unplumb %s: %w", t.Device, err))
 		}
 		_ = unix.Close(link.muxFd)
