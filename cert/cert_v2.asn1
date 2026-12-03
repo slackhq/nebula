@@ -10,7 +10,13 @@ Curve ::= ENUMERATED {
     -- Hybrid curves: a host's publicKey holds a DH key and a KEM encapsulation key,
     -- a CA's an RFC 10073 composite ML-DSA key, and its signature a composite signature.
     -- The fingerprint, and so the issuer, is SHA-512 rather than SHA-256.
+    -- Hosts: X25519MLKEM768 of draft-ietf-tls-ecdhe-mlkem, publicKey is the
+    -- ML-KEM-768 encapsulation key (1184) || X25519 key (32).
+    -- CAs: id-MLDSA65-Ed25519-SHA512 of RFC 10073, with an empty ctx,
+    -- publicKey is the ML-DSA-65 key (1952) || Ed25519 key (32), and signature is
+    -- the ML-DSA-65 signature (3309) || Ed25519 signature (64).
     ed25519-mlkem768-mldsa65 (6),
+    -- Defined but not yet supported: P-384 ECDH with ML-KEM-1024, ML-DSA-87 with ECDSA P-384.
     p384-mlkem1024-mldsa87 (7)
 }
 

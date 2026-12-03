@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Post-quantum hybrid handshakes, `ix_hybrid`, on a new certificate curve, `Ed25519_MLKEM768_MLDSA65`: X25519 and
+  ML-KEM-768 for host keys (X25519MLKEM768), the composite of ML-DSA-65 and Ed25519 (`id-MLDSA65-Ed25519-SHA512`,
+  RFC 10073) for CA signatures, and SHA-512 for the handshake hash and the certificates' fingerprints. Version 2
+  certificates only. Like any curve it is the node's only one: a node on it makes hybrid handshakes and nothing else,
+  and can not reach classical nodes. `nebula-cert ca`, `keygen` and `sign -curve Ed25519-MLKEM768-MLDSA65` make the
+  CAs, keys and certificates. The curve enum also reserves values for future classical curves and defines
+  `P384_MLKEM1024_MLDSA87`, which this version does not support yet. See `docs/pq-handshake.md`.
+
+### Changed
+
+- `pki.blocklist` accepts SHA-512 fingerprints, the length hybrid certificates have, as well as SHA-256 ones.
+
 ### Removed
 
 - Removed the deprecated boringcrypto builds (`make bin-boringcrypto`, `make release-boringcrypto`). Use the native
