@@ -2,6 +2,7 @@ package handshake
 
 import (
 	"bytes"
+	"encoding/binary"
 	"fmt"
 	"slices"
 	"time"
@@ -218,6 +219,14 @@ func (m *Machine) ProcessPacket(out, packet []byte) ([]byte, *Result, error) {
 	if m.result.Initiator && m.hs.MessageIndex() == 0 {
 		m.failed = true
 		return nil, nil, ErrInitiateNotCalled
+	}
+	// A handshake message's counter is its number in the pattern, 1 for msg1 and so on, and the one this Machine
+	// reads next is the one after the last it read or wrote. Anything else names some other step, such as msg1
+	// replayed at an initiator's index or msg2 fed to a fresh responder, and a pattern of more messages could take
+	// it for the wrong one. It is dropped like a subtype mismatch: it has not touched the noise state, so the Machine
+	// can still complete.
+	if binary.BigEndian.Uint64(packet[8:16]) != uint64(m.hs.MessageIndex()+1) {
+		return nil, nil, ErrCounterMismatch
 	}
 
 	// The (eKey, dKey) ordering here is correct for IX, where the initiator

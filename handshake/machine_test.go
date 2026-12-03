@@ -1,6 +1,7 @@
 package handshake
 
 import (
+	"encoding/binary"
 	"net/netip"
 	"testing"
 	"time"
@@ -143,6 +144,37 @@ func TestMachineProcessPacketErrors(t *testing.T) {
 		_, _, err = respM.ProcessPacket(nil, msg1)
 		require.Error(t, err)
 		assert.True(t, respM.Failed(), "cert validation failure should kill machine")
+	})
+
+	t.Run("counter mismatch is recoverable", func(t *testing.T) {
+		initCS := newTestCertState(t, ca, caKey, "init", []netip.Prefix{netip.MustParsePrefix("10.0.0.1/24")})
+		initM := newTestMachine(t, initCS, v, true, 100)
+		msg1, err := initM.Initiate(nil)
+		require.NoError(t, err)
+
+		// msg1 relabelled as msg2: a fresh responder reads msg1 only.
+		bad := append([]byte(nil), msg1...)
+		binary.BigEndian.PutUint64(bad[8:16], 2)
+		respM := newTestMachine(t, cs, v, false, 200)
+		_, _, err = respM.ProcessPacket(nil, bad)
+		require.ErrorIs(t, err, ErrCounterMismatch)
+		assert.False(t, respM.Failed(), "counter mismatch should not kill the machine")
+
+		msg2, result, err := respM.ProcessPacket(nil, msg1)
+		require.NoError(t, err)
+		require.NotNil(t, result)
+
+		// msg2 relabelled as msg3, or replayed as msg1, is not what the initiator reads next either.
+		for _, c := range []uint64{1, 3} {
+			bad = append([]byte(nil), msg2...)
+			binary.BigEndian.PutUint64(bad[8:16], c)
+			_, _, err = initM.ProcessPacket(nil, bad)
+			require.ErrorIs(t, err, ErrCounterMismatch)
+			assert.False(t, initM.Failed())
+		}
+		_, result, err = initM.ProcessPacket(nil, msg2)
+		require.NoError(t, err)
+		require.NotNil(t, result, "the initiator completes on the real msg2")
 	})
 
 	t.Run("subtype mismatch is recoverable", func(t *testing.T) {
