@@ -1,9 +1,7 @@
 package main
 
 import (
-	"crypto/ecdh"
 	"crypto/fips140"
-	"crypto/rand"
 	"errors"
 	"flag"
 	"fmt"
@@ -16,7 +14,6 @@ import (
 	"github.com/skip2/go-qrcode"
 	"github.com/slackhq/nebula/cert"
 	"github.com/slackhq/nebula/pkclient"
-	"golang.org/x/crypto/curve25519"
 )
 
 type signFlags struct {
@@ -269,8 +266,8 @@ func signCert(args []string, out io.Writer, errOut io.Writer, pr PasswordReader)
 		}(p11Client)
 	}
 
-	if fips140.Enforced() && curve == cert.Curve_CURVE25519 {
-		return errors.New("use of Curve25519 is not allowed in FIPS 140-only mode")
+	if fips140.Enforced() && !curve.FIPSApproved() {
+		return fmt.Errorf("use of %s is not allowed in FIPS 140-only mode", curve.Name())
 	}
 
 	if *sf.inPubPath != "" {
@@ -426,37 +423,11 @@ func signCert(args []string, out io.Writer, errOut io.Writer, pr PasswordReader)
 }
 
 func newKeypair(curve cert.Curve) ([]byte, []byte) {
-	switch curve {
-	case cert.Curve_CURVE25519:
-		return x25519Keypair()
-	case cert.Curve_P256:
-		return p256Keypair()
-	default:
+	pub, priv, err := cert.GenerateKeypair(curve)
+	if err != nil {
 		return nil, nil
 	}
-}
-
-func x25519Keypair() ([]byte, []byte) {
-	privkey := make([]byte, 32)
-	if _, err := io.ReadFull(rand.Reader, privkey); err != nil {
-		panic(err)
-	}
-
-	pubkey, err := curve25519.X25519(privkey, curve25519.Basepoint)
-	if err != nil {
-		panic(err)
-	}
-
-	return pubkey, privkey
-}
-
-func p256Keypair() ([]byte, []byte) {
-	privkey, err := ecdh.P256().GenerateKey(rand.Reader)
-	if err != nil {
-		panic(err)
-	}
-	pubkey := privkey.PublicKey()
-	return pubkey.Bytes(), privkey.Bytes()
+	return pub, priv
 }
 
 func signSummary() string {

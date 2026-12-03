@@ -2,7 +2,6 @@ package main
 
 import (
 	"crypto/fips140"
-	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -26,7 +25,7 @@ func newKeygenFlags() *keygenFlags {
 	cf.set.Usage = func() {}
 	cf.outPubPath = cf.set.String("out-pub", "", "Required: path to write the public key to")
 	cf.outKeyPath = cf.set.String("out-key", "", "Required: path to write the private key to")
-	cf.curve = cf.set.String("curve", defaultCurve(), "ECDH Curve (25519, P256)")
+	cf.curve = cf.set.String("curve", defaultCurve(), "ECDH Curve ("+curveFlags()+")")
 	cf.p11url = p11Flag(cf.set)
 	return &cf
 }
@@ -61,18 +60,18 @@ func keygen(args []string, out io.Writer, errOut io.Writer) error {
 			return fmt.Errorf("invalid curve for PKCS#11: %s", *cf.curve)
 		}
 	} else {
-		switch *cf.curve {
-		case "25519", "X25519", "Curve25519", "CURVE25519":
-			if fips140.Enforced() {
-				return errors.New("use of Curve25519 is not allowed in FIPS 140-only mode")
-			}
-			pub, rawPriv = x25519Keypair()
-			curve = cert.Curve_CURVE25519
-		case "P256":
-			pub, rawPriv = p256Keypair()
-			curve = cert.Curve_P256
-		default:
+		var ok bool
+		curve, ok = cert.CurveByName(*cf.curve)
+		if !ok {
 			return fmt.Errorf("invalid curve: %s", *cf.curve)
+		}
+		if fips140.Enforced() && !curve.FIPSApproved() {
+			return fmt.Errorf("use of %s is not allowed in FIPS 140-only mode", curve.Name())
+		}
+		var err error
+		pub, rawPriv, err = cert.GenerateKeypair(curve)
+		if err != nil {
+			return fmt.Errorf("error while generating %s keys: %s", curve.Name(), err)
 		}
 	}
 

@@ -233,6 +233,7 @@ func Test_printCertUnknownCurve(t *testing.T) {
 	eb := &bytes.Buffer{}
 	require.NoError(t, printCert([]string{"-json", "-path", tf.Name()}, ob, eb))
 	assert.Contains(t, ob.String(), `"curve":"2"`)
+	assert.NotContains(t, ob.String(), "fingerprint")
 	assert.Empty(t, eb.String())
 }
 
@@ -279,7 +280,7 @@ func NewTestCert(ca cert.Certificate, signerKey []byte, name string, before, aft
 		networks = []netip.Prefix{netip.MustParsePrefix("10.0.0.123/8")}
 	}
 
-	pub, rawPriv := x25519Keypair()
+	pub, rawPriv := newKeypair(cert.Curve_CURVE25519)
 	nc := &cert.TBSCertificate{
 		Version:        cert.Version1,
 		Name:           name,

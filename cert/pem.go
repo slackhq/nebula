@@ -8,8 +8,6 @@ import (
 	"fmt"
 	"io"
 	"strings"
-
-	"golang.org/x/crypto/ed25519"
 )
 
 var ErrTruncatedPEMBlock = errors.New("truncated PEM block")
@@ -147,27 +145,21 @@ func marshalCertPublicKeyToPEM(c Certificate) []byte {
 // MarshalPublicKeyToPEM returns a PEM representation of a public key used for ECDH.
 // if your public key came from a certificate, prefer Certificate.PublicKeyPEM() if possible, to avoid mistakes!
 func MarshalPublicKeyToPEM(curve Curve, b []byte) []byte {
-	switch curve {
-	case Curve_CURVE25519:
-		return pem.EncodeToMemory(&pem.Block{Type: X25519PublicKeyBanner, Bytes: b})
-	case Curve_P256:
-		return pem.EncodeToMemory(&pem.Block{Type: P256PublicKeyBanner, Bytes: b})
-	default:
+	ci := curves[curve]
+	if ci == nil {
 		return nil
 	}
+	return pem.EncodeToMemory(&pem.Block{Type: ci.publicKeyBanner, Bytes: b})
 }
 
 // MarshalSigningPublicKeyToPEM returns a PEM representation of a public key used for signing.
 // if your public key came from a certificate, prefer Certificate.PublicKeyPEM() if possible, to avoid mistakes!
 func MarshalSigningPublicKeyToPEM(curve Curve, b []byte) []byte {
-	switch curve {
-	case Curve_CURVE25519:
-		return pem.EncodeToMemory(&pem.Block{Type: Ed25519PublicKeyBanner, Bytes: b})
-	case Curve_P256:
-		return pem.EncodeToMemory(&pem.Block{Type: ECDSAP256PublicKeyBanner, Bytes: b})
-	default:
+	ci := curves[curve]
+	if ci == nil {
 		return nil
 	}
+	return pem.EncodeToMemory(&pem.Block{Type: ci.signingPublicKeyBanner, Bytes: b})
 }
 
 // UnmarshalPublicKeyFromPEM will try to unmarshal the first pem block in a byte array, returning any non
@@ -178,19 +170,11 @@ func UnmarshalPublicKeyFromPEM(b []byte) ([]byte, []byte, Curve, error) {
 	if k == nil {
 		return nil, r, 0, fmt.Errorf("input did not contain a valid PEM encoded block")
 	}
-	var expectedLen int
-	var curve Curve
-	switch k.Type {
-	case X25519PublicKeyBanner:
-		expectedLen = 32
-		curve = Curve_CURVE25519
-	case P256PublicKeyBanner:
-		// Uncompressed
-		expectedLen = 65
-		curve = Curve_P256
-	default:
+	curve, ci := curveByBanner(k.Type, func(ci *curveInfo) string { return ci.publicKeyBanner })
+	if ci == nil {
 		return nil, r, 0, fmt.Errorf("bytes did not contain a proper public key banner")
 	}
+	expectedLen := ci.publicKeySize
 	if len(k.Bytes) != expectedLen {
 		return nil, r, 0, fmt.Errorf("key was not %d bytes, is invalid %s public key", expectedLen, curve)
 	}
@@ -205,19 +189,11 @@ func UnmarshalSigningPublicKeyFromPEM(b []byte) ([]byte, []byte, Curve, error) {
 	if k == nil {
 		return nil, r, 0, fmt.Errorf("input did not contain a valid PEM encoded block")
 	}
-	var expectedLen int
-	var curve Curve
-	switch k.Type {
-	case Ed25519PublicKeyBanner:
-		expectedLen = 32
-		curve = Curve_CURVE25519
-	case ECDSAP256PublicKeyBanner:
-		// Uncompressed
-		expectedLen = 65
-		curve = Curve_P256
-	default:
+	curve, ci := curveByBanner(k.Type, func(ci *curveInfo) string { return ci.signingPublicKeyBanner })
+	if ci == nil {
 		return nil, r, 0, fmt.Errorf("bytes did not contain a proper Ed25519/ECDSA public key banner")
 	}
+	expectedLen := ci.signingPublicKeySize
 	if len(k.Bytes) != expectedLen {
 		return nil, r, 0, fmt.Errorf("key was not %d bytes, is invalid %s public key", expectedLen, curve)
 	}
@@ -225,25 +201,19 @@ func UnmarshalSigningPublicKeyFromPEM(b []byte) ([]byte, []byte, Curve, error) {
 }
 
 func MarshalPrivateKeyToPEM(curve Curve, b []byte) []byte {
-	switch curve {
-	case Curve_CURVE25519:
-		return pem.EncodeToMemory(&pem.Block{Type: X25519PrivateKeyBanner, Bytes: b})
-	case Curve_P256:
-		return pem.EncodeToMemory(&pem.Block{Type: P256PrivateKeyBanner, Bytes: b})
-	default:
+	ci := curves[curve]
+	if ci == nil {
 		return nil
 	}
+	return pem.EncodeToMemory(&pem.Block{Type: ci.privateKeyBanner, Bytes: b})
 }
 
 func MarshalSigningPrivateKeyToPEM(curve Curve, b []byte) []byte {
-	switch curve {
-	case Curve_CURVE25519:
-		return pem.EncodeToMemory(&pem.Block{Type: Ed25519PrivateKeyBanner, Bytes: b})
-	case Curve_P256:
-		return pem.EncodeToMemory(&pem.Block{Type: ECDSAP256PrivateKeyBanner, Bytes: b})
-	default:
+	ci := curves[curve]
+	if ci == nil {
 		return nil
 	}
+	return pem.EncodeToMemory(&pem.Block{Type: ci.signingPrivateKeyBanner, Bytes: b})
 }
 
 // UnmarshalPrivateKeyFromPEM will try to unmarshal the first pem block in a byte array, returning any non
@@ -253,18 +223,11 @@ func UnmarshalPrivateKeyFromPEM(b []byte) ([]byte, []byte, Curve, error) {
 	if k == nil {
 		return nil, r, 0, fmt.Errorf("input did not contain a valid PEM encoded block")
 	}
-	var expectedLen int
-	var curve Curve
-	switch k.Type {
-	case X25519PrivateKeyBanner:
-		expectedLen = 32
-		curve = Curve_CURVE25519
-	case P256PrivateKeyBanner:
-		expectedLen = 32
-		curve = Curve_P256
-	default:
+	curve, ci := curveByBanner(k.Type, func(ci *curveInfo) string { return ci.privateKeyBanner })
+	if ci == nil {
 		return nil, r, 0, fmt.Errorf("bytes did not contain a proper private key banner")
 	}
+	expectedLen := ci.privateKeySize
 	if len(k.Bytes) != expectedLen {
 		return nil, r, 0, fmt.Errorf("key was not %d bytes, is invalid %s private key", expectedLen, curve)
 	}
@@ -276,24 +239,15 @@ func UnmarshalSigningPrivateKeyFromPEM(b []byte) ([]byte, []byte, Curve, error) 
 	if k == nil {
 		return nil, r, 0, fmt.Errorf("input did not contain a valid PEM encoded block")
 	}
-	var curve Curve
-	switch k.Type {
-	case EncryptedEd25519PrivateKeyBanner:
-		return nil, nil, Curve_CURVE25519, ErrPrivateKeyEncrypted
-	case EncryptedECDSAP256PrivateKeyBanner:
-		return nil, nil, Curve_P256, ErrPrivateKeyEncrypted
-	case Ed25519PrivateKeyBanner:
-		curve = Curve_CURVE25519
-		if len(k.Bytes) != ed25519.PrivateKeySize {
-			return nil, r, 0, fmt.Errorf("key was not %d bytes, is invalid Ed25519 private key", ed25519.PrivateKeySize)
-		}
-	case ECDSAP256PrivateKeyBanner:
-		curve = Curve_P256
-		if len(k.Bytes) != 32 {
-			return nil, r, 0, fmt.Errorf("key was not 32 bytes, is invalid ECDSA P256 private key")
-		}
-	default:
+	if curve, ci := curveByBanner(k.Type, func(ci *curveInfo) string { return ci.encryptedSigningPrivateKeyBanner }); ci != nil {
+		return nil, nil, curve, ErrPrivateKeyEncrypted
+	}
+	curve, ci := curveByBanner(k.Type, func(ci *curveInfo) string { return ci.signingPrivateKeyBanner })
+	if ci == nil {
 		return nil, r, 0, fmt.Errorf("bytes did not contain a proper Ed25519/ECDSA private key banner")
+	}
+	if len(k.Bytes) != ci.signingPrivateKeySize {
+		return nil, r, 0, fmt.Errorf("key was not %d bytes, is invalid %s private key", ci.signingPrivateKeySize, ci.signingKeyName)
 	}
 	return k.Bytes, r, curve, nil
 }

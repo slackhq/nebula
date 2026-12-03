@@ -2,11 +2,6 @@ package cert
 
 import (
 	"bytes"
-	"crypto/ecdh"
-	"crypto/ecdsa"
-	"crypto/ed25519"
-	"crypto/elliptic"
-	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
@@ -17,7 +12,6 @@ import (
 
 	"golang.org/x/crypto/cryptobyte"
 	"golang.org/x/crypto/cryptobyte/asn1"
-	"golang.org/x/crypto/curve25519"
 )
 
 const (
@@ -130,14 +124,17 @@ func (c *certificateV2) Fingerprint() (string, error) {
 	if len(c.rawDetails) == 0 {
 		return "", ErrMissingDetails
 	}
-
-	b := make([]byte, len(c.rawDetails)+1+len(c.publicKey)+len(c.signature))
-	copy(b, c.rawDetails)
-	b[len(c.rawDetails)] = byte(c.curve)
-	copy(b[len(c.rawDetails)+1:], c.publicKey)
-	copy(b[len(c.rawDetails)+1+len(c.publicKey):], c.signature)
-	sum := sha256.Sum256(b)
-	return hex.EncodeToString(sum[:]), nil
+	// A curve this version does not know has no hash to fingerprint with.
+	ci := curves[c.curve]
+	if ci == nil {
+		return "", fmt.Errorf("%w: %d", ErrUnknownCurve, c.curve)
+	}
+	h := ci.hash.New()
+	h.Write(c.rawDetails)
+	h.Write([]byte{byte(c.curve)})
+	h.Write(c.publicKey)
+	h.Write(c.signature)
+	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
 func (c *certificateV2) CheckSignature(key []byte) bool {
@@ -149,22 +146,11 @@ func (c *certificateV2) CheckSignature(key []byte) bool {
 	b[len(c.rawDetails)] = byte(c.curve)
 	copy(b[len(c.rawDetails)+1:], c.publicKey)
 
-	switch c.curve {
-	case Curve_CURVE25519:
-		if len(key) != ed25519.PublicKeySize {
-			return false //avoids a panic internal to ed25519
-		}
-		return ed25519.Verify(key, b, c.signature)
-	case Curve_P256:
-		pubKey, err := ecdsa.ParseUncompressedPublicKey(elliptic.P256(), key)
-		if err != nil {
-			return false
-		}
-		hashed := sha256.Sum256(b)
-		return ecdsa.VerifyASN1(pubKey, hashed[:], c.signature)
-	default:
+	ci := curves[c.curve]
+	if ci == nil {
 		return false
 	}
+	return ci.verify(key, b, c.signature)
 }
 
 func (c *certificateV2) Expired(t time.Time) bool {
@@ -175,48 +161,17 @@ func (c *certificateV2) VerifyPrivateKey(curve Curve, key []byte) error {
 	if curve != c.curve {
 		return ErrPublicPrivateCurveMismatch
 	}
-	if c.details.isCA {
-		switch curve {
-		case Curve_CURVE25519:
-			// the call to PublicKey below will panic slice bounds out of range otherwise
-			if len(key) != ed25519.PrivateKeySize {
-				return ErrInvalidPrivateKey
-			}
-
-			if !ed25519.PublicKey(c.publicKey).Equal(ed25519.PrivateKey(key).Public()) {
-				return ErrPublicPrivateKeyMismatch
-			}
-		case Curve_P256:
-			privkey, err := ecdh.P256().NewPrivateKey(key)
-			if err != nil {
-				return ErrInvalidPrivateKey
-			}
-			pub := privkey.PublicKey().Bytes()
-			if !bytes.Equal(pub, c.publicKey) {
-				return ErrPublicPrivateKeyMismatch
-			}
-		default:
-			return fmt.Errorf("invalid curve: %s", curve)
-		}
-		return nil
-	}
-
-	var pub []byte
-	switch curve {
-	case Curve_CURVE25519:
-		var err error
-		pub, err = curve25519.X25519(key, curve25519.Basepoint)
-		if err != nil {
-			return ErrInvalidPrivateKey
-		}
-	case Curve_P256:
-		privkey, err := ecdh.P256().NewPrivateKey(key)
-		if err != nil {
-			return ErrInvalidPrivateKey
-		}
-		pub = privkey.PublicKey().Bytes()
-	default:
+	ci := curves[curve]
+	if ci == nil {
 		return fmt.Errorf("invalid curve: %s", curve)
+	}
+	derive := ci.publicKey
+	if c.details.isCA {
+		derive = ci.signingPublicKey
+	}
+	pub, err := derive(key)
+	if err != nil {
+		return ErrInvalidPrivateKey
 	}
 	if !bytes.Equal(pub, c.publicKey) {
 		return ErrPublicPrivateKeyMismatch
@@ -311,12 +266,7 @@ func (c *certificateV2) MarshalJSON() ([]byte, error) {
 }
 
 func (c *certificateV2) marshalJSON() (m, error) {
-	fp, err := c.Fingerprint()
-	if err != nil {
-		return nil, err
-	}
-
-	return m{
+	out := m{
 		"details": m{
 			"name":           c.details.name,
 			"networks":       c.details.networks,
@@ -327,12 +277,21 @@ func (c *certificateV2) marshalJSON() (m, error) {
 			"isCa":           c.details.isCA,
 			"issuer":         c.details.issuer,
 		},
-		"version":     Version2,
-		"publicKey":   fmt.Sprintf("%x", c.publicKey),
-		"curve":       c.curve.String(),
-		"fingerprint": fp,
-		"signature":   fmt.Sprintf("%x", c.Signature()),
-	}, nil
+		"version":   Version2,
+		"publicKey": fmt.Sprintf("%x", c.publicKey),
+		"curve":     c.curve.String(),
+		"signature": fmt.Sprintf("%x", c.Signature()),
+	}
+
+	// A certificate on a curve this version does not know still shows, without a fingerprint: it has none here.
+	if c.curve.Known() {
+		fp, err := c.Fingerprint()
+		if err != nil {
+			return nil, err
+		}
+		out["fingerprint"] = fp
+	}
+	return out, nil
 }
 
 func (c *certificateV2) Copy() Certificate {

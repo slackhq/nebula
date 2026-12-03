@@ -4,8 +4,6 @@ import (
 	"fmt"
 	"net/netip"
 	"time"
-
-	"github.com/slackhq/nebula/cert/p256"
 )
 
 type Version uint8
@@ -158,15 +156,17 @@ func Recombine(v Version, rawCertBytes, publicKey []byte, curve Curve) (Certific
 	return c, nil
 }
 
-// CalculateAlternateFingerprint calculates a 2nd fingerprint representation for P256 certificates
+// CalculateAlternateFingerprint calculates a 2nd fingerprint representation for certificates on curves whose
+// signatures have a second valid encoding, such as P256.
 // CAPool blocklist testing through `VerifyCertificate` and `VerifyCachedCertificate` automatically performs this step.
 func CalculateAlternateFingerprint(c Certificate) (string, error) {
-	if c.Curve() != Curve_P256 {
+	ci := curves[c.Curve()]
+	if ci == nil || ci.alternateSignature == nil {
 		return "", nil
 	}
 
 	nc := c.Copy()
-	b, err := p256.Swap(nc.Signature())
+	b, err := ci.alternateSignature(nc.Signature())
 	if err != nil {
 		return "", err
 	}
@@ -184,11 +184,6 @@ func CalculateAlternateFingerprint(c Certificate) (string, error) {
 		return "", err
 	}
 	return nc.Fingerprint()
-}
-
-// Known is false for curves this version of nebula can not use, likely ones a newer version added.
-func (c Curve) Known() bool {
-	return c == Curve_CURVE25519 || c == Curve_P256
 }
 
 // CheckKnownCurve returns an ErrUnknownCurve if c is for a curve this version of nebula can not use.

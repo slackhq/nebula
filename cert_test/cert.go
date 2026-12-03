@@ -2,8 +2,6 @@ package cert_test
 
 import (
 	"crypto/ecdh"
-	"crypto/ecdsa"
-	"crypto/elliptic"
 	"crypto/rand"
 	"encoding/pem"
 	"io"
@@ -14,7 +12,6 @@ import (
 	"golang.org/x/crypto/cryptobyte"
 	"golang.org/x/crypto/cryptobyte/asn1"
 	"golang.org/x/crypto/curve25519"
-	"golang.org/x/crypto/ed25519"
 )
 
 // testCertNow is the reference "now" used to derive default before/after times
@@ -28,19 +25,12 @@ func NewTestCaCert(version cert.Version, curve cert.Curve, before, after time.Ti
 	var err error
 	var pub, priv []byte
 
-	switch curve {
-	case cert.Curve_CURVE25519:
-		pub, priv, err = ed25519.GenerateKey(rand.Reader)
-	case cert.Curve_P256:
-		privk, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	// An unknown curve gets no keys, to allow the underlying lib to respond with an error.
+	if curve.Known() {
+		pub, priv, err = cert.GenerateSigningKeypair(curve)
 		if err != nil {
 			panic(err)
 		}
-
-		pub = elliptic.Marshal(elliptic.P256(), privk.PublicKey.X, privk.PublicKey.Y)
-		priv = privk.D.FillBytes(make([]byte, 32))
-	default:
-		// There is no default to allow the underlying lib to respond with an error
 	}
 
 	if before.IsZero() {
@@ -87,14 +77,12 @@ func NewTestCert(v cert.Version, curve cert.Curve, ca cert.Certificate, key []by
 		after = testCertNow.Add(time.Second * 60)
 	}
 
-	var pub, priv []byte
-	switch curve {
-	case cert.Curve_CURVE25519:
-		pub, priv = X25519Keypair()
-	case cert.Curve_P256:
-		pub, priv = P256Keypair()
-	default:
+	if !curve.Known() {
 		panic("unknown curve")
+	}
+	pub, priv, err := cert.GenerateKeypair(curve)
+	if err != nil {
+		panic(err)
 	}
 
 	nc := &cert.TBSCertificate{
