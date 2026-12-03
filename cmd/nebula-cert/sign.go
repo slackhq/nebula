@@ -290,7 +290,10 @@ func signCert(args []string, out io.Writer, errOut io.Writer, pr PasswordReader)
 			return fmt.Errorf("error while getting public key with PKCS#11: %w", err)
 		}
 	} else {
-		pub, rawPriv = newKeypair(curve)
+		pub, rawPriv, err = cert.GenerateKeypair(curve)
+		if err != nil {
+			return fmt.Errorf("error while generating keypair: %w", err)
+		}
 	}
 
 	if !isStdio(*sf.outCertPath) {
@@ -420,14 +423,6 @@ func signCert(args []string, out io.Writer, errOut io.Writer, pr PasswordReader)
 	}
 
 	return nil
-}
-
-func newKeypair(curve cert.Curve) ([]byte, []byte) {
-	pub, priv, err := cert.GenerateKeypair(curve)
-	if err != nil {
-		return nil, nil
-	}
-	return pub, priv
 }
 
 func signSummary() string {

@@ -171,7 +171,8 @@ func Test_signCert(t *testing.T) {
 	// write a proper pub for later
 	ob.Reset()
 	eb.Reset()
-	inPub, _ := newKeypair(cert.Curve_CURVE25519)
+	inPub, _, err := cert.GenerateKeypair(cert.Curve_CURVE25519)
+	require.NoError(t, err)
 	inPubF.Write(cert.MarshalPublicKeyToPEM(cert.Curve_CURVE25519, inPub))
 
 	// bad ip cidr
@@ -519,7 +520,8 @@ func Test_signCert_stdio(t *testing.T) {
 	assert.Equal(t, cert.Curve_CURVE25519, curve)
 
 	// in-pub on stdin (caller already has a keypair, only the cert is generated)
-	inPub, _ := newKeypair(cert.Curve_CURVE25519)
+	inPub, _, err := cert.GenerateKeypair(cert.Curve_CURVE25519)
+	require.NoError(t, err)
 	rawInPub := cert.MarshalPublicKeyToPEM(cert.Curve_CURVE25519, inPub)
 
 	withStdin(t, bytes.NewReader(rawInPub))

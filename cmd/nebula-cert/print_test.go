@@ -280,7 +280,10 @@ func NewTestCert(ca cert.Certificate, signerKey []byte, name string, before, aft
 		networks = []netip.Prefix{netip.MustParsePrefix("10.0.0.123/8")}
 	}
 
-	pub, rawPriv := newKeypair(cert.Curve_CURVE25519)
+	pub, rawPriv, err := cert.GenerateKeypair(cert.Curve_CURVE25519)
+	if err != nil {
+		panic(err)
+	}
 	nc := &cert.TBSCertificate{
 		Version:        cert.Version1,
 		Name:           name,
