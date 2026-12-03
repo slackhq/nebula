@@ -5,10 +5,11 @@
 //	Nebula header (16) | Fragment header (8) | [cookie (16)] | symbol
 //
 // The fragment header is FragID u32 | MsgLen u16 | Index u8 | Flags u8, all big
-// endian. Both ends derive the symbol layout from MsgLen, so any MsgLen-derived
-// value never has to be sent. FlagCookie marks a cookie a responder under load
-// asked for; room for it is always reserved, so a fragment never outgrows
-// MaxPacketLen.
+// endian. A receiver derives the symbol layout from MsgLen and the size of the
+// symbol, so the symbol size is the sender's choice and is never sent; every
+// fragment of a message carries a symbol of the same size. FlagCookie marks a
+// cookie a responder under load asked for; room for it is always reserved, so a
+// fragment never outgrows MaxPacketLen.
 package fragment
 
 import (
@@ -34,8 +35,16 @@ const (
 	// the 1232 byte UDP payload available on an IPv6 minimum MTU path.
 	MaxPacketLen = 1200
 
-	// MaxSymbolSize is the largest symbol that fits in MaxPacketLen alongside a cookie.
+	// MaxSymbolSize is the largest symbol that fits in MaxPacketLen alongside a
+	// cookie. It is what this sender uses; a receiver takes any symbol size.
 	MaxSymbolSize = MaxPacketLen - header.Len - HeaderLen - CookieLen
+
+	// MaxDataSymbols bounds the data symbols of one message a receiver accepts,
+	// whatever symbol size the sender chose. It caps the work of decoding a
+	// message from a sender that has not authenticated, which tiny symbols would
+	// otherwise raise to the 255 data symbols the code allows. The largest MsgLen
+	// takes 57 at MaxSymbolSize.
+	MaxDataSymbols = 64
 )
 
 var (
@@ -44,7 +53,7 @@ var (
 	ErrMsgLen        = errors.New("fragment has a zero MsgLen")
 	ErrFlags         = errors.New("fragment has reserved flags set")
 	ErrNoCookie      = errors.New("fragment is too short for its cookie")
-	ErrSymbolSize    = errors.New("fragment symbol size does not match its MsgLen")
+	ErrSymbolSize    = errors.New("fragment symbol is too short for its MsgLen")
 	ErrSubtype       = errors.New("handshake subtype has no fragmented form")
 )
 
@@ -75,9 +84,17 @@ func (h Header) Encode(b []byte) []byte {
 	return b
 }
 
-// Layout returns the symbol layout the header's MsgLen implies.
-func (h Header) Layout() (fec.Layout, error) {
-	return fec.NewLayout(int(h.MsgLen), MaxSymbolSize)
+// Layout returns the symbol layout of a message with the header's MsgLen
+// carried in symbols of symbolSize bytes.
+func (h Header) Layout(symbolSize int) (fec.Layout, error) {
+	l, err := fec.SymbolLayout(int(h.MsgLen), symbolSize)
+	if err != nil {
+		return fec.Layout{}, err
+	}
+	if l.K > MaxDataSymbols {
+		return fec.Layout{}, ErrSymbolSize
+	}
+	return l, nil
 }
 
 // Parse validates the bytes following the Nebula header and splits them into
@@ -110,13 +127,8 @@ func Parse(b []byte) (Header, []byte, error) {
 		b = b[CookieLen:]
 	}
 
-	l, err := h.Layout()
-	if err != nil {
-		return Header{}, nil, err
-	}
-	sym := b
-	if len(sym) != l.SymbolSize {
+	if _, err := h.Layout(len(b)); err != nil {
 		return Header{}, nil, ErrSymbolSize
 	}
-	return h, sym, nil
+	return h, b, nil
 }
