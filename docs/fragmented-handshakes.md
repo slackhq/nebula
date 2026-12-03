@@ -61,7 +61,7 @@ Symbol               SymbolSize bytes
   MTU budget also used by DNS Flag Day 2020.
 - `Index < K` is a data symbol (a slice of the message, the last one zero padded);
   `Index >= K` is a repair symbol.
-- `Flags` bit 0x01 means a cookie follows the fragment header. Other bits must be zero.
+- `Flags` bit 0x01 means a cookie follows the fragment header. Other bits are sent as zero and ignored when received.
 
 A cookie reply is a bare 32 byte packet:
 
