@@ -58,3 +58,19 @@ func TestNewCertStateFromConfig_Hybrid(t *testing.T) {
 	_, err = load(certPEM, otherKeyPEM)
 	require.ErrorContains(t, err, "not a pair")
 }
+
+// The CNSA 2.0 hybrid curve takes P-384 and SHA-512, and FIPS 140-only mode allows it: every algorithm is approved.
+func TestNewCipherSuite_HybridP384(t *testing.T) {
+	for _, enforced := range []bool{false, true} {
+		cs, err := newCipherSuite(cert.Curve_P384_MLKEM1024_MLDSA87, false, "aesgcm", enforced)
+		require.NoError(t, err)
+		assert.Equal(t, "P384_AESGCM_SHA512", string(cs.Name()))
+	}
+	cs, err := newCipherSuite(cert.Curve_P384_MLKEM1024_MLDSA87, false, "chachapoly", false)
+	require.NoError(t, err)
+	assert.Equal(t, "P384_ChaChaPoly_SHA512", string(cs.Name()))
+	_, err = newCipherSuite(cert.Curve_P384_MLKEM1024_MLDSA87, false, "chachapoly", true)
+	require.EqualError(t, err, "pki: use of ChaChaPoly is not allowed in FIPS 140-only mode")
+	_, err = newCipherSuite(cert.Curve_P384_MLKEM1024_MLDSA87, true, "aesgcm", false)
+	require.Error(t, err, "no PKCS#11 keys on a hybrid curve")
+}
