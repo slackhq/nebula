@@ -188,6 +188,41 @@ func TestOtherSymbolSizes(t *testing.T) {
 	}
 }
 
+// TestLateAttempts reassembles a message from one attempt alone, after earlier
+// attempts were lost: one whose symbol indexes are all past MaxDataSymbols, which
+// bounds K and not the indexes retries reach, and one that wraps past the last
+// index back to the data symbols.
+func TestLateAttempts(t *testing.T) {
+	msg := randMsg(rand.New(rand.NewPCG(9, 9)), 9625) // k = 9, 12 symbols an attempt
+	for _, lost := range []int{6, 21} {
+		s, err := newSender(msg, testSubtype, 0, 1, 1)
+		require.NoError(t, err)
+		k := s.Layout().K
+		for range lost {
+			_, _, err := s.Attempt(DefaultRepair(k))
+			require.NoError(t, err)
+		}
+		now, later, err := s.Attempt(DefaultRepair(k))
+		require.NoError(t, err)
+
+		tb := NewTable[testKey, string](testConfig())
+		var got *Result
+		var indexes []int
+		for _, p := range append(now, later...)[:k] {
+			_, h, sym := parse(t, p)
+			indexes = append(indexes, int(h.Index))
+			res, err := tb.Add(testKey{"a", 1}, "a", time.Unix(0, 0), h, sym)
+			require.NoError(t, err)
+			if res != nil {
+				got = res
+			}
+		}
+		require.NotNil(t, got, "after %d lost attempts, indexes %v", lost, indexes)
+		assert.Equal(t, msg, got.Packet[header.Len:])
+		assert.Greater(t, indexes[0], MaxDataSymbols, "indexes %v", indexes)
+	}
+}
+
 func TestDefaultRepair(t *testing.T) {
 	for k, want := range map[int]int{1: 2, 2: 2, 6: 2, 7: 3, 9: 3, 10: 4, 14: 5} {
 		assert.Equal(t, want, DefaultRepair(k), "k=%d", k)
