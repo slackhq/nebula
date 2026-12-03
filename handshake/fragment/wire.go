@@ -9,6 +9,11 @@
 // value never has to be sent. FlagCookie marks a cookie a responder under load
 // asked for; room for it is always reserved, so a fragment never outgrows
 // MaxPacketLen.
+//
+// A sender sets no other flag and a receiver ignores any it does not know, so a
+// later release can add a flag older nodes pass over. Such a flag can only ask
+// for something a receiver may skip: one that changes how the rest of the
+// packet is laid out, as FlagCookie does, needs a new subtype instead.
 package fragment
 
 import (
@@ -42,7 +47,6 @@ var (
 	ErrShortFragment = errors.New("fragment is too short")
 	ErrFragID        = errors.New("fragment has a zero FragID")
 	ErrMsgLen        = errors.New("fragment has a zero MsgLen")
-	ErrFlags         = errors.New("fragment has reserved flags set")
 	ErrNoCookie      = errors.New("fragment is too short for its cookie")
 	ErrSymbolSize    = errors.New("fragment symbol size does not match its MsgLen")
 	ErrSubtype       = errors.New("handshake subtype has no fragmented form")
@@ -56,7 +60,7 @@ type Header struct {
 	FragID uint32 // the sender's local index for this handshake, never zero
 	MsgLen uint16 // length of the whole message
 	Index  uint8  // symbol index, data below K and repair from K
-	Flags  uint8  // FlagCookie, other bits reserved and zero
+	Flags  uint8  // FlagCookie; other bits are sent as zero and ignored when received
 	Cookie Cookie // valid when Flags has FlagCookie
 }
 
@@ -97,9 +101,6 @@ func Parse(b []byte) (Header, []byte, error) {
 	}
 	if h.MsgLen == 0 {
 		return Header{}, nil, ErrMsgLen
-	}
-	if h.Flags&^FlagCookie != 0 {
-		return Header{}, nil, ErrFlags
 	}
 	b = b[HeaderLen:]
 	if h.HasCookie() {
