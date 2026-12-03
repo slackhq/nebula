@@ -349,6 +349,13 @@ func TestUnmarshalCertificateV2_UnknownCurve(t *testing.T) {
 	got, err := unmarshalCertificateV2(b, nil, Curve_CURVE25519)
 	require.NoError(t, err)
 	assert.Equal(t, Curve(2), got.Curve())
+
+	// With no curve there is no hash, so it has no fingerprint, and shows without one
+	_, err = got.Fingerprint()
+	require.ErrorIs(t, err, ErrUnknownCurve)
+	js, err := got.MarshalJSON()
+	require.NoError(t, err)
+	assert.NotContains(t, string(js), "fingerprint")
 }
 
 func TestCertificateV2_marshalForSigningStability(t *testing.T) {

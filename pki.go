@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/fips140"
 	"crypto/sha256"
+	"crypto/sha512"
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
@@ -302,13 +303,18 @@ func newCipherSuite(curve cert.Curve, pkcs11backed bool, cipher string, fips140E
 		return nil, fmt.Errorf("unsupported curve: %s", curve)
 	}
 
+	hash, err := handshake.CurveHash(curve)
+	if err != nil {
+		return nil, err
+	}
+
 	if cipher == "chachapoly" {
 		if fips140Enforced {
 			return nil, errors.New("pki: use of ChaChaPoly is not allowed in FIPS 140-only mode")
 		}
-		return noise.NewCipherSuite(dhFunc, noise.CipherChaChaPoly, noise.HashSHA256), nil
+		return noise.NewCipherSuite(dhFunc, noise.CipherChaChaPoly, hash), nil
 	}
-	return noise.NewCipherSuite(dhFunc, noiseutil.CipherAESGCM, noise.HashSHA256), nil
+	return noise.NewCipherSuite(dhFunc, noiseutil.CipherAESGCM, hash), nil
 }
 
 func (cs *CertState) String() string {
@@ -386,7 +392,7 @@ func newCertStateFromConfig(l *slog.Logger, c *config.C, cipher string) (*CertSt
 			return nil, err
 		}
 
-		if fips140.Enforced() && crt.Curve() != cert.Curve_P256 {
+		if fips140.Enforced() && !crt.Curve().FIPSApproved() {
 			return nil, fmt.Errorf("pki: use of %s is not allowed in FIPS 140-only mode", crt.Curve())
 		}
 
@@ -642,7 +648,7 @@ func loadCAPoolFromConfig(l *slog.Logger, c *config.C) (*cert.CAPool, error) {
 		for i, raw := range bl {
 			// Fingerprints are compared as lowercase hex strings, a malformed entry would silently block nothing
 			fp := strings.ToLower(strings.TrimSpace(raw))
-			if b, err := hex.DecodeString(fp); err != nil || len(b) != sha256.Size {
+			if b, err := hex.DecodeString(fp); err != nil || (len(b) != sha256.Size && len(b) != sha512.Size) {
 				bad = append(bad, fmt.Sprintf("entry %d %q", i+1, raw))
 				continue
 			}

@@ -1,11 +1,7 @@
 package main
 
 import (
-	"crypto/ecdsa"
-	"crypto/elliptic"
 	"crypto/fips140"
-	"crypto/rand"
-	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -19,7 +15,6 @@ import (
 	"github.com/skip2/go-qrcode"
 	"github.com/slackhq/nebula/cert"
 	"github.com/slackhq/nebula/pkclient"
-	"golang.org/x/crypto/ed25519"
 )
 
 type caFlags struct {
@@ -44,6 +39,11 @@ type caFlags struct {
 	// Deprecated options
 	ips     *string
 	subnets *string
+}
+
+// curveFlags lists the curves -curve takes, by the names its help shows.
+func curveFlags() string {
+	return strings.Join(cert.CurveFlags(), ", ")
 }
 
 func defaultCurve() string {
@@ -83,7 +83,7 @@ func newCaFlags() *caFlags {
 	cf.argonParallelism = cf.set.Uint("argon-parallelism", 4, "Optional: Argon2 parallelism parameter used for encrypted private key passphrase")
 	cf.argonIterations = cf.set.Uint("argon-iterations", defaultArgonIterations, "Optional: Argon2 iterations parameter used for encrypted private key passphrase")
 	cf.encryption = cf.set.Bool("encrypt", false, "Optional: prompt for passphrase and write out-key in an encrypted format")
-	cf.curve = cf.set.String("curve", defaultCurve(), "EdDSA/ECDSA Curve (25519, P256)")
+	cf.curve = cf.set.String("curve", defaultCurve(), "EdDSA/ECDSA Curve ("+curveFlags()+")")
 	cf.p11url = p11Flag(cf.set)
 
 	cf.ips = cf.set.String("ips", "", "Deprecated, see -networks")
@@ -266,34 +266,17 @@ func ca(args []string, out io.Writer, errOut io.Writer, pr PasswordReader) error
 			return fmt.Errorf("error while getting public key with PKCS#11: %w", err)
 		}
 	} else {
-		switch *cf.curve {
-		case "25519", "X25519", "Curve25519", "CURVE25519":
-			if fips140.Enforced() {
-				return errors.New("use of Curve25519 is not allowed in FIPS 140-only mode")
-			}
-			curve = cert.Curve_CURVE25519
-			pub, rawPriv, err = ed25519.GenerateKey(rand.Reader)
-			if err != nil {
-				return fmt.Errorf("error while generating ed25519 keys: %s", err)
-			}
-		case "P256":
-			var key *ecdsa.PrivateKey
-			curve = cert.Curve_P256
-			key, err = ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-			if err != nil {
-				return fmt.Errorf("error while generating ecdsa keys: %s", err)
-			}
-
-			// ecdh.PrivateKey lets us get at the encoded bytes, even though
-			// we aren't using ECDH here.
-			eKey, err := key.ECDH()
-			if err != nil {
-				return fmt.Errorf("error while converting ecdsa key: %s", err)
-			}
-			rawPriv = eKey.Bytes()
-			pub = eKey.PublicKey().Bytes()
-		default:
+		var ok bool
+		curve, ok = cert.CurveByName(*cf.curve)
+		if !ok {
 			return fmt.Errorf("invalid curve: %s", *cf.curve)
+		}
+		if fips140.Enforced() && !curve.FIPSApproved() {
+			return fmt.Errorf("use of %s is not allowed in FIPS 140-only mode", curve)
+		}
+		pub, rawPriv, err = cert.GenerateSigningKeypair(curve)
+		if err != nil {
+			return fmt.Errorf("error while generating %s keys: %s", curve, err)
 		}
 	}
 

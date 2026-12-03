@@ -181,6 +181,29 @@ func TestCertificateV2_SignRejectsUnparseable(t *testing.T) {
 	require.ErrorAs(t, err, &invalid)
 }
 
+// No signer, an external one included, makes a certificate on a curve this build does not know.
+func TestCertificate_SignWithRejectsUnknownCurve(t *testing.T) {
+	signed := false
+	sp := func([]byte) ([]byte, error) {
+		signed = true
+		return []byte("signature"), nil
+	}
+	for _, v := range []Version{Version1, Version2} {
+		tbs := TBSCertificate{
+			Version:   v,
+			Name:      "testing",
+			NotBefore: time.Now().Add(-time.Minute),
+			NotAfter:  time.Now().Add(time.Minute),
+			PublicKey: []byte("1234567890abcedfghij1234567890ab"),
+			Curve:     Curve(9),
+			IsCA:      true,
+		}
+		_, err := tbs.SignWith(nil, Curve(9), sp)
+		require.ErrorIs(t, err, ErrUnknownCurve)
+		assert.False(t, signed)
+	}
+}
+
 func TestCertificate_SignRejectsNonCASigner(t *testing.T) {
 	before := time.Now().Add(-time.Minute)
 	after := time.Now().Add(time.Minute)

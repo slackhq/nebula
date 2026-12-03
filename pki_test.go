@@ -237,6 +237,10 @@ func TestLoadCAPoolBlocklist(t *testing.T) {
 		assert.True(t, pool.IsBlocklisted(fp), entry)
 	}
 
+	// A fingerprint is as long as the hash of its certificate's curve, SHA-256 or SHA-512
+	_, err = load(fp + fp)
+	require.NoError(t, err)
+
 	for _, entry := range []string{fp[1:], fp + "00", "sha256:" + fp, "zz" + fp[2:], ""} {
 		_, err := load(entry)
 		require.Error(t, err, entry)
