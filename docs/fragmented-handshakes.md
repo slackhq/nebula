@@ -64,8 +64,9 @@ Symbol               SymbolSize bytes
 - `MsgLen` is the length of the whole message. Being a u16, it bounds every message a node
   reassembles to 65535 bytes; there is no other size limit.
 - `SymbolSize` is the sender's choice and is not sent. A receiver takes it from the first
-  fragment of a message and derives `K = ceil(MsgLen / SymbolSize)`, accepting any size that
-  makes `K` at most 64, which bounds the work of decoding an unauthenticated msg1. Every fragment
+  fragment of a message and derives `K = ceil(MsgLen / SymbolSize)`. It accepts a size only if
+  `K` is at most 64, which bounds the work of decoding an unauthenticated msg1, and the layout is
+  balanced, `SymbolSize = ceil(MsgLen / K)`, so the sender's one choice is `K`. Every fragment
   of a message carries a symbol of the same size; one that does not ends the reassembly,
   as a different `MsgLen` does. This sender balances its symbols, `K = ceil(MsgLen / 1160)` and
   `SymbolSize = ceil(MsgLen / K)`, and reserves room for a cookie, so a packet is at most
