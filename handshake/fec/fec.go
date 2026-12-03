@@ -27,8 +27,10 @@ var (
 	ErrCorrupt       = errors.New("decoded message has non-zero padding")
 )
 
-// Layout describes how a message is split into symbols. Both ends derive it
-// from the message length alone, so it never has to be sent.
+// Layout describes how a message is split into symbols. A sender picks it from
+// the message length and its largest symbol, NewLayout; a receiver derives the
+// same one from the message length and the size of a symbol it got,
+// SymbolLayout, so the sender's choice never has to be sent or agreed on.
 type Layout struct {
 	MsgLen     int // length of the message in bytes
 	K          int // number of data symbols
@@ -46,11 +48,23 @@ func NewLayout(msgLen, maxSymbolSize int) (Layout, error) {
 	if k >= MaxSymbols {
 		return Layout{}, fmt.Errorf("%w: %d data symbols", ErrInvalidLayout, k)
 	}
-	return Layout{
-		MsgLen:     msgLen,
-		K:          k,
-		SymbolSize: (msgLen + k - 1) / k,
-	}, nil
+	// SymbolLayout gives back the same k: with k-1 symbols of at most
+	// maxSymbolSize too short for the message, so are k-1 balanced ones.
+	return SymbolLayout(msgLen, (msgLen+k-1)/k)
+}
+
+// SymbolLayout returns the layout for a message of msgLen bytes carried in
+// symbols of exactly symbolSize bytes: K is as many as it takes to hold the
+// message, the last one zero padded.
+func SymbolLayout(msgLen, symbolSize int) (Layout, error) {
+	if msgLen <= 0 || symbolSize <= 0 {
+		return Layout{}, ErrInvalidLayout
+	}
+	k := (msgLen + symbolSize - 1) / symbolSize
+	if k >= MaxSymbols {
+		return Layout{}, fmt.Errorf("%w: %d data symbols", ErrInvalidLayout, k)
+	}
+	return Layout{MsgLen: msgLen, K: k, SymbolSize: symbolSize}, nil
 }
 
 // Encoder produces symbols for one message.
@@ -99,12 +113,13 @@ func (e *Encoder) Symbol(dst []byte, index int) ([]byte, error) {
 	return dst, nil
 }
 
-// Matches reports whether sym is the symbol with the given index of msg,
-// encoded with maxSymbolSize. A repair symbol is computed into scratch, which
-// must hold one symbol, so nothing is allocated.
-func Matches(msg []byte, maxSymbolSize, index int, sym, scratch []byte) bool {
-	l, err := NewLayout(len(msg), maxSymbolSize)
-	if err != nil || index < 0 || index >= MaxSymbols || len(sym) != l.SymbolSize || len(scratch) < l.SymbolSize {
+// Matches reports whether sym is the symbol with the given index of msg, in the
+// layout its size implies, SymbolLayout. A repair symbol is computed a piece at a
+// time into scratch, which must not be empty, so nothing is allocated; scratch
+// holding a whole symbol takes one pass.
+func Matches(msg []byte, index int, sym, scratch []byte) bool {
+	l, err := SymbolLayout(len(msg), len(sym))
+	if err != nil || index < 0 || index >= MaxSymbols || len(scratch) == 0 {
 		return false
 	}
 	data := func(col int) []byte {
@@ -124,14 +139,23 @@ func Matches(msg []byte, maxSymbolSize, index int, sym, scratch []byte) bool {
 		return true
 	}
 
-	out := scratch[:l.SymbolSize]
-	clear(out)
-	for col := range l.K {
-		// The padding of a short last symbol is zero and adds nothing.
-		d := data(col)
-		mulAdd(out[:len(d)], d, coefficient(index, col))
+	for off := 0; off < l.SymbolSize; off += len(scratch) {
+		out := scratch[:min(len(scratch), l.SymbolSize-off)]
+		clear(out)
+		for col := range l.K {
+			// The padding of a short last symbol is zero and adds nothing.
+			d := data(col)
+			if off >= len(d) {
+				continue
+			}
+			d = d[off:min(len(d), off+len(out))]
+			mulAdd(out[:len(d)], d, coefficient(index, col))
+		}
+		if !bytes.Equal(out, sym[off:off+len(out)]) {
+			return false
+		}
 	}
-	return bytes.Equal(out, sym)
+	return true
 }
 
 // Decoder collects symbols for one message until it can reconstruct it.
@@ -158,10 +182,10 @@ type Decoder struct {
 	syms   map[int][]byte
 }
 
-// NewDecoder returns a decoder for a message of msgLen bytes that was encoded
-// with the same maxSymbolSize.
-func NewDecoder(msgLen, maxSymbolSize int) (*Decoder, error) {
-	l, err := NewLayout(msgLen, maxSymbolSize)
+// NewDecoder returns a decoder for a message of msgLen bytes carried in symbols
+// of symbolSize bytes, see SymbolLayout.
+func NewDecoder(msgLen, symbolSize int) (*Decoder, error) {
+	l, err := SymbolLayout(msgLen, symbolSize)
 	if err != nil {
 		return nil, err
 	}

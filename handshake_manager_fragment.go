@@ -312,19 +312,19 @@ var fragTableConfig = fragment.TableConfig{
 // fragSlot reassembles one incoming fragmented continuation message (msg2 for an initiator, msg3 for a responder).
 type fragSlot struct {
 	fragID uint32
-	msgLen uint16
 	a      *fragment.Assembly
 }
 
 // slotFor returns the assembly collecting fragments with fh's FragID, starting one if there is none. A peer
-// never changes its FragID or MsgLen, so a fragment whose MsgLen disagrees with its slot starts that slot over.
-// When every slot is taken, the one holding the fewest symbols is replaced.
-func (hh *HandshakeHostInfo) slotFor(fh fragment.Header) *fragment.Assembly {
+// never changes its FragID, MsgLen or symbol size, so a fragment whose MsgLen or symbol size disagrees with its slot
+// starts that slot over. When every slot is taken, the one holding the fewest symbols is replaced. It returns nil if
+// no assembly can be made for fh.
+func (hh *HandshakeHostInfo) slotFor(fh fragment.Header, sym []byte) *fragment.Assembly {
 	victim := -1
 	for i := range hh.fragSlots {
 		s := &hh.fragSlots[i]
 		if s.a != nil && s.fragID == fh.FragID {
-			if s.msgLen == fh.MsgLen {
+			if s.a.Belongs(fh, sym) {
 				return s.a
 			}
 			victim = i
@@ -348,11 +348,11 @@ func (hh *HandshakeHostInfo) slotFor(fh fragment.Header) *fragment.Assembly {
 		}
 	}
 
-	a, err := fragment.NewAssembly(fh)
+	a, err := fragment.NewAssembly(fh, sym)
 	if err != nil {
 		return nil
 	}
-	hh.fragSlots[victim] = fragSlot{fragID: fh.FragID, msgLen: fh.MsgLen, a: a}
+	hh.fragSlots[victim] = fragSlot{fragID: fh.FragID, a: a}
 	return a
 }
 
@@ -521,7 +521,7 @@ func (hm *HandshakeManager) answerRepeat(via ViaSender, key fragKey, fh fragment
 	if hostinfo == nil {
 		return false
 	}
-	l, err := fh.Layout()
+	l, err := fh.Layout(len(sym))
 	if err != nil {
 		return false
 	}
@@ -568,7 +568,7 @@ func (hm *HandshakeManager) collectFragment(via ViaSender, hh *HandshakeHostInfo
 	if !hh.machine.Initiator() && fh.FragID != hh.hostinfo.remoteIndexId {
 		return nil, false
 	}
-	assembler := hh.slotFor(fh)
+	assembler := hh.slotFor(fh, sym)
 	if assembler == nil {
 		return nil, false
 	}

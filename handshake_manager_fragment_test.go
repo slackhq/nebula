@@ -4,6 +4,7 @@ import (
 	"errors"
 	"math/rand/v2"
 	"net/netip"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -758,16 +759,17 @@ func msg2Fragments(t *testing.T, msg []byte, fragID uint32) [][]byte {
 	return append(now, later...)
 }
 
-// feedMsg2 puts one packet through an attempt's slots.
-func feedMsg2(t *testing.T, hh *HandshakeHostInfo, p []byte) (*fragment.Assembly, fragment.Header, bool) {
+// feedMsg2 puts one packet through an attempt's slots. It returns the assembly that took it, the packet's symbol size
+// and whether the assembly is ready.
+func feedMsg2(t *testing.T, hh *HandshakeHostInfo, p []byte) (*fragment.Assembly, int, bool) {
 	t.Helper()
 	fh, sym, err := fragment.Parse(p[header.Len:])
 	require.NoError(t, err)
-	a := hh.slotFor(fh)
+	a := hh.slotFor(fh, sym)
 	require.NotNil(t, a)
 	ready, err := a.Add(fh, sym)
 	require.NoError(t, err)
-	return a, fh, ready
+	return a, len(sym), ready
 }
 
 func slotsUsed(hh *HandshakeHostInfo) (n int, ids []uint32) {
@@ -839,15 +841,13 @@ func TestMsg2Slots(t *testing.T) {
 		feedMsg2(t, hh, pktsB[1])
 		feedMsg2(t, hh, pktsC[0])
 		pktsD := msg2Fragments(t, msgC, 3003)
-		d, fh, _ := feedMsg2(t, hh, pktsD[0])
+		d, size, _ := feedMsg2(t, hh, pktsD[0])
 		_, ids := slotsUsed(hh)
 		assert.ElementsMatch(t, []uint32{1001, 3003}, ids)
 
-		l, err := fh.Layout()
-		require.NoError(t, err)
 		b, _, _ := feedMsg2(t, hh, pktsB[2])
-		assert.Equal(t, 3*l.SymbolSize, b.Stored(), "B kept its symbols")
-		assert.Equal(t, l.SymbolSize, d.Stored())
+		assert.Equal(t, 3*size, b.Stored(), "B kept its symbols")
+		assert.Equal(t, size, d.Stored())
 	})
 
 	t.Run("a different MsgLen under the same FragID starts the slot over", func(t *testing.T) {
@@ -855,10 +855,19 @@ func TestMsg2Slots(t *testing.T) {
 		feedMsg2(t, hh, pktsB[0])
 		feedMsg2(t, hh, pktsB[1])
 		shorter := msg2Fragments(t, msgB[:9000], 1001)
-		a, fh, _ := feedMsg2(t, hh, shorter[0])
-		l, err := fh.Layout()
-		require.NoError(t, err)
-		assert.Equal(t, l.SymbolSize, a.Stored())
+		a, size, _ := feedMsg2(t, hh, shorter[0])
+		assert.Equal(t, size, a.Stored())
+		n, ids := slotsUsed(hh)
+		assert.Equal(t, 1, n)
+		assert.Equal(t, []uint32{1001}, ids)
+	})
+
+	t.Run("a different symbol size under the same FragID starts the slot over", func(t *testing.T) {
+		hh := &HandshakeHostInfo{}
+		feedMsg2(t, hh, pktsB[0])
+		feedMsg2(t, hh, pktsB[1])
+		a, size, _ := feedMsg2(t, hh, append(slices.Clone(pktsB[2]), 0))
+		assert.Equal(t, size, a.Stored())
 		n, ids := slotsUsed(hh)
 		assert.Equal(t, 1, n)
 		assert.Equal(t, []uint32{1001}, ids)
