@@ -833,7 +833,10 @@ func TestMsg2Slots(t *testing.T) {
 		hh := &HandshakeHostInfo{}
 		feedMsg2(t, hh, pktsB[0])
 		feedMsg2(t, hh, pktsB[1])
-		a, size, _ := feedMsg2(t, hh, append(slices.Clone(pktsB[2]), 0))
+		// K = 10 rather than 9: symbols of 963 bytes rather than 1070.
+		other := append(slices.Clone(pktsB[2][:header.Len+fragment.HeaderLen]), make([]byte, 963)...)
+		a, size, _ := feedMsg2(t, hh, other)
+		require.Equal(t, 963, size)
 		assert.Equal(t, size, a.Stored())
 		n, ids := slotsUsed(hh)
 		assert.Equal(t, 1, n)

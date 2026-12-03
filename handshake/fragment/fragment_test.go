@@ -3,7 +3,6 @@ package fragment
 import (
 	"bytes"
 	"math/rand/v2"
-	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -91,16 +90,28 @@ func TestParse(t *testing.T) {
 	_, _, err = Parse(b[:HeaderLen-1])
 	require.ErrorIs(t, err, ErrShortFragment)
 
-	// The symbol size is the sender's choice: K follows from it and MsgLen.
-	for _, size := range []int{999, 1001, 3000, 9000, 47} {
+	// The symbol size is the sender's choice of K: any balanced layout, the
+	// padding less than K bytes, of at most MaxDataSymbols.
+	for _, size := range []int{3000, 1500, 1000, 750, 47} {
 		_, sym, err = Parse(append(h.Encode(nil), make([]byte, size)...))
 		require.NoError(t, err, "size %d", size)
 		assert.Len(t, sym, size)
 	}
-	_, _, err = Parse(b[:HeaderLen])
-	require.ErrorIs(t, err, ErrSymbolSize, "an empty symbol")
-	_, _, err = Parse(append(h.Encode(nil), make([]byte, 46)...))
-	require.ErrorIs(t, err, ErrSymbolSize, "more than MaxDataSymbols")
+	for _, tc := range []struct {
+		size int
+		why  string
+	}{
+		{0, "an empty symbol"},
+		{46, "more than MaxDataSymbols"},
+		{1001, "padded past what K = 3 needs"},
+		{999, "K = 4, padded past what it needs"},
+		{1160, "this sender's largest symbol, unbalanced"},
+		{3001, "bigger than the message"},
+		{9000, "far bigger than the message"},
+	} {
+		_, _, err = Parse(append(h.Encode(nil), make([]byte, tc.size)...))
+		require.ErrorIs(t, err, ErrSymbolSize, tc.why)
+	}
 
 	bad := Header{FragID: 0, MsgLen: 3000}.Encode(nil)
 	_, _, err = Parse(append(bad, make([]byte, 1000)...))
@@ -151,7 +162,6 @@ func TestOtherSymbolSizes(t *testing.T) {
 	}{
 		{"smaller", msg, 500},
 		{"larger", msg, 1400},
-		{"unbalanced", append(slices.Clone(msg), make([]byte, 4*1400-len(msg))...), 1400},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			enc, err := fec.NewEncoder(tc.enc, tc.max)
@@ -632,13 +642,15 @@ func FuzzTable(f *testing.F) {
 			ops = ops[4:]
 
 			h := Header{FragID: fragID, MsgLen: msgLen, Index: index}
-			// Mostly the size a Sender would use; sometimes another, which a
-			// message already assembling at this key does not take.
-			size := MaxSymbolSize
+			// Mostly the layout a Sender would use; sometimes another, whose
+			// symbols a message already assembling at this key does not take.
+			l, err := fec.NewLayout(int(msgLen), MaxSymbolSize)
+			require.NoError(t, err)
 			if index%11 == 0 {
-				size = int(msgLen)/2 + 1
+				l, err = fec.NewLayout(int(msgLen), l.SymbolSize/2+1)
+				require.NoError(t, err)
 			}
-			l, err := h.Layout(size)
+			l, err = h.Layout(l.SymbolSize)
 			require.NoError(t, err)
 			sym := make([]byte, l.SymbolSize)
 			if index%7 == 0 {

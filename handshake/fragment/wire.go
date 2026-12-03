@@ -53,7 +53,7 @@ var (
 	ErrMsgLen        = errors.New("fragment has a zero MsgLen")
 	ErrFlags         = errors.New("fragment has reserved flags set")
 	ErrNoCookie      = errors.New("fragment is too short for its cookie")
-	ErrSymbolSize    = errors.New("fragment symbol is too short for its MsgLen")
+	ErrSymbolSize    = errors.New("fragment symbol size does not fit its MsgLen")
 	ErrSubtype       = errors.New("handshake subtype has no fragmented form")
 )
 
@@ -85,13 +85,17 @@ func (h Header) Encode(b []byte) []byte {
 }
 
 // Layout returns the symbol layout of a message with the header's MsgLen
-// carried in symbols of symbolSize bytes.
+// carried in symbols of symbolSize bytes. A receiver accepts only a balanced
+// layout of at most MaxDataSymbols, as fec.NewLayout makes for any largest
+// symbol: the symbols are as even as K allows, so the padding is less than K
+// bytes. That leaves a sender one choice, K, and rules out a symbol bigger than
+// the message or one padded out past what its K needs.
 func (h Header) Layout(symbolSize int) (fec.Layout, error) {
 	l, err := fec.SymbolLayout(int(h.MsgLen), symbolSize)
 	if err != nil {
-		return fec.Layout{}, err
+		return fec.Layout{}, ErrSymbolSize
 	}
-	if l.K > MaxDataSymbols {
+	if l.K > MaxDataSymbols || l.K*l.SymbolSize-l.MsgLen >= l.K {
 		return fec.Layout{}, ErrSymbolSize
 	}
 	return l, nil
