@@ -5,7 +5,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/flynn/noise"
+	"github.com/DefinedNet/noise"
 	"github.com/slackhq/nebula/cert"
 	ct "github.com/slackhq/nebula/cert_test"
 	"github.com/slackhq/nebula/header"
@@ -518,7 +518,7 @@ func TestMachineExpiredCert(t *testing.T) {
 	expiredCS := &testCertState{
 		version: cert.Version2,
 		creds: map[cert.Version]*Credential{
-			cert.Version2: NewCredential(expCert, expHsBytes, expKey, ncs),
+			cert.Version2: mustCredential(t, expCert, expHsBytes, expKey, ncs),
 		},
 	}
 
@@ -548,7 +548,7 @@ func TestMachineNoCertNetworks(t *testing.T) {
 	noNetCS := &testCertState{
 		version: cert.Version2,
 		creds: map[cert.Version]*Credential{
-			cert.Version2: NewCredential(ca, caHsBytes, caKey, ncs),
+			cert.Version2: mustCredential(t, ca, caHsBytes, caKey, ncs),
 		},
 	}
 
@@ -614,8 +614,8 @@ func TestMachineVersionNegotiation(t *testing.T) {
 		return &testCertState{
 			version: cert.Version1,
 			creds: map[cert.Version]*Credential{
-				cert.Version1: NewCredential(respCertV1, respHsV1, respKey, ncs),
-				cert.Version2: NewCredential(respCertV2, respHsV2, respKey, ncs),
+				cert.Version1: mustCredential(t, respCertV1, respHsV1, respKey, ncs),
+				cert.Version2: mustCredential(t, respCertV2, respHsV2, respKey, ncs),
 			},
 		}
 	}
@@ -662,7 +662,7 @@ func TestMachineVersionNegotiation(t *testing.T) {
 		respCS := &testCertState{
 			version: cert.Version1,
 			creds: map[cert.Version]*Credential{
-				cert.Version1: NewCredential(respCert, respHs, respKey, ncs),
+				cert.Version1: mustCredential(t, respCert, respHs, respKey, ncs),
 			},
 		}
 

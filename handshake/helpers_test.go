@@ -5,7 +5,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/flynn/noise"
+	"github.com/DefinedNet/noise"
 	"github.com/slackhq/nebula/cert"
 	ct "github.com/slackhq/nebula/cert_test"
 	"github.com/slackhq/nebula/header"
@@ -48,7 +48,7 @@ func newTestCertStateWithCipher(
 	return &testCertState{
 		version: cert.Version2,
 		creds: map[cert.Version]*Credential{
-			cert.Version2: NewCredential(c, hsBytes, priv, ncs),
+			cert.Version2: mustCredential(t, c, hsBytes, priv, ncs),
 		},
 	}
 }
@@ -113,4 +113,12 @@ func doFullHandshake(
 	require.NotNil(t, initResult)
 
 	return initResult, respResult
+}
+
+// mustCredential is NewCredential for a certificate and key known to be good.
+func mustCredential(t testing.TB, c cert.Certificate, hsBytes, privateKey []byte, cipherSuite noise.CipherSuite) *Credential {
+	t.Helper()
+	cred, err := NewCredential(c, hsBytes, privateKey, cipherSuite)
+	require.NoError(t, err)
+	return cred
 }

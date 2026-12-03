@@ -15,6 +15,7 @@ import (
 func init() {
 	curves[Curve_P256] = &curveInfo{
 		flags:        []string{"P256"},
+		v1:           true,
 		fipsApproved: true,
 		hash:         crypto.SHA256,
 

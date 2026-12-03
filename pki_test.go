@@ -59,7 +59,7 @@ func TestNewCipherSuite(t *testing.T) {
 			curve:           cert.Curve_CURVE25519,
 			cipher:          "aesgcm",
 			fips140Enforced: true,
-			wantErr:         "pki: use of Curve25519 is not allowed in FIPS 140-only mode",
+			wantErr:         "pki: use of CURVE25519 is not allowed in FIPS 140-only mode",
 		},
 		{
 			name:            "chachapoly rejected when enforced",
@@ -75,7 +75,7 @@ func TestNewCipherSuite(t *testing.T) {
 			curve:           cert.Curve_CURVE25519,
 			cipher:          "chachapoly",
 			fips140Enforced: true,
-			wantErr:         "pki: use of Curve25519 is not allowed in FIPS 140-only mode",
+			wantErr:         "pki: use of CURVE25519 is not allowed in FIPS 140-only mode",
 		},
 	}
 
@@ -293,7 +293,7 @@ func TestLoadCAPoolSkipsUnsupported(t *testing.T) {
 	require.EqualError(t, err, "no valid CA certificates present")
 
 	// A CA for a newer curve is skipped the same way
-	pool, err = load(append(append([]byte{}, cert_test.WithCurve(caPEM, cert.Curve(2))...), caPEM...))
+	pool, err = load(append(append([]byte{}, cert_test.WithCurve(caPEM, cert.Curve(9))...), caPEM...))
 	require.NoError(t, err)
 	assert.Len(t, pool.CAs, 1)
 	assert.Contains(t, pool.CAs, fp)
@@ -309,7 +309,7 @@ func TestPKICertSkipsUnsupported(t *testing.T) {
 	_, _, keyPEM, certPEM := cert_test.NewTestCert(cert.Version2, cert.Curve_CURVE25519, ca, caKey, "host", time.Time{}, time.Time{}, []netip.Prefix{netip.MustParsePrefix("10.1.0.2/24")}, nil, nil)
 	newVersionPEM := pem.EncodeToMemory(&pem.Block{Type: "NEBULA CERTIFICATE V9", Bytes: []byte{0x30, 0x00}})
 	_, _, _, otherPEM := cert_test.NewTestCert(cert.Version2, cert.Curve_CURVE25519, ca, caKey, "host", time.Time{}, time.Time{}, []netip.Prefix{netip.MustParsePrefix("10.1.0.2/24")}, nil, nil)
-	newCurvePEM := cert_test.WithCurve(otherPEM, cert.Curve(2))
+	newCurvePEM := cert_test.WithCurve(otherPEM, cert.Curve(9))
 
 	load := func(crt []byte) (*PKI, error) {
 		c := config.NewC(test.NewLogger())
@@ -333,7 +333,7 @@ func TestPKICertSkipsUnsupported(t *testing.T) {
 	require.ErrorIs(t, err, cert.ErrUnknownCurve)
 	require.ErrorContains(t, err, "no valid certificates found in pki.cert")
 	require.ErrorContains(t, err, "certificate 1: certificate version unrecognized")
-	require.ErrorContains(t, err, `certificate 2: "host": certificate curve unrecognized: 2`)
+	require.ErrorContains(t, err, `certificate 2: "host": certificate curve unrecognized: 9`)
 
 	// Anything after the last certificate that isn't one is still an error, as is a block that never ends
 	_, err = load(append(append([]byte{}, certPEM...), "trailing garbage\n"...))
@@ -345,10 +345,10 @@ func TestPKICertSkipsUnsupported(t *testing.T) {
 
 	// A newer curve is skipped before anything else is checked, the same as a newer version that can't be parsed
 	_, _, _, netCAPEM := cert_test.NewTestCaCert(cert.Version2, cert.Curve_CURVE25519, time.Time{}, time.Time{}, []netip.Prefix{netip.MustParsePrefix("10.1.0.0/16")}, nil, nil)
-	_, err = load(cert_test.WithCurve(netCAPEM, cert.Curve(2)))
+	_, err = load(cert_test.WithCurve(netCAPEM, cert.Curve(9)))
 	require.ErrorIs(t, err, cert.ErrUnknownCurve)
 	oldCA, _, oldCAKey, _ := cert_test.NewTestCaCert(cert.Version2, cert.Curve_CURVE25519, time.Now().Add(-3*time.Hour), time.Now().Add(time.Hour), nil, nil, nil)
 	_, _, _, expiredHostPEM := cert_test.NewTestCert(cert.Version2, cert.Curve_CURVE25519, oldCA, oldCAKey, "host", time.Now().Add(-2*time.Hour), time.Now().Add(-time.Hour), []netip.Prefix{netip.MustParsePrefix("10.1.0.2/24")}, nil, nil)
-	_, err = load(append(append([]byte{}, cert_test.WithCurve(expiredHostPEM, cert.Curve(2))...), certPEM...))
+	_, err = load(append(append([]byte{}, cert_test.WithCurve(expiredHostPEM, cert.Curve(9))...), certPEM...))
 	require.NoError(t, err)
 }

@@ -2,11 +2,28 @@ package handshake
 
 import (
 	"crypto"
+	"errors"
 	"fmt"
 
-	"github.com/flynn/noise"
+	"github.com/DefinedNet/noise"
 	"github.com/slackhq/nebula/cert"
 )
+
+var ErrInvalidKEMKey = errors.New("peer sent an invalid ML-KEM encapsulation key")
+
+// curveSuite is what a curve brings to a handshake beyond its certificate.
+type curveSuite struct {
+	// dh is the curve's DH function, the classical half on a hybrid curve, and dhPKCS11 the one for keys held in a
+	// PKCS#11 module, nil when the curve has none.
+	dh       noise.DHFunc
+	dhPKCS11 noise.DHFunc
+	// newKEM, on a hybrid curve, expands a static KEM seed once and returns a function that makes the KEM for one
+	// handshake.
+	newKEM func(staticSeed []byte) (func() noise.KEMFunc, error)
+}
+
+// curveSuites holds a suite for each curve this version supports. Each curve adds itself from its own file.
+var curveSuites = map[cert.Curve]curveSuite{}
 
 // noiseHashes are the noise library's forms of the hashes curves use, see cert.Curve.Hash.
 var noiseHashes = map[crypto.Hash]noise.HashFunc{
@@ -21,4 +38,20 @@ func CurveHash(curve cert.Curve) (noise.HashFunc, error) {
 		return nil, fmt.Errorf("unsupported hash for curve %s: %s", curve, curve.Hash())
 	}
 	return h, nil
+}
+
+// CurveDH returns the DH function of curve, the classical half on a hybrid curve, for a key in memory or, with
+// pkcs11, in a PKCS#11 module.
+func CurveDH(curve cert.Curve, pkcs11 bool) (noise.DHFunc, error) {
+	s, ok := curveSuites[curve]
+	if !ok {
+		return nil, fmt.Errorf("unsupported curve: %s", curve)
+	}
+	if !pkcs11 {
+		return s.dh, nil
+	}
+	if s.dhPKCS11 == nil {
+		return nil, fmt.Errorf("pki: %s is not supported with PKCS#11 keys", curve)
+	}
+	return s.dhPKCS11, nil
 }

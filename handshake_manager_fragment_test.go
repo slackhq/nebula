@@ -182,7 +182,9 @@ func TestShouldFragment(t *testing.T) {
 		{fragmentNever, small, true, false},
 	} {
 		hm.frag.Store(&fragmentConfig{mode: tc.mode})
-		assert.Equal(t, tc.want, hm.shouldFragment(tc.msgLen, tc.answeringFragments), "%+v", tc)
+		assert.Equal(t, tc.want, hm.shouldFragment(header.HandshakeIXPSK0, tc.msgLen, tc.answeringFragments), "%+v", tc)
+		// Hybrid handshakes have no unfragmented form.
+		assert.True(t, hm.shouldFragment(header.HandshakeIXHybrid, tc.msgLen, tc.answeringFragments), "%+v", tc)
 	}
 }
 
@@ -626,6 +628,19 @@ func TestNeverDropsFragments(t *testing.T) {
 	assert.Nil(t, hh.sender)
 	assert.Empty(t, conn.take())
 
+	// Nor do a classical node's fragments get in labelled as the hybrid pattern, which has no unfragmented form.
+	reply[1] = byte(header.HandshakeIXHybridFragmented)
+	rh.Subtype = header.HandshakeIXHybridFragmented
+	hm.HandleIncoming(via, reply, rh)
+	assert.Nil(t, hh.sender, "a hybrid cookie reply does not switch a classical never node to fragments")
+	hp := append([]byte(nil), p...)
+	hp[1] = byte(header.HandshakeIXHybridFragmented)
+	hh2 := *h
+	hh2.Subtype = header.HandshakeIXHybridFragmented
+	hm.HandleIncoming(via, hp, &hh2)
+	assert.Zero(t, hm.fragTable.Len())
+	assert.Empty(t, conn.take())
+
 	hm.frag.Store(&fragmentConfig{mode: fragmentAuto})
 	hm.HandleIncoming(via, p, h)
 	assert.Equal(t, 1, hm.fragTable.Len(), "auto reassembles")
@@ -882,6 +897,35 @@ func TestRepairWanted(t *testing.T) {
 	assert.False(t, hm.repairWanted(repairOwner{hostinfo: tunnel}), "nothing once the manager stops")
 }
 
+// A responder's msg2 repair lasts as long as its tunnel when msg2 ends the handshake, and only until msg3 completes it
+// when the responder waits for msg3: msg3 proves msg2 arrived.
+func TestResponseRepairOwner(t *testing.T) {
+	hm, _ := newFragTestManager(t)
+
+	ix := &HostInfo{localIndexId: 1, ConnectionState: &ConnectionState{}}
+	hm.mainHostMap.Lock()
+	hm.mainHostMap.Indexes[ix.localIndexId] = ix
+	hm.mainHostMap.Unlock()
+	assert.True(t, hm.repairWanted(responseRepairOwner(ix)), "IX responder, tunnel up")
+
+	waiting := &HostInfo{localIndexId: 2}
+	owner := responseRepairOwner(waiting)
+	hm.Lock()
+	hm.indexes[waiting.localIndexId] = &HandshakeHostInfo{hostinfo: waiting}
+	hm.Unlock()
+	assert.True(t, hm.repairWanted(owner), "responder waiting for msg3")
+
+	// msg3 completes it: the responder leaves the indexes and its tunnel goes live.
+	hm.Lock()
+	delete(hm.indexes, waiting.localIndexId)
+	hm.Unlock()
+	waiting.ConnectionState = &ConnectionState{}
+	hm.mainHostMap.Lock()
+	hm.mainHostMap.Indexes[waiting.localIndexId] = waiting
+	hm.mainHostMap.Unlock()
+	assert.False(t, hm.repairWanted(owner), "msg3 arrived, so msg2 did")
+}
+
 // Repair fragments go out after the repair delay, and are counted when sent; a repair whose owner ended before the
 // delay is neither sent nor counted.
 func TestSendFragmentedDelayedRepair(t *testing.T) {
@@ -914,6 +958,27 @@ func TestSendFragmentedDelayedRepair(t *testing.T) {
 	time.Sleep(20 * time.Millisecond)
 	assert.Empty(t, conn.take(), "the repair is dropped")
 	assert.Equal(t, int64(1), counter.Count()-before, "and not counted")
+}
+
+// An initiator whose msg3 can not go out at all closes the tunnel it just made, rather than keep one the responder can
+// never complete and no confirmation deadline would ever close.
+func TestStartHybridConfirmUnsendable(t *testing.T) {
+	hm, conn := newFragTestManager(t)
+	hm.f.hostMap = hm.mainHostMap
+	hm.f.lightHouse = hm.lightHouse
+	hostinfo := &HostInfo{localIndexId: 42, vpnAddrs: []netip.Addr{netip.MustParseAddr("10.0.0.2")}}
+	hm.mainHostMap.unlockedAddHostInfo(hostinfo, hm.f)
+
+	msg3 := make([]byte, header.Len, header.Len+100)
+	header.Encode(msg3, header.Version, header.Handshake, header.HandshakeIXHybrid, 7, 3)
+	msg3 = append(msg3, make([]byte, 100)...)
+
+	// Relayed, but with no relay to send through.
+	ok := hm.startHybridConfirm(ViaSender{IsRelayed: true}, hostinfo, msg3, 3)
+	assert.False(t, ok)
+	assert.Nil(t, hm.mainHostMap.QueryIndex(42), "the tunnel is closed")
+	assert.Empty(t, hm.hybrid.confirms, "and nothing waits on it")
+	assert.Empty(t, conn.take())
 }
 
 // A relay coming up sends the pending handshake through it at once, the attempt's packets as they are, rather than

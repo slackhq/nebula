@@ -7,7 +7,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/flynn/noise"
+	"github.com/DefinedNet/noise"
 	"github.com/rcrowley/go-metrics"
 	"github.com/slackhq/nebula/cert"
 	ct "github.com/slackhq/nebula/cert_test"
@@ -41,7 +41,8 @@ func runTestHandshake(t *testing.T) (initR, respR *handshake.Result) {
 		hsBytes, err := c.MarshalForHandshakes()
 		require.NoError(t, err)
 		ncs := noise.NewCipherSuite(noise.DH25519, noise.CipherChaChaPoly, noise.HashSHA256)
-		cred := handshake.NewCredential(c, hsBytes, priv, ncs)
+		cred, err := handshake.NewCredential(c, hsBytes, priv, ncs)
+		require.NoError(t, err)
 		return func(v cert.Version) *handshake.Credential {
 			if v == cert.Version2 {
 				return cred

@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/slackhq/nebula/config"
+	"github.com/slackhq/nebula/handshake"
 	"github.com/slackhq/nebula/handshake/fragment"
 	"github.com/slackhq/nebula/header"
 )
@@ -36,8 +37,8 @@ const (
 	fragMsg2Slots = 2
 )
 
-// fragmentMode says when this node sends its own handshake messages as fragments. It reassembles fragments from others
-// unless the mode is never.
+// fragmentMode says when this node sends its own classical handshake messages as fragments. It reassembles fragments
+// of them from others unless the mode is never. Hybrid handshakes always travel as fragments, they have no other way.
 type fragmentMode int
 
 const (
@@ -112,11 +113,14 @@ func (hm *HandshakeManager) reloadFragment(c *config.C, r *config.Reload) {
 	)
 }
 
-// shouldFragment decides whether a handshake message goes as fragments: always or never as configured, and otherwise
-// when it does not fit one packet or answers a msg1 that came as fragments, whose sender can reassemble them. A
-// message to a peer that can not reassemble goes as fragments anyway when it does not fit, since a packet that size
-// would need IP fragmentation, which too many paths drop.
-func (hm *HandshakeManager) shouldFragment(msgLen int, answeringFragments bool) bool {
+// shouldFragment decides whether a handshake message goes as fragments: always for a hybrid one, always or never as
+// configured for a classical one, and otherwise when it does not fit one packet or answers a msg1 that came as
+// fragments, whose sender can reassemble them. A message to a peer that can not reassemble goes as fragments anyway
+// when it does not fit, since a packet that size would need IP fragmentation, which too many paths drop.
+func (hm *HandshakeManager) shouldFragment(subtype header.MessageSubType, msgLen int, answeringFragments bool) bool {
+	if handshake.IsHybrid(patternOf(subtype)) {
+		return true
+	}
 	switch hm.fragConfig().mode {
 	case fragmentAlways:
 		return true
@@ -233,7 +237,7 @@ func reassembled(h *header.H, pkt []byte) []byte {
 // fragmentStage0 prepares the initiator's msg1 as fragments, named by its local index, when it should travel so.
 func (hm *HandshakeManager) fragmentStage0(hh *HandshakeHostInfo, msg []byte) error {
 	hh.sender = nil
-	if !hm.shouldFragment(len(msg), false) {
+	if !hm.shouldFragment(header.MessageSubType(msg[1]), len(msg), false) {
 		return nil
 	}
 	return hm.useFragments(hh, msg)
@@ -297,6 +301,9 @@ func (hm *HandshakeManager) handleFragment(via ViaSender, packet []byte, h *head
 
 	switch h.MessageCounter {
 	case 1:
+		if !hm.answersPattern(via, h.Subtype) {
+			return
+		}
 		if h.RemoteIndex != 0 {
 			hm.l.Debug("dropping stage-1 handshake with non-zero RemoteIndex",
 				"from", via, "remoteIndex", h.RemoteIndex)
@@ -338,8 +345,19 @@ func (hm *HandshakeManager) handleFragment(via ViaSender, packet []byte, h *head
 		in := msg1Info{fragmented: true, validated: validated, received: res.Received}
 		hm.beginHandshake(via, reassembled(h, res.Packet), h, in)
 
-	case 2:
-		if hh := hm.queryIndex(h.RemoteIndex); hh != nil {
+	default:
+		// Any later message continues the handshake pending under its index, and that handshake's role says which
+		// message it reads next: an initiator msg2, a hybrid responder msg3. The counter is not authenticated, so it
+		// does not choose.
+		hh := hm.queryIndex(h.RemoteIndex)
+		switch {
+		case hh == nil:
+			if handshake.IsHybrid(patternOf(h.Subtype)) {
+				hm.reconfirmHybrid(h.RemoteIndex)
+			}
+		case hh.responder != nil:
+			hm.continueHybridResponder(via, hh, h, fh, sym)
+		default:
 			hm.continueFragmented(via, hh, h, fh, sym)
 		}
 	}
@@ -352,14 +370,8 @@ func (hm *HandshakeManager) handleFragment(via ViaSender, packet []byte, h *head
 // next answer, so about repair of every K retries are answered twice, never one fewer than once. It returns false for
 // a fragment of any other message, which goes on to be reassembled.
 func (hm *HandshakeManager) answerRepeat(via ViaSender, key fragKey, fh fragment.Header, sym []byte, received int, now time.Time) bool {
-	hostinfo := hm.mainHostMap.QueryReverseIndex(fh.FragID)
+	hostinfo := hm.answeredMsg1(fh, sym)
 	if hostinfo == nil {
-		return false
-	}
-	// A responder keeps both messages; an initiator keeps no msg2.
-	msg1 := hostinfo.HandshakePacket[handshakePacketStage0]
-	msg2 := hostinfo.HandshakePacket[handshakePacketStage2]
-	if msg2 == nil || !fragment.Matches(msg1, fh, sym) {
 		return false
 	}
 	l, err := fh.Layout()
@@ -373,6 +385,27 @@ func (hm *HandshakeManager) answerRepeat(via ViaSender, key fragKey, fh fragment
 	validated := via.IsRelayed || (fh.HasCookie() && hm.cookies.valid(key, fh.Cookie, now))
 	hm.answerAlreadySeen(via, hostinfo, msg1Info{fragmented: true, validated: validated, received: got})
 	return true
+}
+
+// answeredMsg1 returns the responder side of the handshake whose msg1 a fragment is part of: the tunnel it made, or a
+// hybrid responder still waiting for msg3, found by the fragment's FragID, the initiator's index, and only when the
+// fragment's symbol matches the msg1 cached there. A responder keeps both messages; an initiator keeps no msg2.
+func (hm *HandshakeManager) answeredMsg1(fh fragment.Header, sym []byte) *HostInfo {
+	answered := func(hostinfo *HostInfo) bool {
+		return hostinfo != nil && hostinfo.HandshakePacket[handshakePacketStage2] != nil &&
+			fragment.Matches(hostinfo.HandshakePacket[handshakePacketStage0], fh, sym)
+	}
+	if hostinfo := hm.mainHostMap.QueryReverseIndex(fh.FragID); answered(hostinfo) {
+		return hostinfo
+	}
+	hm.RLock()
+	defer hm.RUnlock()
+	for _, hh := range hm.hybrid.responders {
+		if hh.responder.initiator == fh.FragID && answered(hh.hostinfo) {
+			return hh.hostinfo
+		}
+	}
+	return nil
 }
 
 // continueFragmented collects msg2 fragments for an initiator's attempt, one slot per responder FragID, and processes
@@ -408,8 +441,9 @@ func (hm *HandshakeManager) continueFragmented(via ViaSender, hh *HandshakeHostI
 // index in the main hostmap.
 //
 // An initiator's msg1 repair is pendingOnly: a completed handshake no longer needs msg1, though Complete moves the same
-// hostinfo to the main hostmap. A responder's msg2 repair is wanted after its tunnel is up, which for IX is before msg2
-// is sent.
+// hostinfo to the main hostmap. So is the msg2 repair of a responder waiting for msg3, which proves msg2 arrived. Any
+// other responder's msg2 repair is wanted after its tunnel is up, which for IX is before msg2 is sent; see
+// responseRepairOwner.
 type repairOwner struct {
 	hostinfo    *HostInfo
 	pendingOnly bool

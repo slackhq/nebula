@@ -6,7 +6,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/flynn/noise"
+	"github.com/DefinedNet/noise"
 	"github.com/gaissmai/bart"
 	"github.com/rcrowley/go-metrics"
 	"github.com/slackhq/nebula/cert"
@@ -252,7 +252,9 @@ func TestBlocklistedHandshakeLogLevelAndCounter(t *testing.T) {
 		certBytes, err := c.MarshalForHandshakes()
 		require.NoError(t, err)
 		cipherSuite := noise.NewCipherSuite(noise.DH25519, noise.CipherChaChaPoly, noise.HashSHA256)
-		return c, handshake.NewCredential(c, certBytes, privateKey, cipherSuite)
+		cred, err := handshake.NewCredential(c, certBytes, privateKey, cipherSuite)
+		require.NoError(t, err)
+		return c, cred
 	}
 
 	initiatorCert, initiatorCredential := newCredential("initiator", "10.0.0.1/24")
@@ -281,14 +283,16 @@ func TestBlocklistedHandshakeLogLevelAndCounter(t *testing.T) {
 	hm.f = &Interface{pki: pki, l: logger}
 	via := ViaSender{UdpAddr: netip.MustParseAddrPort("198.51.100.7:4242")}
 
-	hm.beginHandshake(via, packet, nil, msg1Info{})
+	h := &header.H{}
+	require.NoError(t, h.Parse(packet))
+	hm.beginHandshake(via, packet, h, msg1Info{})
 	entry := findEntry(t, handler.entries, "Failed to process handshake packet")
 	assert.Equal(t, slog.LevelDebug, entry.Level)
 	require.ErrorIs(t, entry.Attrs["error"].(error), cert.ErrBlockListed)
 	assert.Equal(t, int64(1), hm.metricRejectedBlocklisted.Count())
 
 	handler.entries = nil
-	hm.beginHandshake(via, nil, nil, msg1Info{})
+	hm.beginHandshake(via, nil, h, msg1Info{})
 	entry = findEntry(t, handler.entries, "Failed to process handshake packet")
 	assert.Equal(t, slog.LevelError, entry.Level)
 	assert.Equal(t, int64(1), hm.metricRejectedBlocklisted.Count())

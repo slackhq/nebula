@@ -13,6 +13,7 @@ import (
 func init() {
 	curves[Curve_CURVE25519] = &curveInfo{
 		flags:        []string{"25519", "X25519", "Curve25519", "CURVE25519"},
+		v1:           true,
 		fipsApproved: false,
 		hash:         crypto.SHA256,
 

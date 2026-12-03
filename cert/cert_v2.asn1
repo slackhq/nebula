@@ -5,7 +5,13 @@ Time ::= INTEGER (0..18446744073709551615) -- Seconds since unix epoch, uint64 m
 Network ::= OCTET STRING (SIZE (5 | 17)) -- IP addresses are 4 or 16 bytes + 1 byte for the prefix length
 Curve ::= ENUMERATED {
     curve25519 (0),
-    p256 (1)
+    p256 (1),
+    -- 2 to 5 are reserved for secp256k1, P384, Ed448 and P521.
+    -- Hybrid curves: a host's publicKey holds a DH key and a KEM encapsulation key,
+    -- a CA's an RFC 10073 composite ML-DSA key, and its signature a composite signature.
+    -- The fingerprint, and so the issuer, is SHA-512 rather than SHA-256.
+    ed25519-mlkem768-mldsa65 (6),
+    p384-mlkem1024-mldsa87 (7)
 }
 
 -- The maximum size of a certificate must not exceed 65536 bytes
