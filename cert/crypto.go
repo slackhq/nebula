@@ -179,11 +179,10 @@ func EncryptAndMarshalSigningPrivateKey(curve Curve, b []byte, passphrase []byte
 		return nil, err
 	}
 
-	ci := curves[curve]
-	if ci == nil {
-		return nil, fmt.Errorf("invalid curve: %v", curve)
+	if _, err := curveFor(curve); err != nil {
+		return nil, err
 	}
-	return pem.EncodeToMemory(&pem.Block{Type: ci.encryptedSigningPrivateKeyBanner, Bytes: b}), nil
+	return marshalKey(curve, encryptedSigningPrivateKey, b), nil
 }
 
 // UnmarshalNebulaEncryptedData will unmarshal a protobuf byte representation of a nebula cert into its
@@ -256,7 +255,7 @@ func DecryptAndUnmarshalSigningPrivateKey(passphrase, b []byte) (Curve, []byte, 
 		return curve, nil, r, fmt.Errorf("input did not contain a valid PEM encoded block")
 	}
 
-	curve, ci := curveByBanner(k.Type, func(ci *curveInfo) string { return ci.encryptedSigningPrivateKeyBanner })
+	curve, ci := curveByBanner(k.Type, encryptedSigningPrivateKey)
 	if ci == nil {
 		return curve, nil, r, fmt.Errorf("bytes did not contain a proper nebula encrypted Ed25519/ECDSA private key banner")
 	}
@@ -277,8 +276,8 @@ func DecryptAndUnmarshalSigningPrivateKey(passphrase, b []byte) (Curve, []byte, 
 		return curve, nil, r, fmt.Errorf("unsupported encryption algorithm: %s", ned.EncryptionMetadata.EncryptionAlgorithm)
 	}
 
-	if len(bytes) != ci.signingPrivateKeySize {
-		return curve, nil, r, fmt.Errorf("key was not %d bytes, is invalid %s private key", ci.signingPrivateKeySize, ci.signingKeyName)
+	if _, size, name := ci.key(curve, encryptedSigningPrivateKey); len(bytes) != size {
+		return curve, nil, r, fmt.Errorf("key was not %d bytes, is invalid %s", size, name)
 	}
 
 	return curve, bytes, r, nil

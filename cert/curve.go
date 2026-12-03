@@ -3,6 +3,7 @@ package cert
 import (
 	"crypto"
 	"fmt"
+	"maps"
 	"slices"
 )
 
@@ -10,8 +11,6 @@ import (
 // and of its CA keys, which sign, and how its keys are written down. Each curve this version supports is an entry in
 // curves; a certificate on any other curve is unknown, see Curve.Known.
 type curveInfo struct {
-	// name is how messages name the curve.
-	name string
 	// flags are the names nebula-cert -curve accepts for the curve, the first being the one its help shows.
 	flags []string
 	// fipsApproved is whether FIPS 140-only mode allows the curve's algorithms.
@@ -73,30 +72,14 @@ func (c Curve) FIPSApproved() bool {
 	return ci != nil && ci.fipsApproved
 }
 
-// Name returns how messages name curve c.
-func (c Curve) Name() string {
-	if ci := curves[c]; ci != nil {
-		return ci.name
+// CurveFlags returns how nebula-cert -curve names each curve this version supports, in curve order.
+func CurveFlags() []string {
+	cs := slices.Sorted(maps.Keys(curves))
+	out := make([]string, len(cs))
+	for i, c := range cs {
+		out[i] = curves[c].flags[0]
 	}
-	return c.String()
-}
-
-// Curves returns the curves this version supports, in order.
-func Curves() []Curve {
-	out := make([]Curve, 0, len(curves))
-	for c := range curves {
-		out = append(out, c)
-	}
-	slices.Sort(out)
 	return out
-}
-
-// CurveFlag returns how nebula-cert -curve names curve c.
-func CurveFlag(c Curve) string {
-	if ci := curves[c]; ci != nil {
-		return ci.flags[0]
-	}
-	return c.String()
 }
 
 // CurveByName returns the curve nebula-cert -curve names name, by any of its flags or by Curve.String.
@@ -134,10 +117,37 @@ func GenerateSigningKeypair(c Curve) (pub, priv []byte, err error) {
 	return ci.generateSigningKeypair()
 }
 
-// curveByBanner returns the curve whose banner, the one field picks, is b.
-func curveByBanner(b string, field func(*curveInfo) string) (Curve, *curveInfo) {
+// keyKind is one of the kinds of key a curve has, each with its own PEM banner.
+type keyKind int
+
+const (
+	hostPublicKey keyKind = iota
+	hostPrivateKey
+	signingPublicKey
+	signingPrivateKey
+	encryptedSigningPrivateKey
+)
+
+// key returns the PEM banner and size of the keys of kind k on curve c, whose entry ci is, and how messages name them.
+func (ci *curveInfo) key(c Curve, k keyKind) (banner string, size int, name string) {
+	switch k {
+	case hostPublicKey:
+		return ci.publicKeyBanner, ci.publicKeySize, c.String() + " public key"
+	case hostPrivateKey:
+		return ci.privateKeyBanner, ci.privateKeySize, c.String() + " private key"
+	case signingPublicKey:
+		return ci.signingPublicKeyBanner, ci.signingPublicKeySize, c.String() + " public key"
+	case signingPrivateKey:
+		return ci.signingPrivateKeyBanner, ci.signingPrivateKeySize, ci.signingKeyName + " private key"
+	default:
+		return ci.encryptedSigningPrivateKeyBanner, ci.signingPrivateKeySize, ci.signingKeyName + " private key"
+	}
+}
+
+// curveByBanner returns the curve whose banner for keys of kind k is b.
+func curveByBanner(b string, k keyKind) (Curve, *curveInfo) {
 	for c, ci := range curves {
-		if field(ci) == b {
+		if banner, _, _ := ci.key(c, k); banner == b {
 			return c, ci
 		}
 	}

@@ -43,11 +43,7 @@ type caFlags struct {
 
 // curveFlags lists the curves -curve takes, by the names its help shows.
 func curveFlags() string {
-	var names []string
-	for _, c := range cert.Curves() {
-		names = append(names, cert.CurveFlag(c))
-	}
-	return strings.Join(names, ", ")
+	return strings.Join(cert.CurveFlags(), ", ")
 }
 
 func defaultCurve() string {
@@ -276,11 +272,11 @@ func ca(args []string, out io.Writer, errOut io.Writer, pr PasswordReader) error
 			return fmt.Errorf("invalid curve: %s", *cf.curve)
 		}
 		if fips140.Enforced() && !curve.FIPSApproved() {
-			return fmt.Errorf("use of %s is not allowed in FIPS 140-only mode", curve.Name())
+			return fmt.Errorf("use of %s is not allowed in FIPS 140-only mode", curve)
 		}
 		pub, rawPriv, err = cert.GenerateSigningKeypair(curve)
 		if err != nil {
-			return fmt.Errorf("error while generating %s keys: %s", curve.Name(), err)
+			return fmt.Errorf("error while generating %s keys: %s", curve, err)
 		}
 	}
 

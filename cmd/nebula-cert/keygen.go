@@ -66,12 +66,12 @@ func keygen(args []string, out io.Writer, errOut io.Writer) error {
 			return fmt.Errorf("invalid curve: %s", *cf.curve)
 		}
 		if fips140.Enforced() && !curve.FIPSApproved() {
-			return fmt.Errorf("use of %s is not allowed in FIPS 140-only mode", curve.Name())
+			return fmt.Errorf("use of %s is not allowed in FIPS 140-only mode", curve)
 		}
 		var err error
 		pub, rawPriv, err = cert.GenerateKeypair(curve)
 		if err != nil {
-			return fmt.Errorf("error while generating %s keys: %s", curve.Name(), err)
+			return fmt.Errorf("error while generating %s keys: %s", curve, err)
 		}
 	}
 

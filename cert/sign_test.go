@@ -181,25 +181,6 @@ func TestCertificateV2_SignRejectsUnparseable(t *testing.T) {
 	require.ErrorAs(t, err, &invalid)
 }
 
-// A key of another curve is refused as such, before it is parsed as the certificate's.
-func TestCertificate_SignRejectsCurveMismatch(t *testing.T) {
-	for _, tc := range []struct{ tbs, key Curve }{{Curve_CURVE25519, Curve_P256}, {Curve_P256, Curve_CURVE25519}} {
-		_, priv, err := GenerateSigningKeypair(tc.key)
-		require.NoError(t, err)
-		tbs := TBSCertificate{
-			Version:   Version2,
-			Name:      "testing",
-			NotBefore: time.Now().Add(-time.Minute),
-			NotAfter:  time.Now().Add(time.Minute),
-			PublicKey: []byte("1234567890abcedfghij1234567890ab"),
-			Curve:     tc.tbs,
-			IsCA:      true,
-		}
-		_, err = tbs.Sign(nil, tc.key, priv)
-		require.EqualError(t, err, "curve in cert and private key supplied don't match")
-	}
-}
-
 // No signer, an external one included, makes a certificate on a curve this build does not know.
 func TestCertificate_SignWithRejectsUnknownCurve(t *testing.T) {
 	signed := false

@@ -145,109 +145,75 @@ func marshalCertPublicKeyToPEM(c Certificate) []byte {
 // MarshalPublicKeyToPEM returns a PEM representation of a public key used for ECDH.
 // if your public key came from a certificate, prefer Certificate.PublicKeyPEM() if possible, to avoid mistakes!
 func MarshalPublicKeyToPEM(curve Curve, b []byte) []byte {
-	ci := curves[curve]
-	if ci == nil {
-		return nil
-	}
-	return pem.EncodeToMemory(&pem.Block{Type: ci.publicKeyBanner, Bytes: b})
+	return marshalKey(curve, hostPublicKey, b)
 }
 
 // MarshalSigningPublicKeyToPEM returns a PEM representation of a public key used for signing.
 // if your public key came from a certificate, prefer Certificate.PublicKeyPEM() if possible, to avoid mistakes!
 func MarshalSigningPublicKeyToPEM(curve Curve, b []byte) []byte {
-	ci := curves[curve]
-	if ci == nil {
-		return nil
-	}
-	return pem.EncodeToMemory(&pem.Block{Type: ci.signingPublicKeyBanner, Bytes: b})
+	return marshalKey(curve, signingPublicKey, b)
 }
 
 // UnmarshalPublicKeyFromPEM will try to unmarshal the first pem block in a byte array, returning any non
 // consumed data or an error on failure. Only key-agreement (ECDH) public key banners are accepted.
 // Use UnmarshalSigningPublicKeyFromPEM for Ed25519/ECDSA banners.
 func UnmarshalPublicKeyFromPEM(b []byte) ([]byte, []byte, Curve, error) {
-	k, r := pem.Decode(b)
-	if k == nil {
-		return nil, r, 0, fmt.Errorf("input did not contain a valid PEM encoded block")
-	}
-	curve, ci := curveByBanner(k.Type, func(ci *curveInfo) string { return ci.publicKeyBanner })
-	if ci == nil {
-		return nil, r, 0, fmt.Errorf("bytes did not contain a proper public key banner")
-	}
-	expectedLen := ci.publicKeySize
-	if len(k.Bytes) != expectedLen {
-		return nil, r, 0, fmt.Errorf("key was not %d bytes, is invalid %s public key", expectedLen, curve)
-	}
-	return k.Bytes, r, curve, nil
+	return unmarshalKey(b, hostPublicKey, "public key")
 }
 
 // UnmarshalSigningPublicKeyFromPEM will try to unmarshal the first pem block in a byte array, returning any non
 // consumed data or an error on failure. Only Ed25519/ECDSA public key banners are accepted.
 // Use UnmarshalPublicKeyFromPEM for X25519/P256 (ECDH) banners.
 func UnmarshalSigningPublicKeyFromPEM(b []byte) ([]byte, []byte, Curve, error) {
-	k, r := pem.Decode(b)
-	if k == nil {
-		return nil, r, 0, fmt.Errorf("input did not contain a valid PEM encoded block")
-	}
-	curve, ci := curveByBanner(k.Type, func(ci *curveInfo) string { return ci.signingPublicKeyBanner })
-	if ci == nil {
-		return nil, r, 0, fmt.Errorf("bytes did not contain a proper Ed25519/ECDSA public key banner")
-	}
-	expectedLen := ci.signingPublicKeySize
-	if len(k.Bytes) != expectedLen {
-		return nil, r, 0, fmt.Errorf("key was not %d bytes, is invalid %s public key", expectedLen, curve)
-	}
-	return k.Bytes, r, curve, nil
+	return unmarshalKey(b, signingPublicKey, "Ed25519/ECDSA public key")
 }
 
 func MarshalPrivateKeyToPEM(curve Curve, b []byte) []byte {
-	ci := curves[curve]
-	if ci == nil {
-		return nil
-	}
-	return pem.EncodeToMemory(&pem.Block{Type: ci.privateKeyBanner, Bytes: b})
+	return marshalKey(curve, hostPrivateKey, b)
 }
 
 func MarshalSigningPrivateKeyToPEM(curve Curve, b []byte) []byte {
-	ci := curves[curve]
-	if ci == nil {
-		return nil
-	}
-	return pem.EncodeToMemory(&pem.Block{Type: ci.signingPrivateKeyBanner, Bytes: b})
+	return marshalKey(curve, signingPrivateKey, b)
 }
 
 // UnmarshalPrivateKeyFromPEM will try to unmarshal the first pem block in a byte array, returning any non
 // consumed data or an error on failure
 func UnmarshalPrivateKeyFromPEM(b []byte) ([]byte, []byte, Curve, error) {
-	k, r := pem.Decode(b)
-	if k == nil {
-		return nil, r, 0, fmt.Errorf("input did not contain a valid PEM encoded block")
-	}
-	curve, ci := curveByBanner(k.Type, func(ci *curveInfo) string { return ci.privateKeyBanner })
-	if ci == nil {
-		return nil, r, 0, fmt.Errorf("bytes did not contain a proper private key banner")
-	}
-	expectedLen := ci.privateKeySize
-	if len(k.Bytes) != expectedLen {
-		return nil, r, 0, fmt.Errorf("key was not %d bytes, is invalid %s private key", expectedLen, curve)
-	}
-	return k.Bytes, r, curve, nil
+	return unmarshalKey(b, hostPrivateKey, "private key")
 }
 
 func UnmarshalSigningPrivateKeyFromPEM(b []byte) ([]byte, []byte, Curve, error) {
+	return unmarshalKey(b, signingPrivateKey, "Ed25519/ECDSA private key")
+}
+
+// marshalKey returns the PEM form of b, a key of kind kind on curve, or nil for a curve this version does not know.
+func marshalKey(curve Curve, kind keyKind, b []byte) []byte {
+	ci := curves[curve]
+	if ci == nil {
+		return nil
+	}
+	banner, _, _ := ci.key(curve, kind)
+	return pem.EncodeToMemory(&pem.Block{Type: banner, Bytes: b})
+}
+
+// unmarshalKey unmarshals the first pem block in b as a key of kind kind, whose banners messages call what, and
+// returns the key, any non consumed data and the curve its banner names.
+func unmarshalKey(b []byte, kind keyKind, what string) ([]byte, []byte, Curve, error) {
 	k, r := pem.Decode(b)
 	if k == nil {
 		return nil, r, 0, fmt.Errorf("input did not contain a valid PEM encoded block")
 	}
-	if curve, ci := curveByBanner(k.Type, func(ci *curveInfo) string { return ci.encryptedSigningPrivateKeyBanner }); ci != nil {
-		return nil, nil, curve, ErrPrivateKeyEncrypted
+	if kind == signingPrivateKey {
+		if curve, ci := curveByBanner(k.Type, encryptedSigningPrivateKey); ci != nil {
+			return nil, nil, curve, ErrPrivateKeyEncrypted
+		}
 	}
-	curve, ci := curveByBanner(k.Type, func(ci *curveInfo) string { return ci.signingPrivateKeyBanner })
+	curve, ci := curveByBanner(k.Type, kind)
 	if ci == nil {
-		return nil, r, 0, fmt.Errorf("bytes did not contain a proper Ed25519/ECDSA private key banner")
+		return nil, r, 0, fmt.Errorf("bytes did not contain a proper %s banner", what)
 	}
-	if len(k.Bytes) != ci.signingPrivateKeySize {
-		return nil, r, 0, fmt.Errorf("key was not %d bytes, is invalid %s private key", ci.signingPrivateKeySize, ci.signingKeyName)
+	if _, size, name := ci.key(curve, kind); len(k.Bytes) != size {
+		return nil, r, 0, fmt.Errorf("key was not %d bytes, is invalid %s", size, name)
 	}
 	return k.Bytes, r, curve, nil
 }

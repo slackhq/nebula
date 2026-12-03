@@ -12,7 +12,6 @@ import (
 // Curve_CURVE25519 agrees on keys with X25519 and signs with Ed25519.
 func init() {
 	curves[Curve_CURVE25519] = &curveInfo{
-		name:         "Curve25519",
 		flags:        []string{"25519", "X25519", "Curve25519", "CURVE25519"},
 		fipsApproved: false,
 		hash:         crypto.SHA256,

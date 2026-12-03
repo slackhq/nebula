@@ -267,7 +267,7 @@ func signCert(args []string, out io.Writer, errOut io.Writer, pr PasswordReader)
 	}
 
 	if fips140.Enforced() && !curve.FIPSApproved() {
-		return fmt.Errorf("use of %s is not allowed in FIPS 140-only mode", curve.Name())
+		return fmt.Errorf("use of %s is not allowed in FIPS 140-only mode", curve)
 	}
 
 	if *sf.inPubPath != "" {

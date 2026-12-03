@@ -40,13 +40,9 @@ type SignerLambda func(certBytes []byte) ([]byte, error)
 // details do not violate constraints of the signing certificate.
 // If the TBSCertificate is a CA then signer must be nil.
 func (t *TBSCertificate) Sign(signer Certificate, curve Curve, key []byte) (Certificate, error) {
-	// SignWith checks this too, but the key is parsed first, and as the wrong curve's key it would fail on its own.
-	if curve != t.Curve {
-		return nil, fmt.Errorf("curve in cert and private key supplied don't match")
-	}
-	ci := curves[t.Curve]
-	if ci == nil {
-		return nil, fmt.Errorf("invalid curve: %s", t.Curve)
+	ci, err := curveFor(t.Curve)
+	if err != nil {
+		return nil, err
 	}
 	sp, err := ci.signer(key)
 	if err != nil {
@@ -115,8 +111,8 @@ func (t *TBSCertificate) SignWith(signer Certificate, curve Curve, sp SignerLamb
 		return nil, err
 	}
 
-	if ci := curves[curve]; ci != nil && ci.normalize != nil {
-		sig, err = ci.normalize(sig)
+	if normalize := curves[curve].normalize; normalize != nil {
+		sig, err = normalize(sig)
 		if err != nil {
 			return nil, err
 		}

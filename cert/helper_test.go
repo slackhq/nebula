@@ -77,9 +77,6 @@ func NewTestCert(v Version, curve Curve, ca Certificate, key []byte, name string
 		networks = []netip.Prefix{netip.MustParsePrefix("10.0.0.123/8")}
 	}
 
-	if !curve.Known() {
-		panic("unknown curve")
-	}
 	pub, priv, err := GenerateKeypair(curve)
 	if err != nil {
 		panic(err)

@@ -14,7 +14,6 @@ import (
 // Curve_P256 agrees on keys with ECDH and signs with ECDSA, both on NIST P-256.
 func init() {
 	curves[Curve_P256] = &curveInfo{
-		name:         "P256",
 		flags:        []string{"P256"},
 		fipsApproved: true,
 		hash:         crypto.SHA256,

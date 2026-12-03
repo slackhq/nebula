@@ -161,9 +161,9 @@ func (c *certificateV2) VerifyPrivateKey(curve Curve, key []byte) error {
 	if curve != c.curve {
 		return ErrPublicPrivateCurveMismatch
 	}
-	ci := curves[curve]
-	if ci == nil {
-		return fmt.Errorf("invalid curve: %s", curve)
+	ci, err := curveFor(curve)
+	if err != nil {
+		return err
 	}
 	derive := ci.publicKey
 	if c.details.isCA {

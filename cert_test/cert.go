@@ -77,9 +77,6 @@ func NewTestCert(v cert.Version, curve cert.Curve, ca cert.Certificate, key []by
 		after = testCertNow.Add(time.Second * 60)
 	}
 
-	if !curve.Known() {
-		panic("unknown curve")
-	}
 	pub, priv, err := cert.GenerateKeypair(curve)
 	if err != nil {
 		panic(err)
