@@ -101,9 +101,21 @@ func TestParse(t *testing.T) {
 	_, _, err = Parse(bad)
 	require.ErrorIs(t, err, ErrMsgLen)
 
-	bad = Header{FragID: 1, MsgLen: 3000, Flags: 0x02}.Encode(nil)
-	_, _, err = Parse(append(bad, make([]byte, 1000)...))
-	require.ErrorIs(t, err, ErrFlags)
+	t.Run("unknown flags are ignored", func(t *testing.T) {
+		h := Header{FragID: 1, MsgLen: 3000, Flags: 0xfe}
+		got, sym, err := Parse(append(h.Encode(nil), make([]byte, 1000)...))
+		require.NoError(t, err)
+		assert.Equal(t, h, got, "kept as received")
+		assert.False(t, got.HasCookie())
+		assert.Len(t, sym, 1000)
+
+		h = Header{FragID: 1, MsgLen: 3000, Flags: 0xff, Cookie: Cookie{1, 2, 3}}
+		got, sym, err = Parse(append(h.Encode(nil), make([]byte, 1000)...))
+		require.NoError(t, err)
+		assert.Equal(t, h, got)
+		assert.True(t, got.HasCookie())
+		assert.Len(t, sym, 1000)
+	})
 
 	t.Run("cookie", func(t *testing.T) {
 		h := Header{FragID: 7, MsgLen: 3000, Index: 4, Flags: FlagCookie}
