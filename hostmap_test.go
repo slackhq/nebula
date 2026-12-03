@@ -403,6 +403,34 @@ func TestHostMap_RelayState(t *testing.T) {
 
 }
 
+// Only the response that brings a Requested relay up reports it so, not a late duplicate of it or a replay, so a
+// pending handshake goes through a new relay once rather than once per response.
+func TestRelayState_CompleteRelayByIdx(t *testing.T) {
+	peer := netip.MustParseAddr("10.0.0.2")
+	r := &Relay{Type: TerminalType, State: Requested, LocalIndex: 7, PeerAddr: peer}
+	rs := RelayState{relayForByAddr: map[netip.Addr]*Relay{peer: r}, relayForByIdx: map[uint32]*Relay{7: r}}
+
+	_, _, ok := rs.CompleteRelayByIdx(8, 1)
+	assert.False(t, ok, "unknown index")
+
+	relay, wasRequested, ok := rs.CompleteRelayByIdx(7, 42)
+	require.True(t, ok)
+	assert.True(t, wasRequested)
+	assert.Equal(t, Established, relay.State)
+	assert.Equal(t, uint32(42), relay.RemoteIndex)
+	byAddr, _ := rs.QueryRelayForByIp(peer)
+	assert.Same(t, relay, byAddr)
+
+	_, wasRequested, ok = rs.CompleteRelayByIdx(7, 42)
+	require.True(t, ok)
+	assert.False(t, wasRequested, "a duplicate response")
+
+	rs.UpdateRelayForByIdxState(7, Disestablished)
+	_, wasRequested, ok = rs.CompleteRelayByIdx(7, 42)
+	require.True(t, ok)
+	assert.False(t, wasRequested, "a response to a relay nobody is waiting on")
+}
+
 // sentSinceCheck reports whether anything has been sent since the connection manager last looked. Test only:
 // production reads the out bit through takeTraffic on the connection manager tick.
 func (i *HostInfo) sentSinceCheck() bool {

@@ -187,19 +187,21 @@ func (rs *RelayState) CompleteRelayByIP(vpnIp netip.Addr, remoteIdx uint32) bool
 	return true
 }
 
-func (rs *RelayState) CompleteRelayByIdx(localIdx uint32, remoteIdx uint32) (*Relay, bool) {
+// CompleteRelayByIdx marks the relay with localIdx Established. wasRequested reports whether it was Requested before,
+// so that only the response which brings a relay up, not a late duplicate of it, acts on that.
+func (rs *RelayState) CompleteRelayByIdx(localIdx uint32, remoteIdx uint32) (relay *Relay, wasRequested bool, ok bool) {
 	rs.Lock()
 	defer rs.Unlock()
 	r, ok := rs.relayForByIdx[localIdx]
 	if !ok {
-		return nil, false
+		return nil, false, false
 	}
 	newRelay := *r
 	newRelay.State = Established
 	newRelay.RemoteIndex = remoteIdx
 	rs.relayForByIdx[r.LocalIndex] = &newRelay
 	rs.relayForByAddr[r.PeerAddr] = &newRelay
-	return &newRelay, true
+	return &newRelay, r.State == Requested, true
 }
 
 func (rs *RelayState) QueryRelayForByIp(vpnIp netip.Addr) (*Relay, bool) {
