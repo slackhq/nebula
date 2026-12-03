@@ -9,11 +9,6 @@
 // value never has to be sent. FlagCookie marks a cookie a responder under load
 // asked for; room for it is always reserved, so a fragment never outgrows
 // MaxPacketLen.
-//
-// A sender sets no other flag and a receiver ignores any it does not know, so a
-// later release can add a flag older nodes pass over. Such a flag can only ask
-// for something a receiver may skip: one that changes how the rest of the
-// packet is laid out, as FlagCookie does, needs a new subtype instead.
 package fragment
 
 import (
