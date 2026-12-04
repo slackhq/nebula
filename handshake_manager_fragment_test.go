@@ -22,21 +22,36 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// fragSent is a packet written to a fragRecordingConn along with its destination.
+type fragSent struct {
+	to   netip.AddrPort
+	data []byte
+}
+
 // fragRecordingConn captures what is written to it.
 type fragRecordingConn struct {
 	udp.NoopConn
 	sync.Mutex
-	sent [][]byte
+	sent []fragSent
 }
 
-func (c *fragRecordingConn) WriteTo(b []byte, _ netip.AddrPort) error {
+func (c *fragRecordingConn) WriteTo(b []byte, addr netip.AddrPort) error {
 	c.Lock()
 	defer c.Unlock()
-	c.sent = append(c.sent, append([]byte(nil), b...))
+	c.sent = append(c.sent, fragSent{to: addr, data: append([]byte(nil), b...)})
 	return nil
 }
 
 func (c *fragRecordingConn) take() [][]byte {
+	all := c.takeWithAddr()
+	out := make([][]byte, len(all))
+	for i, s := range all {
+		out[i] = s.data
+	}
+	return out
+}
+
+func (c *fragRecordingConn) takeWithAddr() []fragSent {
 	c.Lock()
 	defer c.Unlock()
 	s := c.sent
@@ -460,6 +475,20 @@ func TestFragCookies(t *testing.T) {
 		}
 		assert.False(t, c.valid(key, cookie, now))
 	})
+
+	t.Run("a jump of two or more rotations without intermediate ticks retires cookies", func(t *testing.T) {
+		now := time.Unix(1000, 0)
+		c := newFragCookies(now)
+		cookie := c.make(key, now)
+		assert.True(t, c.valid(key, cookie, now))
+
+		// No ticks in between: both secrets must be replaced so the old secret is not shifted into secrets[1].
+		later := now.Add(2 * fragCookieRotate)
+		assert.False(t, c.valid(key, cookie, later))
+
+		fresh := c.make(key, later)
+		assert.True(t, c.valid(key, fresh, later))
+	})
 }
 
 // Fragmented handshake packets have counters of their own, so they neither land in other nor inflate the
@@ -690,6 +719,14 @@ func TestHandleCookie(t *testing.T) {
 	}
 	hm.indexes[99] = hh
 
+	// An off-path cookie reply from an unknown address must not switch an unfragmented msg1 to fragments.
+	elsewhere := ViaSender{UdpAddr: netip.MustParseAddrPort("198.51.100.7:4242")}
+	forged, fh := cookieReply(t, 99, 0xcd)
+	hm.handleFragment(elsewhere, forged, fh)
+	assert.Nil(t, hh.outbound.sender, "off-path reply must not switch unfragmented msg1 to fragments")
+	assert.Empty(t, hh.cookies, "off-path reply must not store a cookie")
+	assert.Empty(t, conn.take(), "off-path reply must not trigger a resend")
+
 	reply, h := cookieReply(t, 99, 0xab)
 	hm.handleFragment(via, reply, h)
 	require.NotNil(t, hh.outbound.sender)
@@ -710,33 +747,112 @@ func TestHandleCookie(t *testing.T) {
 	hm.handleFragment(via, reply, h)
 	assert.Empty(t, conn.take(), "immediate resends are rate limited")
 
+	clearResendAt := func(v ViaSender) {
+		p := cookiePathFor(v)
+		cs := hh.cookies[p]
+		cs.resendAt = time.Time{}
+		hh.cookies[p] = cs
+	}
+
 	t.Run("replies for other indexes are ignored", func(t *testing.T) {
 		other, oh := cookieReply(t, 98, 0xab)
-		hh.cookieResendAt = time.Time{}
+		clearResendAt(via)
 		hm.handleFragment(via, other, oh)
 		assert.Empty(t, conn.take())
 	})
 
 	t.Run("a reply of the wrong size is ignored", func(t *testing.T) {
-		hh.cookieResendAt = time.Time{}
+		clearResendAt(via)
 		hm.handleFragment(via, reply[:len(reply)-1], h)
 		assert.Empty(t, conn.take())
 	})
 
-	t.Run("a reply from an address the attempt was not sent to only sets the cookie", func(t *testing.T) {
-		// Anyone who knows the index can forge a reply, so its source may be a victim's address.
-		elsewhere := ViaSender{UdpAddr: netip.MustParseAddrPort("198.51.100.7:4242")}
-		forged, fh := cookieReply(t, 99, 0xcd)
-		hh.cookieResendAt = time.Time{}
+	t.Run("an off-path reply does not overwrite an existing cookie or resend", func(t *testing.T) {
+		// Anyone who knows the index can forge a reply; it must neither resend nor poison a valid cookie.
+		clearResendAt(via)
 		hm.handleFragment(elsewhere, forged, fh)
 		assert.Empty(t, conn.take(), "no resend to it")
+		assert.Nil(t, hh.cookieFor(cookiePathFor(elsewhere)), "no cookie stored for unknown path")
+		got := hh.cookieFor(cookiePathFor(via))
+		require.NotNil(t, got)
+		assert.Equal(t, fragment.Cookie(bytes16(0xab)), *got, "existing cookie is preserved")
+	})
+}
 
-		// The cookie still rides on the next attempt.
-		now, later, err := hh.outbound.packets()
-		require.NoError(t, err)
-		fragH, _, err := fragment.Parse(append(now, later...)[0][header.Len:])
-		require.NoError(t, err)
-		assert.Equal(t, fragment.Cookie(bytes16(0xcd)), fragH.Cookie)
+func TestHandleCookieMultiPath(t *testing.T) {
+	hm, conn := newFragTestManager(t)
+	hm.f.relayManager = &relayManager{l: hm.l, hostmap: hm.mainHostMap}
+
+	target := netip.MustParseAddr("10.0.0.2")
+	addrA := netip.MustParseAddrPort("192.0.2.1:4242")
+	addrB := netip.MustParseAddrPort("198.51.100.1:4242")
+	addrC := netip.MustParseAddrPort("203.0.113.1:4242")
+	viaA := ViaSender{UdpAddr: addrA}
+	viaB := ViaSender{UdpAddr: addrB}
+
+	hm.StartHandshake(target, nil)
+	hh := hm.queryVpnIp(target)
+	require.NotNil(t, hh)
+	hh.hostinfo.remotes = NewRemoteList([]netip.Addr{target}, nil)
+	hh.hostinfo.remotes.addrs = []netip.AddrPort{addrA, addrB, addrC}
+
+	// First attempt populates hh.lastRemotes and builds msg1.
+	hm.handleOutbound(outboundRetry{vpnAddr: target, attempt: hh.attempt}, false)
+	require.NotEmpty(t, conn.takeWithAddr())
+	idx := hh.hostinfo.localIndexId
+	require.NotZero(t, idx)
+
+	assertCookies := func(t *testing.T, pkts []fragSent, want map[netip.AddrPort]*fragment.Cookie) {
+		t.Helper()
+		seen := map[netip.AddrPort]int{}
+		for _, s := range pkts {
+			var ph header.H
+			require.NoError(t, ph.Parse(s.data))
+			assert.Equal(t, header.HandshakeIXPSK0Fragmented, ph.Subtype)
+			fh, _, err := fragment.Parse(s.data[header.Len:])
+			require.NoError(t, err)
+			wantCookie, ok := want[s.to]
+			require.True(t, ok, "unexpected destination %s", s.to)
+			if wantCookie == nil {
+				assert.False(t, fh.HasCookie(), "remote %s should not carry a cookie", s.to)
+			} else {
+				assert.True(t, fh.HasCookie(), "remote %s should carry its cookie", s.to)
+				assert.Equal(t, *wantCookie, fh.Cookie, "remote %s got wrong cookie", s.to)
+			}
+			seen[s.to]++
+		}
+		for addr := range want {
+			assert.Positive(t, seen[addr], "expected packets sent to %s", addr)
+		}
+	}
+
+	cookieA := fragment.Cookie(bytes16(0xaa))
+	cookieB := fragment.Cookie(bytes16(0xbb))
+
+	// Remote A replies with cookie A -> immediate resend to A with cookie A.
+	replyA, hA := cookieReply(t, idx, 0xaa)
+	hm.handleFragment(viaA, replyA, hA)
+	assertCookies(t, conn.takeWithAddr(), map[netip.AddrPort]*fragment.Cookie{
+		addrA: &cookieA,
+	})
+
+	// Remote B replies with cookie B right away -> NOT suppressed by A's resend, and gets cookie B.
+	replyB, hB := cookieReply(t, idx, 0xbb)
+	hm.handleFragment(viaB, replyB, hB)
+	assertCookies(t, conn.takeWithAddr(), map[netip.AddrPort]*fragment.Cookie{
+		addrB: &cookieB,
+	})
+
+	// Duplicate reply from B within tryInterval IS suppressed for B.
+	hm.handleFragment(viaB, replyB, hB)
+	assert.Empty(t, conn.takeWithAddr(), "duplicate cookie reply on same path is rate limited")
+
+	// Subsequent retry via handleOutbound sends each remote its own cookie (and none to C).
+	hm.handleOutbound(outboundRetry{vpnAddr: target, attempt: hh.attempt}, false)
+	assertCookies(t, conn.takeWithAddr(), map[netip.AddrPort]*fragment.Cookie{
+		addrA: &cookieA,
+		addrB: &cookieB,
+		addrC: nil,
 	})
 }
 
