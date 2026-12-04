@@ -17,7 +17,6 @@ var ErrMismatch = errors.New("fragment does not match its message")
 // An Assembly is not safe for concurrent use.
 type Assembly struct {
 	fragID   uint32
-	msgLen   uint16
 	dec      *fec.Decoder
 	received int
 }
@@ -29,22 +28,26 @@ func NewAssembly(h Header) (*Assembly, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Assembly{fragID: h.FragID, msgLen: h.MsgLen, dec: dec}, nil
+	return &Assembly{fragID: h.FragID, dec: dec}, nil
 }
 
 // Add records a fragment parsed by Parse. It returns true once enough symbols
 // are held to call Decode.
 func (a *Assembly) Add(h Header, sym []byte) (bool, error) {
-	if h.FragID != a.fragID || h.MsgLen != a.msgLen {
+	if h.FragID != a.fragID || int(h.MsgLen) != a.dec.Layout().MsgLen {
 		return a.dec.Ready(), ErrMismatch
 	}
-	a.received += header.Len + HeaderLen + len(sym)
+	n := header.Len + HeaderLen + len(sym)
+	if h.HasCookie() {
+		n += CookieLen
+	}
+	a.received += n
 	return a.dec.Add(int(h.Index), sym)
 }
 
 // wouldStore returns how many bytes Add would retain for this fragment.
 func (a *Assembly) wouldStore(h Header, sym []byte) int {
-	if h.FragID != a.fragID || h.MsgLen != a.msgLen || a.dec.Ready() || a.dec.Has(int(h.Index)) {
+	if h.FragID != a.fragID || int(h.MsgLen) != a.dec.Layout().MsgLen || a.dec.Ready() || a.dec.Has(int(h.Index)) {
 		return 0
 	}
 	return len(sym)
