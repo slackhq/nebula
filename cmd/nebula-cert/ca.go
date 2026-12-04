@@ -274,6 +274,9 @@ func ca(args []string, out io.Writer, errOut io.Writer, pr PasswordReader) error
 		if fips140.Enforced() && !curve.FIPSApproved() {
 			return fmt.Errorf("use of %s is not allowed in FIPS 140-only mode", curve)
 		}
+		if !curve.SupportsVersion(version) {
+			return newHelpErrorf("-curve %s does not support -version %d", *cf.curve, version)
+		}
 		pub, rawPriv, err = cert.GenerateSigningKeypair(curve)
 		if err != nil {
 			return fmt.Errorf("error while generating %s keys: %s", curve, err)

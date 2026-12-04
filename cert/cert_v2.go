@@ -348,6 +348,12 @@ func (c *certificateV2) fromTBSCertificate(t *TBSCertificate) error {
 }
 
 func (c *certificateV2) validate() error {
+	// Only check the public key if we know the curve. A certificate with an unknown curve must still parse, callers
+	// reject it later with CheckKnownCurve.
+	if ci := curves[c.curve]; ci != nil && !ci.checkPublicKey(c.details.isCA, c.publicKey) {
+		return ErrInvalidPublicKey
+	}
+
 	// Mirror the name and group rules in unmarshalDetails so signing fails instead of producing an unparseable certificate
 	if c.details.name == "" || len(c.details.name) > MaxNameLength {
 		return NewErrInvalidCertificateProperties("name must be between 1 and %d bytes", MaxNameLength)

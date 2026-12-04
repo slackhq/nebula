@@ -13,6 +13,7 @@ import (
 func init() {
 	curves[Curve_CURVE25519] = &curveInfo{
 		flags:        []string{"25519", "X25519", "Curve25519", "CURVE25519"},
+		v1:           true,
 		fipsApproved: false,
 		hash:         crypto.SHA256,
 
@@ -51,6 +52,13 @@ func init() {
 		},
 		publicKey: func(sk []byte) ([]byte, error) {
 			return curve25519.X25519(sk, curve25519.Basepoint)
+		},
+		// Every 32 bytes are a public key to X25519 and are left to Ed25519 to refuse, so the length is all there is.
+		checkPublicKey: func(isCA bool, pk []byte) bool {
+			if isCA {
+				return len(pk) == ed25519.PublicKeySize
+			}
+			return len(pk) == curve25519.PointSize
 		},
 		generateKeypair: func() (pub, priv []byte, err error) {
 			k, err := ecdh.X25519().GenerateKey(rand.Reader)

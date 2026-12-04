@@ -8,6 +8,12 @@ option go_package = "github.com/slackhq/nebula/cert";
 enum Curve {
   CURVE25519 = 0;
   P256 = 1;
+  reserved 2; // secp256k1
+  reserved 3; // P384
+  reserved 4; // Ed448
+  reserved 5; // P521
+  Ed25519_MLKEM768_MLDSA65 = 6;
+  P384_MLKEM1024_MLDSA87 = 7;
 }
 
 message RawNebulaCertificate {
