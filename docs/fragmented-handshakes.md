@@ -35,7 +35,7 @@ the single-packet `handshake_ixpsk0`, and hybrid handshakes in `handshake_ixhybr
 
 `handshakes.fragment` governs hybrid handshakes as it does classical ones. Their first two messages
 are several kilobytes, so under `auto` they always travel as fragments, and under `never` each
-goes as one packet that size; see [post-quantum handshakes](pq-handshake.md).
+goes as one packet that size.
 
 A peer running an older nebula, or set to `never`, can not reassemble fragments. A message too
 big for one packet goes to it as fragments anyway: the oversized datagram it could have read
