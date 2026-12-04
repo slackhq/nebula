@@ -91,8 +91,9 @@ func (e *Encoder) Symbol(dst []byte, index int) ([]byte, error) {
 	}
 
 	start := len(dst)
-	dst = append(dst, make([]byte, e.layout.SymbolSize)...)
+	dst = slices.Grow(dst, e.layout.SymbolSize)[:start+e.layout.SymbolSize]
 	out := dst[start:]
+	clear(out)
 	for col, d := range e.data {
 		mulAdd(out, d, coefficient(index, col))
 	}
@@ -154,7 +155,6 @@ func Matches(msg []byte, maxSymbolSize, index int, sym, scratch []byte) bool {
 // must never allocate from a claimed size.
 type Decoder struct {
 	layout Layout
-	have   [MaxSymbols]bool
 	syms   map[int][]byte
 }
 
@@ -165,7 +165,7 @@ func NewDecoder(msgLen, maxSymbolSize int) (*Decoder, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Decoder{layout: l, syms: make(map[int][]byte, l.K)}, nil
+	return &Decoder{layout: l, syms: make(map[int][]byte)}, nil
 }
 
 func (d *Decoder) Layout() Layout {
@@ -179,7 +179,8 @@ func (d *Decoder) Stored() int {
 
 // Has reports whether the symbol with the given index is held.
 func (d *Decoder) Has(index int) bool {
-	return index >= 0 && index < MaxSymbols && d.have[index]
+	_, ok := d.syms[index]
+	return ok
 }
 
 // Ready reports whether enough symbols have arrived to decode.
@@ -196,10 +197,9 @@ func (d *Decoder) Add(index int, sym []byte) (bool, error) {
 	if len(sym) != d.layout.SymbolSize {
 		return d.Ready(), ErrSymbolSize
 	}
-	if d.have[index] || d.Ready() {
+	if _, ok := d.syms[index]; ok || d.Ready() {
 		return d.Ready(), nil
 	}
-	d.have[index] = true
 	d.syms[index] = append([]byte(nil), sym...)
 	return d.Ready(), nil
 }
@@ -216,7 +216,7 @@ func (d *Decoder) Decode(dst []byte) ([]byte, error) {
 	start := len(dst)
 	dst = slices.Grow(dst, l.K*l.SymbolSize)[:start+l.K*l.SymbolSize]
 	out := dst[start:]
-	var missing, repair []int
+	var missing []int
 	for i := range l.K {
 		if s, ok := d.syms[i]; ok {
 			copy(out[i*l.SymbolSize:], s)
@@ -227,14 +227,17 @@ func (d *Decoder) Decode(dst []byte) ([]byte, error) {
 	}
 
 	if len(missing) > 0 {
-		for i := l.K; i < MaxSymbols && len(repair) < len(missing); i++ {
-			if d.have[i] {
-				repair = append(repair, i)
+		repair := make([]int, 0, len(missing))
+		for idx := range d.syms {
+			if idx >= l.K {
+				repair = append(repair, idx)
 			}
 		}
 		if len(repair) < len(missing) {
 			return nil, ErrNotEnough
 		}
+		slices.Sort(repair)
+		repair = repair[:len(missing)]
 
 		// Each repair symbol r satisfies r = sum_col coefficient(r, col) * data[col].
 		// Move the known data columns to the left hand side, leaving a square
