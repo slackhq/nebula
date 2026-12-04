@@ -93,8 +93,9 @@ type HandshakeManager struct {
 	fragTable *fragment.Table[fragKey, fragSource]
 	cookies   *fragCookies
 
-	// hybrid holds hybrid handshakes waiting on their last step.
-	hybrid hybridState
+	// confirms delivers initiators' hybrid handshakes that wait to hear from the responder, each when its next check
+	// is due.
+	confirms *Scheduler[*hybridConfirm]
 	// curveLimiter rate limits the log of msg1s for the curve this node does not have.
 	curveLimiter *ratelimit.Limiter
 }
@@ -249,7 +250,7 @@ func NewHandshakeManager(l *slog.Logger, mainHostMap *HostMap, lightHouse *Light
 	hm.fragTable = fragment.NewTable[fragKey, fragSource](fragTableConfig)
 	hm.cookies = newFragCookies(time.Now())
 	hm.curveLimiter, _ = ratelimit.New(1, time.Second)
-	hm.hybrid = newHybridState()
+	hm.confirms = NewScheduler[*hybridConfirm](hybridConfirmQueueSize)
 	return hm
 }
 
@@ -269,7 +270,8 @@ func (hm *HandshakeManager) Run(ctx context.Context) {
 			hm.fragTable.Expire(now)
 			hm.cookies.tick(now)
 			hm.expireHybridResponders(now)
-			hm.tickHybridConfirms(now)
+		case c := <-hm.confirms.queue:
+			hm.checkHybridConfirm(c)
 		}
 	}
 }
