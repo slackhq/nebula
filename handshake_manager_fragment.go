@@ -562,7 +562,7 @@ func (hm *HandshakeManager) collectFragment(via ViaSender, hh *HandshakeHostInfo
 	if cur := hm.queryIndex(hh.hostinfo.localIndexId); cur != hh {
 		return nil, false
 	}
-	if hh.machine == nil || hh.confirming {
+	if hh.machine == nil || hh.phase() == phaseConfirming {
 		return nil, false
 	}
 	if !hh.machine.Initiator() && fh.FragID != hh.hostinfo.remoteIndexId {

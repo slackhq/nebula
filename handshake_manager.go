@@ -122,8 +122,7 @@ type HandshakeHostInfo struct {
 	// so machine.Initiator() can be read without hh.Lock.
 	machine *handshake.Machine
 
-	outbound   *outboundMessage // Last message an initiator built, resent on each retry
-	confirming bool             // Tunnel is up; resending final message + TestRequest until peer is heard
+	outbound *outboundMessage // Last message an initiator built, resent on each retry
 
 	fragPeerState
 }
@@ -134,7 +133,9 @@ func (hh *HandshakeHostInfo) phase() handshakePhase {
 	switch {
 	case hh.machine != nil && !hh.machine.Initiator():
 		return phaseResponderWaiting
-	case hh.confirming:
+	case hh.machine != nil && hh.machine.NeedsConfirmation():
+		return phaseConfirming
+	case hh.hostinfo != nil && hh.hostinfo.ConnectionState != nil:
 		return phaseConfirming
 	case hh.outbound == nil:
 		return phaseInit
@@ -434,7 +435,7 @@ func (hm *HandshakeManager) timeoutHandshake(hh *HandshakeHostInfo, vpnIp netip.
 			"style": header.SubTypeName(header.Handshake, hh.machine.Subtype()),
 		})
 	}
-	if hh.confirming {
+	if hh.phase() == phaseConfirming {
 		hh.hostinfo.logger(hm.l).Info("Handshake timed out, the peer never confirmed it; closing tunnel", fields...)
 		hm.f.closeTunnel(hh.hostinfo)
 	} else {
@@ -459,7 +460,7 @@ func (hm *HandshakeManager) retryReturnPath(hh *HandshakeHostInfo, retryAttempt 
 		)
 	}
 	hm.sendOutbound(hh)
-	if hh.confirming {
+	if hh.phase() == phaseConfirming {
 		// If the peer already brought its tunnel up and only its first packet was lost,
 		// a TestRequest prompts a TestReply.
 		hm.sendTest(hh.hostinfo, header.TestRequest)
@@ -565,7 +566,7 @@ func (hm *HandshakeManager) sendOutbound(hh *HandshakeHostInfo) {
 	}
 	// When confirming, send repair fragments immediately alongside data fragments so a lost
 	// fragment doesn't delay reassembly behind cached data packets sent right after.
-	if err := hm.sendOutboundTo(hh, hh.outbound.sendOnReturnPath, hh.confirming); err != nil {
+	if err := hm.sendOutboundTo(hh, hh.outbound.sendOnReturnPath, hh.phase() == phaseConfirming); err != nil {
 		hh.hostinfo.logger(hm.l).Debug("Failed to send handshake message", "error", err)
 	}
 }
@@ -573,7 +574,7 @@ func (hm *HandshakeManager) sendOutbound(hh *HandshakeHostInfo) {
 // endIfConfirmed deletes hh if it is confirming and either a packet from the peer
 // has decrypted on its tunnel or the tunnel was already closed.
 func (hm *HandshakeManager) endIfConfirmed(hh *HandshakeHostInfo) bool {
-	if !hh.confirming {
+	if hh.phase() != phaseConfirming {
 		return false
 	}
 	hostinfo := hh.hostinfo
@@ -785,7 +786,7 @@ func (hm *HandshakeManager) Complete(hh *HandshakeHostInfo, f *Interface) {
 
 	// Remove from the pending hostmap first. A confirming handshake stays in hm.indexes
 	// until the peer is heard on the tunnel, but leaves hm.vpnIps so a new handshake can start.
-	if hh.confirming {
+	if hh.machine != nil && hh.machine.NeedsConfirmation() {
 		hm.unlockedDeleteVpnAddrs(hostinfo)
 	} else {
 		hm.unlockedDeleteHostInfo(hostinfo)
@@ -1325,7 +1326,7 @@ func (hm *HandshakeManager) continueAsInitiator(via ViaSender, hh *HandshakeHost
 		return
 	}
 
-	if hh.confirming {
+	if hh.phase() == phaseConfirming {
 		// Machine is already complete; ignore late copies of earlier messages.
 		return
 	}
@@ -1442,7 +1443,8 @@ func (hm *HandshakeManager) continueAsInitiator(via ViaSender, hh *HandshakeHost
 		return
 	}
 
-	if response != nil {
+	confirming := machine.NeedsConfirmation()
+	if confirming {
 		// Pattern ends with an initiator message; resend it until a packet from the peer decrypts on the tunnel.
 		if err := hm.setOutbound(hh, response, via, fragmented); err != nil {
 			f.l.Error("Failed to send handshake message, abandoning",
@@ -1450,11 +1452,16 @@ func (hm *HandshakeManager) continueAsInitiator(via ViaSender, hh *HandshakeHost
 			hm.DeleteHostInfo(hostinfo)
 			return
 		}
-		hh.confirming = true
 	}
 
 	hostinfo.vpnAddrs = vpnAddrs
 	hostinfo.buildNetworks(f.myVpnNetworksTable, remoteCert.Certificate)
+
+	if confirming {
+		// Send the final handshake message before Complete publishes the tunnel to mainHostMap
+		// so concurrent TUN traffic and cached packets do not race ahead of it.
+		hm.sendOutbound(hh)
+	}
 
 	hm.Complete(hh, f)
 
@@ -1477,9 +1484,7 @@ func (hm *HandshakeManager) continueAsInitiator(via ViaSender, hh *HandshakeHost
 		"sentCachedPackets", len(hh.packetStore),
 	)
 
-	if hh.confirming {
-		// Send the final handshake message before cached data packets so the peer can decrypt them.
-		hm.sendOutbound(hh)
+	if confirming {
 		hm.OutboundHandshakeTimer.Add(outboundRetry{vpnAddr: requestedVpnAddr, attempt: hh.attempt, confirmingIndex: hostinfo.localIndexId}, hm.config.tryInterval)
 	}
 

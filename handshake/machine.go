@@ -122,6 +122,18 @@ func (m *Machine) Failed() bool {
 	return m.failed
 }
 
+// Complete reports whether the Machine has finished the handshake and derived transport keys.
+func (m *Machine) Complete() bool {
+	return !m.failed && m.result.EKey != nil
+}
+
+// NeedsConfirmation reports whether this Machine is an initiator that completed
+// the handshake by writing the final message (an odd-length pattern such as
+// ix_hybrid), so the peer has not yet acknowledged it.
+func (m *Machine) NeedsConfirmation() bool {
+	return m.Complete() && m.result.Initiator && len(m.msgs)%2 == 1
+}
+
 // Initiator reports whether this Machine is the initiator side of the handshake.
 func (m *Machine) Initiator() bool {
 	return m.result.Initiator

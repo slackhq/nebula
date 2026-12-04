@@ -78,7 +78,6 @@ func TestConfirming(t *testing.T) {
 		hm.f.hostMap = hm.mainHostMap
 		hm.f.lightHouse = hm.lightHouse
 		hh, sent := outboundTestHandshake(t, hm, target)
-		hh.confirming = true
 		hh.hostinfo.ConnectionState = &ConnectionState{window: NewBits(ReplayWindow)}
 		hm.mainHostMap.unlockedAddHostInfo(hh.hostinfo, hm.f)
 		return hm, hh, sent, outboundRetry{vpnAddr: target, attempt: 1, confirmingIndex: 99}
