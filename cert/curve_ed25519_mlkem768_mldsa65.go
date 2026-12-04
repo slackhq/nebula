@@ -13,6 +13,29 @@ import (
 	"crypto/rand"
 )
 
+// Curve_Ed25519_MLKEM768_MLDSA65 uses the existing v2 certificate fields. Each key and signature is the concatenation
+// of two fixed-size values, post-quantum part first, with no length prefix or other framing.
+//
+//	Value             Stored in             Layout                                     Bytes
+//	Host public key   publicKey (host)      ML-KEM-768 encapsulation key || X25519     1184 + 32 = 1216
+//	CA public key     publicKey (CA)        ML-DSA-65 public key || Ed25519            1952 + 32 = 1984
+//	Signature         signature             ML-DSA-65 signature || Ed25519 signature   3309 + 64 = 3373
+//	Host private key  PEM file              ML-KEM-768 seed || X25519 scalar             64 + 32 =   96
+//	CA private key    PEM file              ML-DSA-65 seed || Ed25519 seed               32 + 32 =   64
+//
+// The host key layout is X25519MLKEM768 from draft-ietf-tls-ecdhe-mlkem (§4.1). The CA key and signature layouts are
+// id-MLDSA65-Ed25519-SHA512 from RFC 10073 (§4.1, §4.2, §4.3), so the RFC's test vectors apply.
+//
+// To sign message M, both algorithms sign M' (RFC 10073 §3.2, see compositeMessage) with an empty ctx:
+//
+//	M' = "CompositeAlgorithmSignatures2025" || "COMPSIG-MLDSA65-Ed25519-SHA512" || 0x00 || SHA-512(M)
+//
+// ML-DSA-65 signs M' with the label as its context, Ed25519 signs M' directly. A signature is valid only if both parts
+// verify. M is the same v2 signing input as on other curves.
+//
+// The handshake needs the X25519 and ML-KEM keys separately. splitPublicKey, joinPublicKey and splitPrivateKey convert
+// between the certificate layout and the separate keys.
+
 func init() {
 	curves[Curve_Ed25519_MLKEM768_MLDSA65] = &curveInfo{
 		flags:  []string{"Ed25519-MLKEM768-MLDSA65"},
@@ -56,10 +79,7 @@ func init() {
 	}
 }
 
-// Sizes of Curve_Ed25519_MLKEM768_MLDSA65. A host key agrees on keys with X25519 and ML-KEM-768, the pairing
-// draft-ietf-tls-ecdhe-mlkem calls X25519MLKEM768. A CA key signs with the composite of ML-DSA-65 and Ed25519,
-// id-MLDSA65-Ed25519-SHA512 of RFC 10073. Public keys and signatures are laid out as their specifications say, so the
-// RFC 10073 test vectors apply; private keys follow the order of their public keys.
+// Sizes of the values described above.
 const (
 	x25519KeySize = 32
 
