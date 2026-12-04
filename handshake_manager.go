@@ -113,15 +113,13 @@ type HandshakeHostInfo struct {
 	packetStore               []*cachedPacket  // A set of packets to be transmitted once the handshake completes
 
 	hostinfo *HostInfo
-	machine  *handshake.Machine // The handshake state machine, set during stage 0 (initiator) or beginHandshake (responder multi-message)
+	// machine is the handshake state machine. It is attached before the entry is in hm.indexes and never replaced, so
+	// whoever finds the entry there can ask it which side this is without hh's lock. Every other use needs the lock.
+	machine *handshake.Machine
 
 	sender         *fragment.Sender        // msg1 as fragments, when it travels so
 	msg2           [fragMsg2Slots]msg2Slot // msg2 fragments being reassembled, per responder; an array, one slot is used nearly always
 	cookieResendAt time.Time               // last resend prompted by a cookie reply
-
-	// awaitingMsg3 marks a handshake we are the responder of, pending until the initiator's msg3; every other entry
-	// is one we initiated. It is fixed when the entry is made.
-	awaitingMsg3 bool
 }
 
 func (hh *HandshakeHostInfo) cachePacket(l *slog.Logger, t header.MessageType, st header.MessageSubType, packet []byte, f packetCallback, m *cachedPacketMetrics) {
@@ -370,7 +368,7 @@ func (hm *HandshakeManager) handleOutbound(vpnIp netip.Addr, attempt uint64, lig
 			"initiatorIndex", hh.hostinfo.localIndexId,
 			"durationNs", time.Since(hh.startTime).Nanoseconds(),
 		}
-		// hh.machine can be nil here if buildStage0Packet never succeeded
+		// hh.machine can be nil here if buildStage0Packet never got as far as making one
 		// (e.g., no certificate available). In that case there's no useful
 		// handshake metadata to log.
 		if hh.machine != nil {
@@ -812,6 +810,12 @@ func hsTimeout(tries int64, interval time.Duration) time.Duration {
 
 // buildStage0Packet creates the initial handshake packet for the initiator.
 func (hm *HandshakeManager) buildStage0Packet(hh *HandshakeHostInfo) bool {
+	if hh.machine != nil {
+		// An earlier try failed after its Machine was attached. That Machine is spent and is not replaced, see
+		// HandshakeHostInfo.machine, so this handshake times out and the next packet starts another.
+		return false
+	}
+
 	cs := hm.f.pki.getCertState()
 	v := cs.DefaultVersion()
 	if hh.initiatingVersionOverride != cert.VersionPre1 {
@@ -843,6 +847,8 @@ func (hm *HandshakeManager) buildStage0Packet(hh *HandshakeHostInfo) bool {
 		return false
 	}
 
+	// Initiate allocates the index, which puts hh in hm.indexes, so the Machine is attached first.
+	hh.machine = machine
 	msg, err := machine.Initiate(nil)
 	if err != nil {
 		hm.f.l.Error("Failed to initiate handshake",
@@ -860,7 +866,6 @@ func (hm *HandshakeManager) buildStage0Packet(hh *HandshakeHostInfo) bool {
 	// continueHandshake. Pre-completion control surfaces guard with nil
 	// checks; the data plane never observes a pending hostinfo.
 	hh.hostinfo.HandshakePacket[handshakePacketStage0] = msg
-	hh.machine = machine
 	hh.ready = true
 	return true
 }
@@ -1008,7 +1013,7 @@ func (hm *HandshakeManager) finishResponder(via ViaSender, hostinfo *HostInfo, r
 // continueHandshake feeds a whole handshake message to the handshake pending under its index.
 // That handshake's role says which message it reads next: an initiator msg2, a hybrid responder msg3.
 func (hm *HandshakeManager) continueHandshake(via ViaSender, hh *HandshakeHostInfo, packet []byte, fragmented bool) {
-	if hh.awaitingMsg3 {
+	if !hh.machine.Initiator() {
 		hm.continueAsResponder(via, hh, packet, fragmented)
 	} else {
 		hm.continueAsInitiator(via, hh, packet, fragmented)

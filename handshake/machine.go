@@ -123,6 +123,12 @@ func (m *Machine) Failed() bool {
 	return m.failed
 }
 
+// Initiator reports which side of the handshake this Machine is. It is fixed when the Machine is made, so it is safe
+// to read while another goroutine drives the Machine.
+func (m *Machine) Initiator() bool {
+	return m.result.Initiator
+}
+
 // Subtype returns the handshake subtype this Machine was built for.
 func (m *Machine) Subtype() header.MessageSubType {
 	return m.subtype

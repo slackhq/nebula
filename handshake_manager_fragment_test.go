@@ -1,16 +1,19 @@
 package nebula
 
 import (
+	"errors"
 	"math/rand/v2"
 	"net/netip"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/DefinedNet/noise"
 	"github.com/rcrowley/go-metrics"
 	"github.com/slackhq/nebula/cert"
 	"github.com/slackhq/nebula/cert_test"
 	"github.com/slackhq/nebula/config"
+	"github.com/slackhq/nebula/handshake"
 	"github.com/slackhq/nebula/handshake/fragment"
 	"github.com/slackhq/nebula/header"
 	"github.com/slackhq/nebula/test"
@@ -39,6 +42,30 @@ func (c *fragRecordingConn) take() [][]byte {
 	s := c.sent
 	c.sent = nil
 	return s
+}
+
+// testMachine returns a Machine that has done nothing yet, for a pending handshake a test makes by hand: every entry in
+// hm.indexes has one, and it says which side the entry is.
+func testMachine(t *testing.T, initiator bool) *handshake.Machine {
+	t.Helper()
+	ca, _, caKey, _ := cert_test.NewTestCaCert(cert.Version2, cert.Curve_CURVE25519, time.Time{}, time.Time{}, nil, nil, nil)
+	c, _, rawKey, _ := cert_test.NewTestCert(cert.Version2, cert.Curve_CURVE25519, ca, caKey,
+		"test", ca.NotBefore(), ca.NotAfter(), []netip.Prefix{netip.MustParsePrefix("10.0.0.1/24")}, nil, nil)
+	privateKey, _, _, err := cert.UnmarshalPrivateKeyFromPEM(rawKey)
+	require.NoError(t, err)
+	certBytes, err := c.MarshalForHandshakes()
+	require.NoError(t, err)
+	cred, err := handshake.NewCredential(c, certBytes, privateKey,
+		noise.NewCipherSuite(noise.DH25519, noise.CipherChaChaPoly, noise.HashSHA256))
+	require.NoError(t, err)
+	machine, err := handshake.NewMachine(cert.Version2,
+		func(cert.Version) *handshake.Credential { return cred },
+		func(cert.Certificate) (*cert.CachedCertificate, error) {
+			return nil, errors.New("not verified in this test")
+		},
+		func() (uint32, error) { return 1, nil }, initiator, header.HandshakeIXPSK0)
+	require.NoError(t, err)
+	return machine
 }
 
 func newFragTestManager(t *testing.T) (*HandshakeManager, *fragRecordingConn) {
@@ -615,7 +642,7 @@ func TestFragSourceQuotaAsksForCookie(t *testing.T) {
 func TestNeverDropsFragments(t *testing.T) {
 	hm, conn := newFragTestManager(t)
 	via := ViaSender{UdpAddr: netip.MustParseAddrPort("192.0.2.1:4242")}
-	hh := &HandshakeHostInfo{ready: true, hostinfo: &HostInfo{localIndexId: 99, HandshakePacket: map[uint8][]byte{handshakePacketStage0: make([]byte, header.Len+600)}}}
+	hh := &HandshakeHostInfo{ready: true, machine: testMachine(t, true), hostinfo: &HostInfo{localIndexId: 99, HandshakePacket: map[uint8][]byte{handshakePacketStage0: make([]byte, header.Len+600)}}}
 	hm.indexes[99] = hh
 
 	hm.frag.Store(&fragmentConfig{mode: fragmentNever})
@@ -653,6 +680,7 @@ func TestHandleCookie(t *testing.T) {
 	stage0 = append(stage0, make([]byte, 600)...)
 	hh := &HandshakeHostInfo{
 		ready:       true,
+		machine:     testMachine(t, true),
 		hostinfo:    &HostInfo{localIndexId: 99, HandshakePacket: map[uint8][]byte{handshakePacketStage0: stage0}},
 		lastRemotes: []netip.AddrPort{via.UdpAddr},
 	}
@@ -849,7 +877,7 @@ func TestRepairWanted(t *testing.T) {
 	hm, _ := newFragTestManager(t)
 	pend := func(hostinfo *HostInfo) {
 		hm.Lock()
-		hm.indexes[hostinfo.localIndexId] = &HandshakeHostInfo{hostinfo: hostinfo}
+		hm.indexes[hostinfo.localIndexId] = &HandshakeHostInfo{hostinfo: hostinfo, machine: testMachine(t, true)}
 		hm.Unlock()
 	}
 	establish := func(hostinfo *HostInfo) {
@@ -897,7 +925,7 @@ func TestResponseRepairOwner(t *testing.T) {
 	waiting := &HostInfo{localIndexId: 2}
 	owner := responseRepairOwner(waiting)
 	hm.Lock()
-	hm.indexes[waiting.localIndexId] = &HandshakeHostInfo{hostinfo: waiting}
+	hm.indexes[waiting.localIndexId] = &HandshakeHostInfo{hostinfo: waiting, machine: testMachine(t, false)}
 	hm.Unlock()
 	assert.True(t, hm.repairWanted(owner), "responder waiting for msg3")
 
