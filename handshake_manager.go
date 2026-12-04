@@ -690,6 +690,18 @@ func (hm *HandshakeManager) allocateIndex(hh *HandshakeHostInfo) (uint32, error)
 	return 0, errors.New("failed to generate unique localIndexId")
 }
 
+// settle is called when a pending handshake's Machine has taken a step, by whoever holds hh. A handshake is pending
+// for as long as its Machine has a message to send or to wait for, and no longer: one whose Machine is complete,
+// failed or abandoned leaves here, if nothing took it out before. By then a completed one has its tunnel, or was
+// dropped.
+func (hm *HandshakeManager) settle(hh *HandshakeHostInfo) {
+	switch hh.machine.State() {
+	case handshake.StateStart, handshake.StateAwaitingPeer:
+		return
+	}
+	hm.DeleteHostInfo(hh.hostinfo)
+}
+
 func (hm *HandshakeManager) DeleteHostInfo(hostinfo *HostInfo) {
 	hm.Lock()
 	defer hm.Unlock()
@@ -707,7 +719,9 @@ func (hm *HandshakeManager) unlockedDeleteHostInfo(hostinfo *HostInfo) {
 		hm.vpnIps = map[netip.Addr]*HandshakeHostInfo{}
 	}
 
-	delete(hm.indexes, hostinfo.localIndexId)
+	if cur, ok := hm.indexes[hostinfo.localIndexId]; ok && cur.hostinfo == hostinfo {
+		delete(hm.indexes, hostinfo.localIndexId)
+	}
 	if len(hm.indexes) == 0 {
 		hm.indexes = map[uint32]*HandshakeHostInfo{}
 	}
@@ -718,6 +732,21 @@ func (hm *HandshakeManager) unlockedDeleteHostInfo(hostinfo *HostInfo) {
 				"vpnAddrs": hostinfo.vpnAddrs, "indexNumber": hostinfo.localIndexId, "remoteIndexNumber": hostinfo.remoteIndexId},
 		)
 	}
+}
+
+// copyPending returns a copy of the hostinfo of the handshake pending with vpnAddr, or nil. The handshake changes
+// that hostinfo as it goes, so the copy is made while it can not.
+func (hm *HandshakeManager) copyPending(vpnAddr netip.Addr) *ControlHostInfo {
+	hh := hm.queryVpnIp(vpnAddr)
+	if hh == nil {
+		return nil
+	}
+	hh.Lock()
+	defer hh.Unlock()
+	hm.RLock()
+	defer hm.RUnlock()
+	ch := copyHostInfo(hh.hostinfo, hm.mainHostMap.GetPreferredRanges())
+	return &ch
 }
 
 func (hm *HandshakeManager) QueryVpnAddr(vpnIp netip.Addr) *HostInfo {
@@ -935,7 +964,7 @@ func (hm *HandshakeManager) beginHandshake(via ViaSender, packet []byte, h *head
 		return
 	}
 	hh.machine = machine
-	defer hm.settleResponder(hh)
+	defer hm.settle(hh)
 
 	response, result, err := machine.ProcessPacket(nil, packet)
 	switch {
@@ -1100,6 +1129,10 @@ func (hm *HandshakeManager) continueAsInitiator(via ViaSender, hh *HandshakeHost
 		return
 	}
 
+	// From here the handshake stays pending only if its Machine still waits for the peer: every return below that
+	// leaves the Machine complete or failed drops it, unless its tunnel came up first.
+	defer hm.settle(hh)
+
 	response, result, err := machine.ProcessPacket(nil, packet)
 	if err != nil {
 		if errors.Is(err, cert.ErrBlockListed) {
@@ -1109,7 +1142,6 @@ func (hm *HandshakeManager) continueAsInitiator(via ViaSender, hh *HandshakeHost
 		if machine.State() == handshake.StateFailed {
 			f.l.Warn("Failed to process handshake packet, abandoning",
 				"vpnAddrs", hostinfo.vpnAddrs, "from", via, "error", err)
-			hm.DeleteHostInfo(hostinfo)
 		} else {
 			f.l.Debug("Failed to process handshake packet",
 				"vpnAddrs", hostinfo.vpnAddrs, "from", via, "error", err)
@@ -1128,7 +1160,6 @@ func (hm *HandshakeManager) continueAsInitiator(via ViaSender, hh *HandshakeHost
 	cs, err := newConnectionStateFromResult(result)
 	if err != nil {
 		f.l.Error("Discarding handshake with an invalid message index", "error", err, "vpnAddrs", hostinfo.vpnAddrs)
-		hm.DeleteHostInfo(hostinfo)
 		return
 	}
 	hostinfo.ConnectionState = cs
@@ -1137,7 +1168,6 @@ func (hm *HandshakeManager) continueAsInitiator(via ViaSender, hh *HandshakeHost
 	if remoteCert == nil {
 		f.l.Error("Handshake completed without peer certificate",
 			"vpnAddrs", hostinfo.vpnAddrs, "from", via)
-		hm.DeleteHostInfo(hostinfo)
 		return
 	}
 
@@ -1171,7 +1201,6 @@ func (hm *HandshakeManager) continueAsInitiator(via ViaSender, hh *HandshakeHost
 				"issuer", remoteCert.Certificate.Issuer(),
 				"handshake", m{"stage": uint64(machine.MessageIndex()), "style": header.SubTypeName(header.Handshake, machine.Subtype())},
 			)
-			hm.DeleteHostInfo(hostinfo)
 			return
 		}
 		vpnAddrs[i] = network.Addr()
@@ -1195,6 +1224,7 @@ func (hm *HandshakeManager) continueAsInitiator(via ViaSender, hh *HandshakeHost
 			"handshake", m{"stage": uint64(machine.MessageIndex()), "style": header.SubTypeName(header.Handshake, machine.Subtype())},
 		)
 
+		// This one has to be gone before the next can start, so it does not wait for settle.
 		hm.DeleteHostInfo(hostinfo)
 		hm.StartHandshake(hostinfo.vpnAddrs[0], func(newHH *HandshakeHostInfo) {
 			newHH.hostinfo.remotes.BlockRemote(via)
@@ -1208,6 +1238,12 @@ func (hm *HandshakeManager) continueAsInitiator(via ViaSender, hh *HandshakeHost
 		return
 	}
 
+	hostinfo.vpnAddrs = vpnAddrs
+	hostinfo.buildNetworks(f.myVpnNetworksTable, remoteCert.Certificate)
+
+	hm.Complete(hostinfo, f)
+
+	// Complete took the handshake out of the pending hostmap, so nothing is added to its stored packets any more.
 	duration := time.Since(hh.startTime).Nanoseconds()
 	msg := "Handshake message received"
 	if !anyVpnAddrsInCommon {
@@ -1226,11 +1262,6 @@ func (hm *HandshakeManager) continueAsInitiator(via ViaSender, hh *HandshakeHost
 		"durationNs", duration,
 		"sentCachedPackets", len(hh.packetStore),
 	)
-
-	hostinfo.vpnAddrs = vpnAddrs
-	hostinfo.buildNetworks(f.myVpnNetworksTable, remoteCert.Certificate)
-
-	hm.Complete(hostinfo, f)
 
 	// A three message pattern finishes with our msg3, which goes out before any
 	// cached packets do and keeps going until the responder is heard from.

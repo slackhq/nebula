@@ -385,6 +385,16 @@ func (r *RemoteList) ForEach(preferredRanges []netip.Prefix, forEach forEachFunc
 	r.RUnlock()
 }
 
+// CopyRelays locks and returns a copy of the relays, as they were last sorted.
+func (r *RemoteList) CopyRelays() []netip.Addr {
+	if r == nil {
+		return nil
+	}
+	r.RLock()
+	defer r.RUnlock()
+	return slices.Clone(r.relays)
+}
+
 // CopyAddrs locks and makes a deep copy of the deduplicated address list
 // The deduplication work may need to occur here, so you must pass preferredRanges
 func (r *RemoteList) CopyAddrs(preferredRanges []netip.Prefix) []netip.AddrPort {

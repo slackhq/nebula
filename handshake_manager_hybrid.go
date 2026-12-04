@@ -123,7 +123,7 @@ func (hm *HandshakeManager) continueAsResponder(via ViaSender, hh *HandshakeHost
 		return
 	}
 
-	defer hm.settleResponder(hh)
+	defer hm.settle(hh)
 
 	_, result, err := hh.machine.ProcessPacket(nil, packet)
 	if err != nil {
@@ -180,21 +180,6 @@ func (hm *HandshakeManager) sendHybridTest(hostinfo *HostInfo, st header.Message
 	cs := hostinfo.ConnectionState
 	out := make([]byte, 2*(header.Len+cs.eKey.Overhead()))
 	hm.f.send(header.Test, st, cs, hostinfo, []byte{}, make([]byte, 12, 12), out)
-}
-
-// settleResponder is called when a responder's Machine has taken a step. The handshake is pending for as long as its
-// Machine waits for the peer's next message, and no longer: one that is complete, failed or abandoned gives up its
-// index here, if it took one.
-func (hm *HandshakeManager) settleResponder(hh *HandshakeHostInfo) {
-	if hh.machine.State() == handshake.StateAwaitingPeer {
-		return
-	}
-	hm.Lock()
-	defer hm.Unlock()
-	idx := hh.hostinfo.localIndexId
-	if hm.indexes[idx] == hh {
-		delete(hm.indexes, idx)
-	}
 }
 
 // expireHybridResponders drops responders that never got their msg3.

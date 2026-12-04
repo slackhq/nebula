@@ -292,14 +292,11 @@ func (c *Control) QueryLighthouse(vpnIp netip.Addr) *CacheMap {
 // GetHostInfoByVpnAddr returns a single tunnels hostInfo, or nil if not found
 // Caller should take care to Unmap() any 4in6 addresses prior to calling.
 func (c *Control) GetHostInfoByVpnAddr(vpnAddr netip.Addr, pending bool) *ControlHostInfo {
-	var hl controlHostLister
 	if pending {
-		hl = c.f.handshakeManager
-	} else {
-		hl = c.f.hostMap
+		return c.f.handshakeManager.copyPending(vpnAddr)
 	}
 
-	h := hl.QueryVpnAddr(vpnAddr)
+	h := c.f.hostMap.QueryVpnAddr(vpnAddr)
 	if h == nil {
 		return nil
 	}

@@ -325,6 +325,8 @@ func TestBlocklistedHandshakeLogLevelAndCounter(t *testing.T) {
 	via.IsRelayed = true // skip the remote allow list before certificate validation
 	initiatingHM.continueHandshake(via, hh, response, false)
 	assert.Equal(t, int64(1), initiatingHM.metricRejectedBlocklisted.Count())
+	assert.Equal(t, handshake.StateFailed, initiator.State())
+	assert.Empty(t, initiatingHM.indexes, "a handshake whose Machine failed is no longer pending")
 }
 
 // Test_PendingHandshakeHasRemotes covers create-tunnel -address: a pending hostinfo must already
@@ -473,7 +475,9 @@ func TestResponderPendingFollowsMachine(t *testing.T) {
 	responder := certState("responder", "10.0.0.1/24")
 	msg1From := func(cs *CertState) ([]byte, *header.H) {
 		m, err := handshake.NewMachine(cert.Version2, cs.GetCredential,
-			func(c cert.Certificate) (*cert.CachedCertificate, error) { return pool.VerifyCertificate(time.Now(), c) },
+			func(c cert.Certificate) (*cert.CachedCertificate, error) {
+				return pool.VerifyCertificate(time.Now(), c)
+			},
 			func() (uint32, error) { return 777, nil }, true, header.HandshakeIXPSK0)
 		require.NoError(t, err)
 		msg1, err := m.Initiate(nil)
