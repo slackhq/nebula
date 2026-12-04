@@ -30,7 +30,12 @@ how long repair fragments trail the data fragments; unset, it is a tenth of
 `handshakes.try_interval` (10ms by default). Both settings reload. With message metrics on
 (`stats.message_metrics`), fragment packets and cookie replies are counted in
 `messages.{tx,rx}.handshake_ixpsk0_fragmented` (and `handshake_xxpsk0_fragmented`), apart from
-the single-packet `handshake_ixpsk0`.
+the single-packet `handshake_ixpsk0`, and hybrid handshakes in `handshake_ixhybrid_fragmented` and
+`handshake_ixhybrid` likewise.
+
+`handshakes.fragment` governs hybrid handshakes as it does classical ones. Their first two messages
+are several kilobytes, so under `auto` they always travel as fragments, and under `never` each
+goes as one packet that size.
 
 A peer running an older nebula, or set to `never`, can not reassemble fragments. A message too
 big for one packet goes to it as fragments anyway: the oversized datagram it could have read
@@ -41,9 +46,10 @@ was working.
 ## Wire format
 
 Each handshake pattern has a fragmented subtype of its own, its value with 0x80 added:
-`header.HandshakeIXPSK0Fragmented` (0x80, shown as `ix_psk0_fragmented`) for classical IX, and
-`header.HandshakeXXPSK0Fragmented` (0x81) reserved alongside XX. Every packet of a fragmented
-message is:
+`header.HandshakeIXPSK0Fragmented` (0x80, shown as `ix_psk0_fragmented`) for classical IX,
+`header.HandshakeXXPSK0Fragmented` (0x81) reserved alongside XX, and
+`header.HandshakeIXHybridFragmented` (0x83, `ix_hybrid_fragmented`) for hybrid IX. Every packet of
+a fragmented message is:
 
 ```
 Nebula header (16)   Version | Type=Handshake | Subtype (fragmented) | Reserved=0 | RemoteIndex | Counter
