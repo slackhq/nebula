@@ -163,6 +163,36 @@ func TestPKIReloadRestartRequired(t *testing.T) {
 	assert.False(t, res.RestartRequired)
 }
 
+// A node's curve only changes with a restart, also when the new cert is of a version we weren't running, which is
+// otherwise accepted on reload.
+func TestPKIReloadCurveChange(t *testing.T) {
+	pkiConfig := func(v cert.Version, curve cert.Curve) string {
+		ca, _, caKey, caPEM := cert_test.NewTestCaCert(v, curve, time.Time{}, time.Time{}, nil, nil, nil)
+		_, _, keyPEM, certPEM := cert_test.NewTestCert(v, curve, ca, caKey, "host", time.Time{}, time.Time{}, []netip.Prefix{netip.MustParsePrefix("10.1.0.2/24")}, nil, nil)
+		return fmt.Sprintf("pki:\n  ca: %q\n  cert: %q\n  key: %q\n", caPEM, certPEM, keyPEM)
+	}
+
+	c := config.NewC(test.NewLogger())
+	require.NoError(t, c.LoadString(pkiConfig(cert.Version1, cert.Curve_CURVE25519)))
+	p, err := NewPKIFromConfig(test.NewLogger(), c)
+	require.NoError(t, err)
+
+	res := c.ReloadConfigString(pkiConfig(cert.Version2, cert.Curve_P256))
+	require.NoError(t, res.Err)
+	assert.True(t, res.RestartRequired)
+	assert.False(t, res.Failed)
+	assert.Equal(t, cert.Curve_CURVE25519, p.getCertState().GetDefaultCertificate().Curve())
+
+	c = config.NewC(test.NewLogger())
+	require.NoError(t, c.LoadString(pkiConfig(cert.Version1, cert.Curve_CURVE25519)))
+	p, err = NewPKIFromConfig(test.NewLogger(), c)
+	require.NoError(t, err)
+	res = c.ReloadConfigString(pkiConfig(cert.Version2, cert.Curve_CURVE25519))
+	require.NoError(t, res.Err)
+	assert.False(t, res.RestartRequired, "the same curve in a new version reloads")
+	assert.Equal(t, cert.Version2, p.getCertState().DefaultVersion())
+}
+
 // A cert for a version we weren't running is accepted without comparing networks, so switching to one with different
 // networks needs a restart. One with the same networks doesn't
 func TestPKIReloadNewVersionWithOtherNetworks(t *testing.T) {
