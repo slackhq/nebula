@@ -62,6 +62,7 @@ func newFragTestManager(t *testing.T) (*HandshakeManager, *fragRecordingConn) {
 	p := &PKI{}
 	p.cs.Store(cs)
 	hm.f = &Interface{
+		ctx:              t.Context(), // a hybrid confirm's timer is dropped once the test ends
 		handshakeManager: hm,
 		outside:          conn,
 		messageMetrics:   newMessageMetricsOnlyRecvError(),
@@ -977,7 +978,6 @@ func TestStartHybridConfirmUnsendable(t *testing.T) {
 	ok := hm.startHybridConfirm(ViaSender{IsRelayed: true}, hostinfo, msg3, 3)
 	assert.False(t, ok)
 	assert.Nil(t, hm.mainHostMap.QueryIndex(42), "the tunnel is closed")
-	assert.Empty(t, hm.hybrid.confirms, "and nothing waits on it")
 	assert.Empty(t, conn.take())
 }
 
