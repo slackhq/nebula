@@ -263,12 +263,12 @@ func TestBlocklistedHandshakeLogLevelAndCounter(t *testing.T) {
 	require.NoError(t, err)
 	pool.BlocklistFingerprint(fingerprint)
 
-	initiator, err := handshake.NewMachine(cert.Version2,
+	initiator, err := handshake.NewMachine(nil, cert.Version2,
 		func(cert.Version) *handshake.Credential { return initiatorCredential },
 		func(c cert.Certificate) (*cert.CachedCertificate, error) {
 			return pool.VerifyCertificate(time.Now(), c)
 		},
-		func() (uint32, error) { return 1, nil }, true, header.HandshakeIXPSK0)
+		func(*slog.Logger) (uint32, error) { return 1, nil }, true, header.HandshakeIXPSK0)
 	require.NoError(t, err)
 	packet, err := initiator.Initiate(nil)
 	require.NoError(t, err)
@@ -300,12 +300,12 @@ func TestBlocklistedHandshakeLogLevelAndCounter(t *testing.T) {
 	// The initiator sees the same rejection in continueHandshake, after a
 	// responder has accepted its first packet and sent a valid reply.
 	cleanPool := ct.NewTestCAPool(ca)
-	responder, err := handshake.NewMachine(cert.Version2,
+	responder, err := handshake.NewMachine(nil, cert.Version2,
 		func(cert.Version) *handshake.Credential { return responderCredential },
 		func(c cert.Certificate) (*cert.CachedCertificate, error) {
 			return cleanPool.VerifyCertificate(time.Now(), c)
 		},
-		func() (uint32, error) { return 2, nil }, false, header.HandshakeIXPSK0)
+		func(*slog.Logger) (uint32, error) { return 2, nil }, false, header.HandshakeIXPSK0)
 	require.NoError(t, err)
 	response, _, err := responder.ProcessPacket(nil, packet)
 	require.NoError(t, err)

@@ -118,7 +118,8 @@ type HandshakeHostInfo struct {
 	msg2           [fragMsg2Slots]msg2Slot // msg2 fragments being reassembled, per responder; an array, one slot is used nearly always
 	cookieResendAt time.Time               // last resend prompted by a cookie reply
 
-	responder *hybridResponder // Set for a responder's hybrid handshake waiting for msg3
+	responder bool               // A responder's hybrid handshake waiting for msg3; set before it is registered, never after
+	msg3      *fragment.Assembly // msg3 fragments being reassembled, for such a responder
 }
 
 func (hh *HandshakeHostInfo) cachePacket(l *slog.Logger, t header.MessageType, st header.MessageSubType, packet []byte, f packetCallback, m *cachedPacketMetrics) {
@@ -330,7 +331,7 @@ func (hm *HandshakeManager) HandleIncoming(via ViaSender, packet []byte, h *head
 	// Continuation message must match a pending handshake by index.
 	// Anything else is an orphaned packet (e.g., late retransmit after
 	// timeout) and is dropped. A hybrid responder reads only fragments.
-	if hh := hm.queryIndex(h.RemoteIndex); hh != nil && hh.responder == nil {
+	if hh := hm.queryIndex(h.RemoteIndex); hh != nil && !hh.responder {
 		hm.continueHandshake(via, hh, packet)
 		return
 	}
@@ -593,12 +594,6 @@ var (
 // ErrLocalIndexCollision if we already have an entry in the main or pending
 // hostmap for the hostinfo.localIndexId.
 func (hm *HandshakeManager) CheckAndComplete(hostinfo *HostInfo, handshakePacket uint8, f *Interface) (*HostInfo, error) {
-	return hm.checkAndComplete(hostinfo, handshakePacket, f, false)
-}
-
-// checkAndComplete is CheckAndComplete. committed means the initiator has shown it uses this tunnel, as a hybrid msg3
-// does, so an existing tunnel is replaced even when its handshake is newer.
-func (hm *HandshakeManager) checkAndComplete(hostinfo *HostInfo, handshakePacket uint8, f *Interface, committed bool) (*HostInfo, error) {
 	hm.mainHostMap.Lock()
 	defer hm.mainHostMap.Unlock()
 	hm.Lock()
@@ -615,7 +610,7 @@ func (hm *HandshakeManager) checkAndComplete(hostinfo *HostInfo, handshakePacket
 		}
 
 		// Is this a newer handshake?
-		if !committed && existingHostInfo.lastHandshakeTime >= hostinfo.lastHandshakeTime && !existingHostInfo.ConnectionState.initiator {
+		if existingHostInfo.lastHandshakeTime >= hostinfo.lastHandshakeTime && !existingHostInfo.ConnectionState.initiator {
 			return existingHostInfo, ErrExistingHostInfo
 		}
 
@@ -842,8 +837,8 @@ func (hm *HandshakeManager) buildStage0Packet(hh *HandshakeHostInfo) bool {
 	}
 
 	machine, err := handshake.NewMachine(
-		v, cs.GetCredential,
-		hm.certVerifier(), func() (uint32, error) { return hm.allocateIndex(hh) },
+		hm.l, v, cs.GetCredential,
+		hm.certVerifier(), func(*slog.Logger) (uint32, error) { return hm.allocateIndex(hh) },
 		true, patternFor(cred.Cert.Curve()),
 	)
 	if err != nil {
@@ -890,35 +885,13 @@ func (hm *HandshakeManager) beginHandshake(via ViaSender, packet []byte, h *head
 
 	// h may be a fragment's header, packet is always the message reassembled.
 	subtype := patternOf(h.Subtype)
-	allocIndex := func() (uint32, error) { return generateIndex(f.l) }
-
-	// A hybrid responder has to wait for msg3, so its index is registered right away for msg3 to find.
-	var pending *HandshakeHostInfo
-	if handshake.IsHybrid(subtype) {
-		if hm.resendPendingHybrid(via, packet, in) {
-			return
-		}
-		pending = &HandshakeHostInfo{
-			hostinfo: &HostInfo{
-				HandshakePacket: make(map[uint8][]byte, 0),
-				relayState: RelayState{
-					relays:         nil,
-					relayForByAddr: map[netip.Addr]*Relay{},
-					relayForByIdx:  map[uint32]*Relay{},
-				},
-			},
-			startTime: time.Now(),
-			responder: &hybridResponder{},
-		}
-		// The index is visible to msg3 as soon as it is allocated, so hold the entry until it is filled in.
-		pending.Lock()
-		defer pending.Unlock()
-		allocIndex = func() (uint32, error) { return hm.allocateIndex(pending) }
+	if handshake.IsHybrid(subtype) && hm.resendPendingHybrid(via, packet, in) {
+		return
 	}
 
 	machine, err := handshake.NewMachine(
-		v, cs.GetCredential,
-		hm.certVerifier(), allocIndex,
+		f.l, v, cs.GetCredential,
+		hm.certVerifier(), generateIndex,
 		false, subtype,
 	)
 	if err != nil {
@@ -928,9 +901,6 @@ func (hm *HandshakeManager) beginHandshake(via ViaSender, packet []byte, h *head
 
 	response, result, err := machine.ProcessPacket(nil, packet)
 	if err != nil {
-		if pending != nil {
-			hm.DeleteHostInfo(pending.hostinfo)
-		}
 		level := slog.LevelError
 		if errors.Is(err, cert.ErrBlockListed) {
 			level = slog.LevelDebug
@@ -941,7 +911,7 @@ func (hm *HandshakeManager) beginHandshake(via ViaSender, packet []byte, h *head
 	}
 
 	if result == nil {
-		if pending == nil {
+		if !handshake.IsHybrid(subtype) {
 			// Only a hybrid pattern keeps a responder waiting for another message. Any other pattern that does not
 			// finish with msg1 has no pending responder for the next message to find, so fail loudly rather than
 			// silently dropping the in-flight handshake.
@@ -949,7 +919,7 @@ func (hm *HandshakeManager) beginHandshake(via ViaSender, packet []byte, h *head
 				"from", via, "error", handshake.ErrMultiMessageUnsupported)
 			return
 		}
-		hm.awaitMsg3(via, pending, machine, packet, response, in)
+		hm.awaitMsg3(via, machine, packet, response, in)
 		return
 	}
 

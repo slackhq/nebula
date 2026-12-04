@@ -3,6 +3,7 @@ package handshake
 import (
 	"bytes"
 	"fmt"
+	"log/slog"
 	"slices"
 	"time"
 
@@ -11,15 +12,15 @@ import (
 	"github.com/slackhq/nebula/header"
 )
 
-// IndexAllocator is called by the Machine to allocate a local index for the
-// handshake. It is called at most once, when the first outgoing message that
+// IndexAllocator is called by the Machine, with the logger it was made with, to
+// allocate a local index for the handshake. It is called at most once, when the first outgoing message that
 // carries a payload is built.
 //
 // Implementations MUST NOT return 0. Zero is reserved as a sentinel meaning
 // "no index assigned" on the wire and in the payload-presence checks. If an
 // allocator ever returned 0, a legitimate handshake's payload could be
 // indistinguishable from an empty one and would be rejected.
-type IndexAllocator func() (uint32, error)
+type IndexAllocator func(l *slog.Logger) (uint32, error)
 
 // CertVerifier is called by the Machine after reconstructing the peer's
 // certificate from the handshake. The verifier performs all validation
@@ -57,6 +58,7 @@ type Result struct {
 type Machine struct {
 	hs             *noise.HandshakeState
 	getCred        GetCredentialFunc
+	l              *slog.Logger
 	allocIndex     IndexAllocator
 	verifier       CertVerifier
 	result         *Result
@@ -75,6 +77,7 @@ type Machine struct {
 // `version` is fetched via getCred and used to seed the noise.HandshakeState.
 // IndexAllocator is called lazily when the first outgoing payload is built.
 func NewMachine(
+	l *slog.Logger,
 	version cert.Version,
 	getCred GetCredentialFunc,
 	verifier CertVerifier,
@@ -108,6 +111,7 @@ func NewMachine(
 		msgs:       info.msgs,
 		hybrid:     hybrid,
 		getCred:    getCred,
+		l:          l,
 		allocIndex: allocIndex,
 		verifier:   verifier,
 		myVersion:  version,
@@ -132,6 +136,12 @@ func (m *Machine) Subtype() header.MessageSubType {
 // has been read, which for a three message pattern is before completion.
 func (m *Machine) PeerCert() *cert.CachedCertificate {
 	return m.result.RemoteCert
+}
+
+// LocalIndex returns the index allocated for this side, and 0 before the first
+// outgoing message that carries a payload is built.
+func (m *Machine) LocalIndex() uint32 {
+	return m.result.LocalIndex
 }
 
 // MessageIndex returns the noise handshake message index, which equals the
@@ -427,7 +437,7 @@ func (m *Machine) marshalOutgoing(flags msgFlags) ([]byte, error) {
 	var p Payload
 	if flags.expectsPayload {
 		if !m.indexAllocated {
-			index, err := m.allocIndex()
+			index, err := m.allocIndex(m.l)
 			if err != nil {
 				return nil, fmt.Errorf("%w: %w", ErrIndexAllocation, err)
 			}
