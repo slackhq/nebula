@@ -1,9 +1,13 @@
 package nebula
 
 import (
+	"bytes"
+	"encoding/json"
 	"errors"
+	"log/slog"
 	"math/rand/v2"
 	"net/netip"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -289,6 +293,45 @@ func TestResponseOverBudgetAsksForCookie(t *testing.T) {
 	assert.Equal(t, small, sent[0])
 }
 
+func TestSendHandshakeResponseLogsFragmentedStyle(t *testing.T) {
+	hm, _ := newFragTestManager(t)
+	var buf bytes.Buffer
+	hm.f.l = slog.New(slog.NewJSONHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug}))
+
+	via := ViaSender{UdpAddr: netip.MustParseAddrPort("192.0.2.1:4242")}
+	hostinfo := &HostInfo{
+		localIndexId:    77,
+		remoteIndexId:   1234,
+		HandshakePacket: map[uint8][]byte{handshakePacketStage0: []byte("a small msg1")},
+		ConnectionState: &ConnectionState{},
+	}
+
+	lastStyle := func() string {
+		t.Helper()
+		lines := strings.Split(strings.TrimSpace(buf.String()), "\n")
+		buf.Reset()
+		require.NotEmpty(t, lines)
+		var rec struct {
+			Handshake struct {
+				Style string `json:"style"`
+			} `json:"handshake"`
+		}
+		require.NoError(t, json.Unmarshal([]byte(lines[len(lines)-1]), &rec))
+		return rec.Handshake.Style
+	}
+
+	msg2 := testMsg2(4000, 2)
+	hm.sendHandshakeResponse(via, msg2, hostinfo, false, inboundInfo{received: 300})
+	assert.Equal(t, "ix_psk0_fragmented", lastStyle(), "over-budget cookie reply logs fragmented style")
+
+	hm.sendHandshakeResponse(via, msg2, hostinfo, true, inboundInfo{fragmented: true, validated: true, received: 300})
+	assert.Equal(t, "ix_psk0_fragmented", lastStyle(), "fragmented response logs fragmented style")
+
+	small := testMsg2(500, 3)
+	hm.sendHandshakeResponse(via, small, hostinfo, false, inboundInfo{received: 10})
+	assert.Equal(t, "ix_psk0", lastStyle(), "unfragmented response logs unfragmented style")
+}
+
 // A responder that already answered a msg1 recognises its fragments by the tunnel it made, never reassembles them,
 // and answers every K of them on each path with the cached response.
 func TestAnswerRepeat(t *testing.T) {
@@ -466,9 +509,12 @@ func TestFragCookies(t *testing.T) {
 // single-packet handshake counts.
 func TestFragmentedMessageMetrics(t *testing.T) {
 	mm := newMessageMetrics()
+	assert.Nil(t, metrics.DefaultRegistry.Get("messages.tx.handshake_xxpsk0_fragmented"))
+	assert.Nil(t, metrics.DefaultRegistry.Get("messages.rx.handshake_xxpsk0_fragmented"))
+
 	count := func(name string) int64 { return metrics.GetOrRegisterCounter(name, nil).Count() }
 	names := []string{
-		"messages.tx.handshake_ixpsk0", "messages.tx.handshake_ixpsk0_fragmented", "messages.tx.handshake_xxpsk0_fragmented",
+		"messages.tx.handshake_ixpsk0", "messages.tx.handshake_ixpsk0_fragmented",
 		"messages.rx.handshake_ixpsk0_fragmented", "messages.tx.other",
 	}
 	before := map[string]int64{}
@@ -485,10 +531,9 @@ func TestFragmentedMessageMetrics(t *testing.T) {
 
 	delta := func(n string) int64 { return count(n) - before[n] }
 	assert.Equal(t, int64(5), delta("messages.tx.handshake_ixpsk0_fragmented"))
-	assert.Equal(t, int64(2), delta("messages.tx.handshake_xxpsk0_fragmented"))
 	assert.Equal(t, int64(3), delta("messages.rx.handshake_ixpsk0_fragmented"))
 	assert.Equal(t, int64(1), delta("messages.tx.handshake_ixpsk0"))
-	assert.Equal(t, int64(2), delta("messages.tx.other"), "subtypes without a counter, xx_psk0 among them")
+	assert.Equal(t, int64(4), delta("messages.tx.other"), "subtypes without a counter, xx_psk0 and its fragmented form among them")
 }
 
 // testMsg1 is a msg1 packet carrying msg after its header, as the handshake Machine writes it.
