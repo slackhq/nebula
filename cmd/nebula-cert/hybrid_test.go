@@ -86,7 +86,7 @@ func Test_hybridCurve(t *testing.T) {
 			require.EqualError(t, signCert([]string{"-ca-crt", p("ca.crt"), "-ca-key", p("ca.key"), "-name", "x", "-networks", "10.1.0.3/16", "-in-pub", p("x.pub"), "-out-crt", p("x.crt")}, ob, eb, nopw), "curve of in-pub does not match ca")
 
 			// The hybrid curve is v2 only.
-			assertHelpError(t, signCert([]string{"-version", "1", "-ca-crt", p("ca.crt"), "-ca-key", p("ca.key"), "-name", "v1", "-networks", "10.1.0.4/16", "-out-crt", p("v1.crt"), "-out-key", p("v1.key")}, ob, eb, nopw), "a "+tc.curve.String()+" CA signs version 2 certificates only")
+			assertHelpError(t, signCert([]string{"-version", "1", "-ca-crt", p("ca.crt"), "-ca-key", p("ca.key"), "-name", "v1", "-networks", "10.1.0.4/16", "-out-crt", p("v1.crt"), "-out-key", p("v1.key")}, ob, eb, nopw), "a "+tc.curve.String()+" CA signs version is incompatible with version 1 certificates")
 			assertHelpError(t, ca([]string{"-version", "1", "-name", "v1", "-curve", tc.flag, "-out-crt", p("v1ca.crt"), "-out-key", p("v1ca.key")}, ob, eb, nopw), "-curve "+tc.flag+" does not support -version 1")
 		})
 	}
