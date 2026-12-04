@@ -65,23 +65,12 @@ const (
 )
 
 const (
-	HandshakeIXPSK0 MessageSubType = 0
-	HandshakeXXPSK0 MessageSubType = 1
+	HandshakeIXPSK0   MessageSubType = 0
+	HandshakeXXPSK0   MessageSubType = 1
+	HandshakeIXHybrid MessageSubType = 3
 
-	// HandshakeIXPSK0Fragmented and HandshakeXXPSK0Fragmented are the subtypes of those patterns' messages when they
-	// travel as fragments, see handshake/fragment.
-	HandshakeIXPSK0Fragmented MessageSubType = 0x80
-	HandshakeXXPSK0Fragmented MessageSubType = 0x81
-
-	// 2 was ix_psk2_mlkem1024, an ephemeral ML-KEM exchange over IX that was
-	// never released. Do not reuse it, nor 0x82.
-
-	// HandshakeIXHybrid is the hybrid IX of github.com/DefinedNet/noise, for
-	// certificates on hybrid curves: IX with the DH function and KEM of the
-	// curve side by side. It takes three messages, the first two too big for most
-	// paths as one packet, so they usually travel as fragments,
-	// HandshakeIXHybridFragmented.
-	HandshakeIXHybrid           MessageSubType = 3
+	HandshakeIXPSK0Fragmented   MessageSubType = 0x80
+	HandshakeXXPSK0Fragmented   MessageSubType = 0x81
 	HandshakeIXHybridFragmented MessageSubType = 0x83
 )
 

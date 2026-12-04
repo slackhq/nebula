@@ -3,7 +3,6 @@ package handshake
 import (
 	"bytes"
 	"fmt"
-	"log/slog"
 	"slices"
 	"time"
 
@@ -12,15 +11,15 @@ import (
 	"github.com/slackhq/nebula/header"
 )
 
-// IndexAllocator is called by the Machine, with the logger it was made with, to
-// allocate a local index for the handshake. It is called at most once, when the first outgoing message that
+// IndexAllocator is called by the Machine to allocate a local index for the
+// handshake. It is called at most once, when the first outgoing message that
 // carries a payload is built.
 //
 // Implementations MUST NOT return 0. Zero is reserved as a sentinel meaning
 // "no index assigned" on the wire and in the payload-presence checks. If an
 // allocator ever returned 0, a legitimate handshake's payload could be
 // indistinguishable from an empty one and would be rejected.
-type IndexAllocator func(l *slog.Logger) (uint32, error)
+type IndexAllocator func() (uint32, error)
 
 // CertVerifier is called by the Machine after reconstructing the peer's
 // certificate from the handshake. The verifier performs all validation
@@ -58,7 +57,6 @@ type Result struct {
 type Machine struct {
 	hs             *noise.HandshakeState
 	getCred        GetCredentialFunc
-	l              *slog.Logger
 	allocIndex     IndexAllocator
 	verifier       CertVerifier
 	result         *Result
@@ -77,7 +75,6 @@ type Machine struct {
 // `version` is fetched via getCred and used to seed the noise.HandshakeState.
 // IndexAllocator is called lazily when the first outgoing payload is built.
 func NewMachine(
-	l *slog.Logger,
 	version cert.Version,
 	getCred GetCredentialFunc,
 	verifier CertVerifier,
@@ -111,7 +108,6 @@ func NewMachine(
 		msgs:       info.msgs,
 		hybrid:     hybrid,
 		getCred:    getCred,
-		l:          l,
 		allocIndex: allocIndex,
 		verifier:   verifier,
 		myVersion:  version,
@@ -122,9 +118,48 @@ func NewMachine(
 	}, nil
 }
 
+// State is where a Machine is in its handshake.
+type State uint8
+
+const (
+	// StateStart is an initiator that has not built its first message yet.
+	StateStart State = iota
+	// StateAwaitingPeer is a Machine whose next step is to read a message from the peer.
+	StateAwaitingPeer
+	// StateComplete is a Machine that has its Result.
+	StateComplete
+	// StateFailed is a Machine that can not go on: an unrecoverable error, or Abandon.
+	StateFailed
+)
+
+// State returns where the Machine is in its handshake.
+func (m *Machine) State() State {
+	switch {
+	case m.failed:
+		return StateFailed
+	case m.result.EKey != nil:
+		return StateComplete
+	case m.result.Initiator && m.hs.MessageIndex() == 0:
+		return StateStart
+	default:
+		return StateAwaitingPeer
+	}
+}
+
 // Failed returns true if the Machine is in an unrecoverable state.
 func (m *Machine) Failed() bool {
 	return m.failed
+}
+
+// Abandon fails the Machine for a reason of the caller's: a peer it will not talk to, or a message it answered before.
+func (m *Machine) Abandon() {
+	m.failed = true
+}
+
+// Initiator reports which side of the handshake this Machine is. It is fixed when the Machine is made, so it is safe
+// to read while another goroutine drives the Machine.
+func (m *Machine) Initiator() bool {
+	return m.result.Initiator
 }
 
 // Subtype returns the handshake subtype this Machine was built for.
@@ -442,7 +477,7 @@ func (m *Machine) marshalOutgoing(flags msgFlags) ([]byte, error) {
 	var p Payload
 	if flags.expectsPayload {
 		if !m.indexAllocated {
-			index, err := m.allocIndex(m.l)
+			index, err := m.allocIndex()
 			if err != nil {
 				return nil, fmt.Errorf("%w: %w", ErrIndexAllocation, err)
 			}

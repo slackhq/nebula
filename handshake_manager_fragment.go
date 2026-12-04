@@ -409,7 +409,7 @@ func (hm *HandshakeManager) answeredMsg1(fh fragment.Header, sym []byte) *HostIn
 	hm.RLock()
 	defer hm.RUnlock()
 	for _, hh := range hm.indexes {
-		if hh.awaitingMsg3 && hh.hostinfo.remoteIndexId == fh.FragID && answered(hh.hostinfo) {
+		if !hh.machine.Initiator() && hh.hostinfo.remoteIndexId == fh.FragID && answered(hh.hostinfo) {
 			return hh.hostinfo
 		}
 	}
@@ -424,7 +424,7 @@ func (hm *HandshakeManager) collectFragment(via ViaSender, hh *HandshakeHostInfo
 	if cur := hm.queryIndex(hh.hostinfo.localIndexId); cur != hh {
 		return nil, false
 	}
-	if hh.awaitingMsg3 && fh.FragID != hh.hostinfo.remoteIndexId {
+	if !hh.machine.Initiator() && fh.FragID != hh.hostinfo.remoteIndexId {
 		return nil, false
 	}
 	assembler := hh.slotFor(fh)

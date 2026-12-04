@@ -75,8 +75,7 @@ context, so neither half can be lifted into another protocol, and both halves mu
   its Ed25519 half and recombining yields nothing new, and `crypto/ed25519` refuses a
   non-canonical `s`, the twin an ECDSA half would have.
 - The composite signature is checked against the `id-MLDSA65-Ed25519-SHA512` test vector of RFC
-  10073 Appendix E in `cert/curve_ed25519_mlkem768_mldsa65_test.go`, the Ed25519 half byte for
-  byte.
+  10073 Appendix E in `cert/curve_ed25519_mlkem768_mldsa65_test.go`, the Ed25519 half byte for byte.
 
 | PEM banner | Holds |
 |---|---|
@@ -282,10 +281,7 @@ outside CNSA 2.0.
 
 ## Open items
 
-- Publish DefinedNet/noise and drop the `replace` in `go.mod`. The DH only responder `e` is on
-  the local clone's `drop-responder-ekem-key` branch (b4a892b), not yet in DefinedNet/noise.
 - DefinedNet/noise `ReadMessage` returns `ErrShortMessage` without rolling back the symmetric
-  state ([DefinedNet/noise#2](https://github.com/DefinedNet/noise/issues/2)): one spoofed short
-  packet to a pending initiator's index kills that attempt until it times out. Blocks publishing
-  the module.
+  state ([DefinedNet/noise#3](https://github.com/DefinedNet/noise/pull/3)): one spoofed short
+  packet to a pending initiator's index kills that attempt until it times out.
 - Field test against the version 3 certificate design (#1974).

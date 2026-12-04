@@ -164,6 +164,15 @@ func (p *PKI) reloadCerts(c *config.C, initial bool) *util.ContextualError {
 	}
 
 	if currentState != nil {
+		// A node's certificates share one curve, and the handshakes it makes follow from it.
+		if oldCurve, newCurve := currentState.GetDefaultCertificate().Curve(), newState.GetDefaultCertificate().Curve(); oldCurve != newCurve {
+			return util.NewContextualError(
+				"Curve in new cert was different from old",
+				m{"newCurve": newCurve, "oldCurve": oldCurve},
+				errCertNeedsRestart,
+			)
+		}
+
 		if newState.v1Cert != nil {
 			if currentState.v1Cert == nil {
 				//adding certs is fine, actually. Networks-in-common confirmed in newCertState().
@@ -173,14 +182,6 @@ func (p *PKI) reloadCerts(c *config.C, initial bool) *util.ContextualError {
 					return util.NewContextualError(
 						"Networks in new cert was different from old",
 						m{"newNetworks": newState.v1Cert.Networks(), "oldNetworks": currentState.v1Cert.Networks(), "certVersion": cert.Version1},
-						errCertNeedsRestart,
-					)
-				}
-
-				if currentState.v1Cert.Curve() != newState.v1Cert.Curve() {
-					return util.NewContextualError(
-						"Curve in new v1 cert was different from old",
-						m{"newCurve": newState.v1Cert.Curve(), "oldCurve": currentState.v1Cert.Curve(), "certVersion": cert.Version1},
 						errCertNeedsRestart,
 					)
 				}
@@ -196,14 +197,6 @@ func (p *PKI) reloadCerts(c *config.C, initial bool) *util.ContextualError {
 					return util.NewContextualError(
 						"Networks in new cert was different from old",
 						m{"newNetworks": newState.v2Cert.Networks(), "oldNetworks": currentState.v2Cert.Networks(), "certVersion": cert.Version2},
-						errCertNeedsRestart,
-					)
-				}
-
-				if currentState.v2Cert.Curve() != newState.v2Cert.Curve() {
-					return util.NewContextualError(
-						"Curve in new cert was different from old",
-						m{"newCurve": newState.v2Cert.Curve(), "oldCurve": currentState.v2Cert.Curve(), "certVersion": cert.Version2},
 						errCertNeedsRestart,
 					)
 				}
