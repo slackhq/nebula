@@ -540,7 +540,7 @@ func FuzzTable(f *testing.F) {
 			}
 			if index%5 == 0 {
 				k := int(index%4) + 1
-				received, answer := tb.Repeat(testKey{src, fragID}, now, len(sym), k)
+				received, _, answer := tb.Repeat(testKey{src, fragID}, now, len(sym), k, index%2 == 0)
 				if answer {
 					require.Positive(t, received)
 				} else {
@@ -570,7 +570,8 @@ func TestTableRepeat(t *testing.T) {
 		key := testKey{"a", 1}
 		var answers []int
 		for i := range 10 {
-			received, answer := tb.Repeat(key, now, 100+i, k)
+			received, valid, answer := tb.Repeat(key, now, 100+i, k, false)
+			assert.False(t, valid)
 			if answer {
 				answers = append(answers, received)
 			}
@@ -580,15 +581,40 @@ func TestTableRepeat(t *testing.T) {
 			"each answer reports the bytes since the one before")
 	})
 
+	t.Run("validated sticks across the window and resets on answer", func(t *testing.T) {
+		tb := NewTable[testKey, string](testConfig())
+		key := testKey{"a", 1}
+		_, valid, answer := tb.Repeat(key, now, 100, k, true)
+		assert.False(t, valid)
+		assert.False(t, answer)
+		_, valid, answer = tb.Repeat(key, now, 100, k, false)
+		assert.False(t, valid)
+		assert.False(t, answer)
+		got, valid, answer := tb.Repeat(key, now, 100, k, false)
+		assert.True(t, answer)
+		assert.True(t, valid, "earlier validated fragment in the window is preserved")
+		assert.Equal(t, 300, got)
+
+		// Next window starts unvalidated.
+		for range k - 1 {
+			_, _, answer := tb.Repeat(key, now, 100, k, false)
+			require.False(t, answer)
+		}
+		_, valid, answer = tb.Repeat(key, now, 100, k, false)
+		assert.True(t, answer)
+		assert.False(t, valid, "validated flag reset after previous answer")
+		checkInvariants(t, tb)
+	})
+
 	t.Run("paths count on their own", func(t *testing.T) {
 		tb := NewTable[testKey, string](testConfig())
 		for range k - 1 {
-			_, answer := tb.Repeat(testKey{"direct", 1}, now, 100, k)
+			_, _, answer := tb.Repeat(testKey{"direct", 1}, now, 100, k, false)
 			require.False(t, answer)
-			_, answer = tb.Repeat(testKey{"relay", 1}, now, 100, k)
+			_, _, answer = tb.Repeat(testKey{"relay", 1}, now, 100, k, false)
 			require.False(t, answer)
 		}
-		_, answer := tb.Repeat(testKey{"relay", 1}, now, 100, k)
+		_, _, answer := tb.Repeat(testKey{"relay", 1}, now, 100, k, false)
 		assert.True(t, answer)
 	})
 
@@ -609,8 +635,9 @@ func TestTableRepeat(t *testing.T) {
 		}
 		assert.Equal(t, 1, tb.Len())
 
-		got, answer := tb.Repeat(key, now, 50, k)
+		got, valid, answer := tb.Repeat(key, now, 50, k, true)
 		assert.True(t, answer, "two held and this one make k")
+		assert.True(t, valid)
 		assert.Equal(t, received+50, got)
 		assert.Zero(t, tb.Len(), "the entry is gone")
 		assert.Zero(t, tb.bytes)
@@ -620,16 +647,16 @@ func TestTableRepeat(t *testing.T) {
 	t.Run("add takes a repeating key back to assembling", func(t *testing.T) {
 		tb := NewTable[testKey, string](testConfig())
 		key := testKey{"a", 1}
-		_, answer := tb.Repeat(key, now, 100, k)
+		_, _, answer := tb.Repeat(key, now, 100, k, false)
 		require.False(t, answer)
 		h, sym := firstFragment(t, 5000, 1)
 		_, err := tb.Add(key, "a", now, h, sym)
 		require.NoError(t, err)
 		checkInvariants(t, tb)
 
-		_, answer = tb.Repeat(key, now, 100, k)
+		_, _, answer = tb.Repeat(key, now, 100, k, false)
 		assert.False(t, answer, "the count started over, with the one fragment the entry held")
-		_, answer = tb.Repeat(key, now, 100, k)
+		_, _, answer = tb.Repeat(key, now, 100, k, false)
 		assert.True(t, answer)
 	})
 
@@ -638,12 +665,12 @@ func TestTableRepeat(t *testing.T) {
 		cfg.MaxEntries = 4
 		tb := NewTable[testKey, string](cfg)
 		for id := range uint32(10) {
-			tb.Repeat(testKey{"a", id}, now, 100, k)
+			tb.Repeat(testKey{"a", id}, now, 100, k, false)
 			checkInvariants(t, tb)
 		}
 		assert.Len(t, tb.repeats, 4)
 
-		tb.Repeat(testKey{"b", 1}, now.Add(cfg.TTL), 100, k)
+		tb.Repeat(testKey{"b", 1}, now.Add(cfg.TTL), 100, k, false)
 		tb.Expire(now.Add(cfg.TTL + time.Millisecond))
 		assert.Len(t, tb.repeats, 1, "only the count seen within the TTL is left")
 	})

@@ -60,6 +60,7 @@ type Table[K, S comparable] struct {
 type repeat struct {
 	fragments int
 	received  int
+	validated bool
 	lastSeen  time.Time
 }
 
@@ -140,14 +141,15 @@ func (t *Table[K, S]) Add(key K, source S, now time.Time, h Header, sym []byte) 
 
 // Repeat counts a fragment of a message the caller already handled, n packet
 // bytes arriving for key, which is repeating from now on. Every k of them, a
-// whole copy's worth, it returns true and the bytes received since the last
-// time, for the caller to answer the copy. A key that was assembling carries
-// what its entry held into the count: those fragments were part of the copy.
+// whole copy's worth, it returns true, the bytes received since the last time,
+// and whether any fragment in that window was validated (by cookie or relay),
+// for the caller to answer the copy. A key that was assembling carries what its
+// entry held into the count: those fragments were part of the copy.
 //
 // Counts live outside the entry, byte and source caps, at most MaxEntries of
 // them. One dropped, idle for the TTL or evicted to make room, starts again at
 // zero, which never holds back the answer to a copy of k fragments.
-func (t *Table[K, S]) Repeat(key K, now time.Time, n, k int) (received int, answer bool) {
+func (t *Table[K, S]) Repeat(key K, now time.Time, n, k int, validated bool) (received int, windowValidated bool, answer bool) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
@@ -167,13 +169,14 @@ func (t *Table[K, S]) Repeat(key K, now time.Time, n, k int) (received int, answ
 	}
 	r.fragments++
 	r.received += n
+	r.validated = r.validated || validated
 	r.lastSeen = now
 	if r.fragments < k {
 		t.repeats[key] = r
-		return 0, false
+		return 0, false, false
 	}
 	t.repeats[key] = repeat{lastSeen: now}
-	return r.received, true
+	return r.received, r.validated, true
 }
 
 // Expire drops every entry and repeat count idle for longer than the TTL.

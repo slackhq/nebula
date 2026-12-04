@@ -468,18 +468,18 @@ func (hm *HandshakeManager) reassemble(via ViaSender, packet []byte, h *header.H
 	case 1:
 		now := time.Now()
 		key, src := fragKeyFor(via, fh.FragID)
-		if hm.answerRepeat(via, key, fh, sym, len(packet), now) {
+		validated := via.IsRelayed || (fh.HasCookie() && hm.cookies.valid(key, fh.Cookie, now))
+		if hm.fragTable.Load() >= fragCookieLoad && !validated {
+			hm.sendCookie(via, h.Subtype, fh.FragID, key, len(packet), now)
 			return nil, in, false
 		}
-		validated := via.IsRelayed || (fh.HasCookie() && hm.cookies.valid(key, fh.Cookie, now))
+		if hm.answerRepeat(via, key, fh, sym, len(packet), validated, now) {
+			return nil, in, false
+		}
 		if validated && !via.IsRelayed {
 			// A cookie proves the address, so it counts against a quota of its own: whatever the rest of its prefix
 			// sends, real or spoofed, can not crowd it out.
 			src = fragSource{addr: via.UdpAddr}
-		}
-		if hm.fragTable.Load() >= fragCookieLoad && !validated {
-			hm.sendCookie(via, h.Subtype, fh.FragID, key, len(packet), now)
-			return nil, in, false
 		}
 		res, err := hm.fragTable.Add(key, src, now, fh, sym)
 		if errors.Is(err, fragment.ErrSourceQuota) && !validated {
@@ -516,10 +516,11 @@ func (hm *HandshakeManager) reassemble(via ViaSender, packet []byte, h *header.H
 // answerRepeat takes a msg1 fragment of a handshake this node already answered as responder: one matching the msg1
 // cached on the tunnel it made, found by its FragID, the initiator's index. Such fragments are never reassembled. They
 // are counted per path, and every K of them, a whole copy's worth, resend the cached response on that path, as an
-// unfragmented repeat of msg1 does. A copy sends K plus its repair fragments, and the repair beyond K counts toward the
-// next answer, so about repair of every K retries are answered twice, never one fewer than once. It returns false for
-// a fragment of any other message, which goes on to be reassembled.
-func (hm *HandshakeManager) answerRepeat(via ViaSender, key fragKey, fh fragment.Header, sym []byte, received int, now time.Time) bool {
+// unfragmented repeat of msg1 does. The first attempt's trailing repair symbols ([K, K+DefaultRepair(K))) are ignored
+// so a zero-loss K=1 or K=2 handshake does not immediately resend msg2 before any retry occurs. Later retries send
+// fresh symbol indexes; their repair beyond K counts toward the next answer, so retries are never answered fewer than
+// once. It returns false for a fragment of any other message, which goes on to be reassembled.
+func (hm *HandshakeManager) answerRepeat(via ViaSender, key fragKey, fh fragment.Header, sym []byte, received int, validated bool, now time.Time) bool {
 	ans, ok := hm.answeredMsg1(fh, sym)
 	if !ok {
 		return false
@@ -528,12 +529,14 @@ func (hm *HandshakeManager) answerRepeat(via ViaSender, key fragKey, fh fragment
 	if err != nil {
 		return false
 	}
-	got, answer := hm.fragTable.Repeat(key, now, received, l.K)
+	if int(fh.Index) >= l.K && int(fh.Index) < l.K+fragment.DefaultRepair(l.K) {
+		return true
+	}
+	got, windowValidated, answer := hm.fragTable.Repeat(key, now, received, l.K, validated)
 	if !answer {
 		return true
 	}
-	validated := via.IsRelayed || (fh.HasCookie() && hm.cookies.valid(key, fh.Cookie, now))
-	hm.answerAlreadySeen(via, ans, inboundInfo{fragmented: true, validated: validated, received: got})
+	hm.answerAlreadySeen(via, ans, inboundInfo{fragmented: true, validated: windowValidated, received: got})
 	return true
 }
 
@@ -583,6 +586,11 @@ func (hm *HandshakeManager) collectFragment(via ViaSender, hh *HandshakeHostInfo
 	hh.Lock()
 	defer hh.Unlock()
 	if cur := hm.queryIndex(hh.hostinfo.localIndexId); cur != hh {
+		return nil, false
+	}
+	if !via.IsRelayed && !hm.lightHouse.GetRemoteAllowList().AllowAll(hh.hostinfo.vpnAddrs, via.UdpAddr.Addr()) {
+		hm.l.Debug("lighthouse.remote_allow_list denied incoming handshake fragment",
+			"vpnAddrs", hh.hostinfo.vpnAddrs, "from", via)
 		return nil, false
 	}
 	if hh.machine == nil || hh.confirming {
