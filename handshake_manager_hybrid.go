@@ -108,12 +108,12 @@ func (hm *HandshakeManager) resendPendingHybrid(via ViaSender, packet []byte, in
 	return true
 }
 
-// completedBy returns the tunnel to addr that msg1 packet already made, or nil.
-func (hm *HandshakeManager) completedBy(addr netip.Addr, packet []byte) *HostInfo {
+// completedBy returns the tunnel to addr that msg1 already made, or nil.
+func (hm *HandshakeManager) completedBy(addr netip.Addr, msg1 []byte) *HostInfo {
 	hm.mainHostMap.RLock()
 	defer hm.mainHostMap.RUnlock()
 	for _, hostinfo := range hm.mainHostMap.unlockedGetHostList(addr) {
-		if bytes.Equal(hostinfo.HandshakePacket[handshakePacketStage0], packet[header.Len:]) {
+		if bytes.Equal(hostinfo.HandshakePacket[handshakePacketStage0], msg1) {
 			return hostinfo
 		}
 	}
@@ -122,51 +122,12 @@ func (hm *HandshakeManager) completedBy(addr netip.Addr, packet []byte) *HostInf
 
 // awaitMsg3 keeps a responder's hybrid handshake pending after msg1, under the
 // local index the Machine put in msg2, and sends msg2.
-func (hm *HandshakeManager) awaitMsg3(via ViaSender, machine *handshake.Machine, packet, response []byte, in msg1Info) {
-	f := hm.f
-
-	remoteCert := machine.PeerCert()
-	if remoteCert == nil {
-		f.l.Error("Handshake did not produce a peer certificate", "from", via)
-		return
-	}
-	vpnAddrs, anyVpnAddrsInCommon, ok := hm.validatePeerCert(via, remoteCert)
-	if !ok {
-		return
-	}
+func (hm *HandshakeManager) awaitMsg3(via ViaSender, hostinfo *HostInfo, machine *handshake.Machine, in msg1Info) {
 	// A repeat of a msg1 whose tunnel is already up, the initiator having retried before msg2 reached it, is answered
 	// with the msg2 it already has, as a classical repeat is.
-	if existing := hm.completedBy(vpnAddrs[0], packet); existing != nil {
+	if existing := hm.completedBy(hostinfo.vpnAddrs[0], hostinfo.HandshakePacket[handshakePacketStage0]); existing != nil {
 		hm.answerAlreadySeen(via, existing, in)
 		return
-	}
-	var rh header.H
-	if err := rh.Parse(response); err != nil {
-		return
-	}
-
-	// A msg1 the fragment table reassembled is held by nothing else. One that came whole is in the listener's buffer.
-	msg1 := packet[header.Len:]
-	if !in.fragmented {
-		msg1 = bytes.Clone(msg1)
-	}
-	hostinfo := &HostInfo{
-		localIndexId:  machine.LocalIndex(),
-		remoteIndexId: rh.RemoteIndex,
-		vpnAddrs:      vpnAddrs,
-		HandshakePacket: map[uint8][]byte{
-			handshakePacketStage0: msg1,
-			handshakePacketStage2: response,
-		},
-		relayState: RelayState{
-			relays:         nil,
-			relayForByAddr: map[netip.Addr]*Relay{},
-			relayForByIdx:  map[uint32]*Relay{},
-		},
-	}
-	hostinfo.remotes = f.lightHouse.QueryCache(vpnAddrs)
-	if !via.IsRelayed {
-		hostinfo.SetRemote(via.UdpAddr)
 	}
 	hh := &HandshakeHostInfo{
 		hostinfo:     hostinfo,
@@ -181,32 +142,15 @@ func (hm *HandshakeManager) awaitMsg3(via ViaSender, machine *handshake.Machine,
 	if !hm.registerHybridResponder(hh) {
 		// The index is in msg2 already, so drop the handshake as a classical responder does; the initiator's retry
 		// gets another.
-		f.l.Error("Failed to add HostInfo due to localIndex collision",
-			"vpnAddrs", vpnAddrs, "from", via, "responderIndex", hostinfo.localIndexId)
+		hm.l.Error("Failed to add HostInfo due to localIndex collision",
+			"vpnAddrs", hostinfo.vpnAddrs, "from", via, "responderIndex", hostinfo.localIndexId)
 		return
 	}
-
-	msg := "Handshake message received"
-	if !anyVpnAddrsInCommon {
-		msg = "Handshake message received, but no vpnNetworks in common."
-	}
-	f.l.Info(msg,
-		"vpnAddrs", vpnAddrs,
-		"from", via,
-		"certName", remoteCert.Certificate.Name(),
-		"certVersion", remoteCert.Certificate.Version(),
-		"fingerprint", remoteCert.Fingerprint,
-		"issuer", remoteCert.Certificate.Issuer(),
-		"initiatorIndex", hostinfo.remoteIndexId,
-		"responderIndex", hostinfo.localIndexId,
-		"handshake", m{"stage": uint64(machine.MessageIndex()), "style": header.SubTypeName(header.Handshake, machine.Subtype())},
-	)
-
-	hm.sendHandshakeResponse(via, response, hostinfo, false, in)
+	hm.sendHandshakeResponse(via, hostinfo.HandshakePacket[handshakePacketStage2], hostinfo, false, in)
 }
 
-// continueAsResponder reads msg3 for hh, a pending responder, and completes
-// the tunnel once it verifies. fragmented says msg3 came as fragments.
+// continueAsResponder reads msg3 for hh, a pending responder, and brings the
+// tunnel up once it verifies. fragmented says msg3 came as fragments.
 func (hm *HandshakeManager) continueAsResponder(via ViaSender, hh *HandshakeHostInfo, packet []byte, fragmented bool) {
 	hh.Lock()
 	defer hh.Unlock()
@@ -229,44 +173,25 @@ func (hm *HandshakeManager) continueAsResponder(via ViaSender, hh *HandshakeHost
 	if result == nil {
 		return
 	}
-	hm.completeHybridResponder(via, hh, result, fragmented)
-}
-
-// completeHybridResponder brings up the tunnel of a responder whose msg3 verified.
-// The caller must hold hh.Lock.
-func (hm *HandshakeManager) completeHybridResponder(via ViaSender, hh *HandshakeHostInfo, result *handshake.Result, fragmented bool) {
-	f := hm.f
-	hostinfo := hh.hostinfo
-	machine := hh.machine
 	defer hm.forgetHybridResponder(hh)
 
-	cs, err := newConnectionStateFromResult(result)
-	if err != nil {
-		f.l.Error("Discarding handshake with an invalid message index", "error", err, "vpnAddrs", hostinfo.vpnAddrs)
-		return
-	}
-	hostinfo.ConnectionState = cs
-	hostinfo.lastHandshakeTime = result.HandshakeTime
 	// The initiator sends msg3 by the path its msg2 got through, so that path
 	// works both ways: send by it. A relayed msg3 also means the direct address
 	// learned from msg1 may only work toward us, so forget it and let traffic,
 	// the confirmation first, go by the relay.
+	hostinfo := hh.hostinfo
 	if !via.IsRelayed {
 		hostinfo.SetRemote(via.UdpAddr)
 	} else {
 		hostinfo.remote.Store(nil)
 		hostinfo.relayState.InsertRelayTo(via.relayHI.vpnAddrs[0])
 	}
-	remoteCert := result.RemoteCert
-	hostinfo.buildNetworks(f.myVpnNetworksTable, remoteCert.Certificate)
-
-	existing, err := hm.CheckAndComplete(hostinfo, handshakePacketStage0, f)
-	if err != nil {
-		hm.handleCheckAndCompleteError(err, existing, hostinfo, via, machine.Subtype(), msg1Info{fragmented: fragmented, validated: true})
+	if !hm.finishResponder(via, hostinfo, result, hh.machine.Subtype(), msg1Info{fragmented: fragmented, validated: true}) {
 		return
 	}
 
-	f.l.Info("Handshake completed",
+	remoteCert := result.RemoteCert
+	hm.l.Info("Handshake completed",
 		"vpnAddrs", hostinfo.vpnAddrs,
 		"from", via,
 		"certName", remoteCert.Certificate.Name(),
@@ -275,17 +200,12 @@ func (hm *HandshakeManager) completeHybridResponder(via ViaSender, hh *Handshake
 		"issuer", remoteCert.Certificate.Issuer(),
 		"initiatorIndex", result.RemoteIndex,
 		"responderIndex", result.LocalIndex,
-		"handshake", m{"stage": uint64(machine.MessageIndex()), "style": header.SubTypeName(header.Handshake, machine.Subtype())},
+		"handshake", m{"stage": uint64(hh.machine.MessageIndex()), "style": header.SubTypeName(header.Handshake, hh.machine.Subtype())},
 		"durationNs", time.Since(hh.startTime).Nanoseconds(),
 	)
 
 	// Let the initiator know, even if there is no traffic to do it. Should this be lost, the initiator asks.
 	hm.sendHybridTest(hostinfo, header.TestReply)
-
-	hostinfo.remotes.RefreshFromHandshake(hostinfo.vpnAddrs)
-	if f.lightHouse.IsAnyLighthouseAddr(hostinfo.vpnAddrs) {
-		f.lightHouse.TriggerUpdate()
-	}
 }
 
 // sendHybridTest sends an empty test packet over a new hybrid tunnel: a responder's TestReply confirms the handshake to

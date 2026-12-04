@@ -282,33 +282,35 @@ func (hm *HandshakeManager) relayEstablished(target, relayAddr netip.Addr, send 
 	}
 }
 
-// handleFragment takes a fragment of a handshake message, or a cookie reply.
+// handleFragment takes a fragment of a handshake message, or a cookie reply, and handles the message the fragment
+// completes, if it does.
 func (hm *HandshakeManager) handleFragment(via ViaSender, packet []byte, h *header.H) {
+	if msg, in, ok := hm.reassemble(via, packet, h); ok {
+		hm.handleMessage(via, msg, h, in)
+	}
+}
+
+// reassemble takes a fragment of a handshake message, or a cookie reply. When the fragment completes its message it
+// returns the message, as the packet it would have been unfragmented, and how it arrived. Everything else is dealt
+// with here: a cookie, a repeat of a msg1 already answered, a fragment that has to wait for more.
+func (hm *HandshakeManager) reassemble(via ViaSender, packet []byte, h *header.H) (msg []byte, in msg1Info, ok bool) {
 	if h.MessageCounter == fragCookieCounter {
 		hm.handleCookie(via, packet, h)
-		return
+		return nil, in, false
 	}
 
 	fh, sym, err := fragment.Parse(packet[header.Len:])
 	if err != nil {
 		hm.l.Debug("dropping malformed handshake fragment", "from", via, "error", err)
-		return
+		return nil, in, false
 	}
 
 	switch h.MessageCounter {
 	case 1:
-		if !hm.answersPattern(via, h.Subtype) {
-			return
-		}
-		if h.RemoteIndex != 0 {
-			hm.l.Debug("dropping stage-1 handshake with non-zero RemoteIndex",
-				"from", via, "remoteIndex", h.RemoteIndex)
-			return
-		}
 		now := time.Now()
 		key, src := fragKeyFor(via, fh.FragID)
 		if hm.answerRepeat(via, key, fh, sym, len(packet), now) {
-			return
+			return nil, in, false
 		}
 		validated := via.IsRelayed || (fh.HasCookie() && hm.cookies.valid(key, fh.Cookie, now))
 		if validated && !via.IsRelayed {
@@ -318,34 +320,37 @@ func (hm *HandshakeManager) handleFragment(via ViaSender, packet []byte, h *head
 		}
 		if hm.fragTable.Load() >= fragCookieLoad && !validated {
 			hm.sendCookie(via, h.Subtype, fh.FragID, key, len(packet), now)
-			return
+			return nil, in, false
 		}
 		res, err := hm.fragTable.Add(key, src, now, fh, sym)
 		if errors.Is(err, fragment.ErrSourceQuota) && !validated {
 			// The prefix is full, which anyone sharing it can arrange with a few fragments. Ask for a cookie, as under
 			// load, rather than turn every handshake from the prefix away.
 			hm.sendCookie(via, h.Subtype, fh.FragID, key, len(packet), now)
-			return
+			return nil, in, false
 		}
 		if err != nil {
 			hm.l.Debug("dropping handshake fragment", "from", via, "error", err)
-			return
+			return nil, in, false
 		}
 		if res == nil {
-			return
+			return nil, in, false
 		}
 		// Fragments of this msg1 that follow find the tunnel it makes, answerRepeat. That holds for this path's next
-		// fragment because a path's packets are read in order by one reader, and beginHandshake makes the tunnel
-		// before returning. Were it not so, a fragment would only start a second reassembly, which ends in a cached
-		// response as an unfragmented repeat does.
-		in := msg1Info{fragmented: true, validated: validated, received: res.Received}
-		hm.beginHandshake(via, reassembled(h, res.Packet), h, in)
+		// fragment because a path's packets are read in order by one reader, and the caller has beginHandshake make
+		// the tunnel before it reads another. Were it not so, a fragment would only start a second reassembly, which
+		// ends in a cached response as an unfragmented repeat does.
+		in = msg1Info{fragmented: true, validated: validated, received: res.Received}
+		return reassembled(h, res.Packet), in, true
 
 	default:
-		// Any later message continues the handshake pending under its index.
-		if hh := hm.queryIndex(h.RemoteIndex); hh != nil {
-			hm.continueFragmented(via, hh, h, fh, sym)
+		// Any later message is for the handshake pending under its index.
+		hh := hm.queryIndex(h.RemoteIndex)
+		if hh == nil {
+			return nil, in, false
 		}
+		msg, ok = hm.collectFragment(via, hh, h, fh, sym)
+		return msg, msg1Info{fragmented: true}, ok
 	}
 }
 
@@ -394,37 +399,32 @@ func (hm *HandshakeManager) answeredMsg1(fh fragment.Header, sym []byte) *HostIn
 	return nil
 }
 
-// continueFragmented collects fragments of the message a pending handshake reads next and processes the first to
-// complete: for an initiator's attempt msg2, one slot per responder FragID, and for a responder waiting on it msg3,
-// from its one initiator.
-func (hm *HandshakeManager) continueFragmented(via ViaSender, hh *HandshakeHostInfo, h *header.H, fh fragment.Header, sym []byte) {
+// collectFragment collects fragments of the message a pending handshake reads next and returns the first to complete:
+// for an initiator's attempt msg2, one slot per responder FragID, and for a responder waiting on it msg3, from its one initiator.
+func (hm *HandshakeManager) collectFragment(via ViaSender, hh *HandshakeHostInfo, h *header.H, fh fragment.Header, sym []byte) ([]byte, bool) {
 	hh.Lock()
+	defer hh.Unlock()
 	if cur := hm.queryIndex(hh.hostinfo.localIndexId); cur != hh {
-		hh.Unlock()
-		return
+		return nil, false
 	}
 	if hh.awaitingMsg3 && fh.FragID != hh.hostinfo.remoteIndexId {
-		hh.Unlock()
-		return
+		return nil, false
 	}
 	assembler := hh.slotFor(fh)
 	if assembler == nil {
-		hh.Unlock()
-		return
+		return nil, false
 	}
 	ready, err := assembler.Add(fh, sym)
 	if err != nil || !ready {
-		hh.Unlock()
-		return
+		return nil, false
 	}
 	pkt, err := assembler.Decode(make([]byte, header.Len))
 	hh.dropSlot(assembler)
-	hh.Unlock()
 	if err != nil {
 		hm.l.Debug("failed to decode handshake fragments", "from", via, "error", err)
-		return
+		return nil, false
 	}
-	hm.continueHandshake(via, hh, reassembled(h, pkt), true)
+	return reassembled(h, pkt), true
 }
 
 // repairOwner is the hostinfo of the handshake a send's delayed repair fragments belong to. They are sent only if,

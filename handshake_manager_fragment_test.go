@@ -850,7 +850,7 @@ func TestMsg2Slots(t *testing.T) {
 		hh := &HandshakeHostInfo{hostinfo: &HostInfo{localIndexId: 42}}
 		fh, sym, err := fragment.Parse(pktsB[0][header.Len:])
 		require.NoError(t, err)
-		hm.continueFragmented(ViaSender{}, hh, &header.H{RemoteIndex: 42, MessageCounter: 2}, fh, sym)
+		hm.collectFragment(ViaSender{}, hh, &header.H{RemoteIndex: 42, MessageCounter: 2}, fh, sym)
 		n, _ := slotsUsed(hh)
 		assert.Zero(t, n)
 	})
