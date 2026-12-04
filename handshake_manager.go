@@ -108,9 +108,9 @@ type HandshakeHostInfo struct {
 	hostinfo *HostInfo
 	machine  *handshake.Machine // The handshake state machine, set during stage 0 (initiator) or beginHandshake (responder multi-message)
 
-	sender         *fragment.Sender        // msg1 as fragments, when it travels so
-	msg2           [fragMsg2Slots]msg2Slot // msg2 fragments being reassembled, per responder; an array, one slot is used nearly always
-	cookieResendAt time.Time               // last resend prompted by a cookie reply
+	sender  *fragment.Sender           // msg1 as fragments, when it travels so
+	msg2    [fragMsg2Slots]msg2Slot    // msg2 fragments being reassembled, per responder; an array, one slot is used nearly always
+	cookies map[cookiePath]cookieState // per-path responder cookie and last immediate resend time
 }
 
 func (hh *HandshakeHostInfo) cachePacket(l *slog.Logger, t header.MessageType, st header.MessageSubType, packet []byte, f packetCallback, m *cachedPacketMetrics) {
@@ -397,7 +397,7 @@ func (hm *HandshakeManager) handleOutbound(vpnIp netip.Addr, attempt uint64, lig
 	}
 
 	// msg1 as fragments offers fresh symbols every attempt: now goes out at once, later after the repair delay.
-	now, later, err := hh.stage0Packets()
+	now, later, err := hh.stage0Packets(nil)
 	if err != nil {
 		hostinfo.logger(hm.l).Error("Failed to fragment handshake", "error", err)
 		hm.OutboundHandshakeTimer.Add(outboundRetry{vpnIp, hh.attempt}, hm.config.tryInterval*time.Duration(hh.counter))
@@ -428,7 +428,16 @@ func (hm *HandshakeManager) handleOutbound(vpnIp netip.Addr, attempt uint64, lig
 	// Send the handshake to all known ips, stage 2 takes care of assigning the hostinfo.remote based on the first to reply
 	var sentTo []netip.AddrPort
 	hostinfo.remotes.ForEach(hm.mainHostMap.GetPreferredRanges(), func(addr netip.AddrPort, _ bool) {
-		err := hm.sendFragmented(now, later, func(p []byte) error {
+		pNow, pLater := now, later
+		if c := hh.cookieFor(cookiePath{addr: addr}); c != nil {
+			cNow, cLater, err := hh.stage0Packets(c)
+			if err != nil {
+				hostinfo.logger(hm.l).Error("Failed to fragment handshake", "udpAddr", addr, "error", err)
+				return
+			}
+			pNow, pLater = cNow, cLater
+		}
+		err := hm.sendFragmented(pNow, pLater, func(p []byte) error {
 			return hm.outside.WriteTo(p, addr)
 		}, repairOwner{hostinfo: hh.hostinfo, pendingOnly: true})
 		if err != nil {

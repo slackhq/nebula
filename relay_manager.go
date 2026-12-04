@@ -163,7 +163,13 @@ func (rm *relayManager) StartRelays(f *Interface, vpnIp netip.Addr, hh *Handshak
 		switch existingRelay.State {
 		case Established:
 			hl.Log(context.Background(), level, "Send handshake via relay", "relay", relay.String())
-			_ = f.handshakeManager.sendFragmented(now, later, func(p []byte) error {
+			rNow, rLater := now, later
+			if c := hh.cookieFor(cookiePath{relay: existingRelay.LocalIndex}); c != nil {
+				if cn, cl, err := hh.stage0Packets(c); err == nil {
+					rNow, rLater = cn, cl
+				}
+			}
+			_ = f.handshakeManager.sendFragmented(rNow, rLater, func(p []byte) error {
 				f.sendHandshakeVia(relayHostInfo, existingRelay, p)
 				return nil
 			}, repairOwner{hostinfo: hh.hostinfo, pendingOnly: true})
