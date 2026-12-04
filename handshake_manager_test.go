@@ -11,6 +11,7 @@ import (
 	"github.com/rcrowley/go-metrics"
 	"github.com/slackhq/nebula/cert"
 	ct "github.com/slackhq/nebula/cert_test"
+	"github.com/slackhq/nebula/config"
 	"github.com/slackhq/nebula/handshake"
 	"github.com/slackhq/nebula/header"
 	"github.com/slackhq/nebula/test"
@@ -526,4 +527,88 @@ func TestResponderPendingFollowsMachine(t *testing.T) {
 		assert.Nil(t, hm.mainHostMap.QueryVpnAddr(netip.MustParseAddr("10.0.0.1")))
 		assert.Empty(t, conn.take())
 	})
+}
+
+func TestContinueAsResponderRemoteAllowList(t *testing.T) {
+	ca, _, caKey, _ := ct.NewTestCaCert(cert.Version2, cert.Curve_CURVE25519, time.Time{}, time.Time{}, nil, nil, nil)
+	pool := ct.NewTestCAPool(ca)
+	certState := func(name, network string) *CertState {
+		c, _, keyPEM, _ := ct.NewTestCert(cert.Version2, cert.Curve_CURVE25519, ca, caKey, name, time.Time{}, time.Time{}, []netip.Prefix{netip.MustParsePrefix(network)}, nil, nil)
+		key, _, curve, err := cert.UnmarshalPrivateKeyFromPEM(keyPEM)
+		require.NoError(t, err)
+		cs, err := newCertState(cert.Version2, nil, c, false, curve, key, "aes")
+		require.NoError(t, err)
+		return cs
+	}
+
+	responderCS := certState("responder", "10.0.0.1/24")
+	initiatorCS := certState("initiator", "10.0.0.2/24")
+	verifier := func(c cert.Certificate) (*cert.CachedCertificate, error) {
+		return pool.VerifyCertificate(time.Now(), c)
+	}
+
+	initM, err := handshake.NewMachine(cert.Version2, initiatorCS.GetCredential, verifier, func() (uint32, error) { return 11, nil }, true, header.HandshakeIXPSK0)
+	require.NoError(t, err)
+	msg1, err := initM.Initiate(nil)
+	require.NoError(t, err)
+
+	respM, err := handshake.NewMachine(cert.Version2, responderCS.GetCredential, verifier, func() (uint32, error) { return 22, nil }, false, header.HandshakeIXPSK0)
+	require.NoError(t, err)
+
+	hm, conn := newFragTestManager(t)
+	hm.f.pki.cs.Store(responderCS)
+	hm.f.pki.caPool.Store(pool)
+	hm.f.lightHouse = hm.lightHouse
+	hm.f.hostMap = hm.mainHostMap
+	hm.f.myVpnAddrsTable = responderCS.myVpnAddrsTable
+	hm.f.myVpnNetworksTable = responderCS.myVpnNetworksTable
+	hm.f.writers = []udp.Conn{conn}
+	cm, err := newConnectionManagerFromConfig(hm.l, config.NewC(hm.l), hm.mainHostMap, &Punchy{})
+	require.NoError(t, err)
+	cm.intf = hm.f
+	hm.f.connectionManager = cm
+
+	c := config.NewC(test.NewLogger())
+	require.NoError(t, c.LoadString(`lighthouse: {remote_allow_ranges: {"10.0.0.2/32": {"198.51.100.0/24": false}}}`))
+	ral, err := NewRemoteAllowListFromConfig(c, "lighthouse.remote_allow_list", "lighthouse.remote_allow_ranges")
+	require.NoError(t, err)
+	hm.lightHouse.remoteAllowList.Store(ral)
+
+	peer := netip.MustParseAddr("10.0.0.2")
+	initialRemote := netip.MustParseAddrPort("192.0.2.1:4242")
+	deniedVia := ViaSender{UdpAddr: netip.MustParseAddrPort("198.51.100.5:4242")}
+	allowedVia := ViaSender{UdpAddr: netip.MustParseAddrPort("192.0.2.9:4242")}
+
+	hostinfo := &HostInfo{
+		localIndexId:    22,
+		remoteIndexId:   11,
+		vpnAddrs:        []netip.Addr{peer},
+		remotes:         hm.lightHouse.QueryCache([]netip.Addr{peer}),
+		HandshakePacket: map[uint8][]byte{handshakePacketStage0: msg1[header.Len:]},
+	}
+	hostinfo.SetRemote(initialRemote)
+
+	hh := &HandshakeHostInfo{
+		hostinfo:  hostinfo,
+		machine:   respM,
+		phase:     phaseResponderWaiting,
+		startTime: time.Now(),
+	}
+	hm.indexes[hostinfo.localIndexId] = hh
+	stageBefore := respM.MessageIndex()
+
+	// A packet from a disallowed UDP remote must be dropped without advancing the machine or changing remote.
+	hm.continueAsResponder(deniedVia, hh, msg1, false)
+	assert.Same(t, hh, hm.queryIndex(hostinfo.localIndexId), "pending responder must remain tracked")
+	assert.Equal(t, stageBefore, respM.MessageIndex(), "machine must not advance on disallowed remote")
+	assert.False(t, respM.Failed())
+	assert.Equal(t, initialRemote, hostinfo.GetRemote(), "remote must not change")
+	assert.Nil(t, hm.mainHostMap.QueryVpnAddr(peer), "tunnel must not be installed")
+
+	// The same packet from an allowed UDP remote advances the machine, completes the handshake, and updates remote.
+	hm.continueAsResponder(allowedVia, hh, msg1, false)
+	assert.Nil(t, hm.queryIndex(hostinfo.localIndexId))
+	assert.Greater(t, respM.MessageIndex(), stageBefore)
+	assert.Same(t, hostinfo, hm.mainHostMap.QueryVpnAddr(peer))
+	assert.Equal(t, allowedVia.UdpAddr, hostinfo.GetRemote())
 }

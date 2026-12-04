@@ -4,6 +4,7 @@ import (
 	"net/netip"
 	"testing"
 
+	"github.com/slackhq/nebula/cert"
 	"github.com/slackhq/nebula/header"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -128,12 +129,40 @@ func TestConfirming(t *testing.T) {
 
 	t.Run("out of tries, its tunnel is closed", func(t *testing.T) {
 		hm, hh, sent, retry := confirming(t)
+		require.True(t, hm.ecmpGateways.isUp(target))
 		before := hm.metricTimedOut.Count()
 		hh.counter = hm.config.retries
 		hm.handleOutbound(retry, false)
 		assert.Nil(t, hm.queryIndex(99))
 		assert.Nil(t, hm.mainHostMap.QueryIndex(99), "the tunnel is closed")
+		assert.False(t, hm.ecmpGateways.isUp(target), "ECMP gateway marked down when no active tunnel remains")
 		assert.Equal(t, int64(1), hm.metricTimedOut.Count()-before)
+		assert.Empty(t, *sent)
+	})
+
+	t.Run("out of tries after a newer tunnel is installed does not mark ECMP gateway down", func(t *testing.T) {
+		hm, hh, sent, retry := confirming(t)
+		require.True(t, hm.ecmpGateways.isUp(target))
+
+		// A newer handshake installs a replacement tunnel for target while hh is still confirming.
+		newer := &HostInfo{
+			vpnAddrs:        []netip.Addr{target},
+			localIndexId:    100,
+			remoteIndexId:   200,
+			remotes:         hm.lightHouse.QueryCache([]netip.Addr{target}),
+			ConnectionState: &ConnectionState{window: NewBits(ReplayWindow)},
+		}
+		hm.mainHostMap.Lock()
+		hm.mainHostMap.unlockedAddHostInfo(newer, hm.f)
+		hm.mainHostMap.Unlock()
+
+		hh.counter = hm.config.retries
+		hm.handleOutbound(retry, false)
+
+		assert.Nil(t, hm.queryIndex(99))
+		assert.Nil(t, hm.mainHostMap.QueryIndex(99), "stale confirming tunnel is closed")
+		assert.Same(t, newer, hm.mainHostMap.QueryVpnAddr(target), "newer tunnel remains active")
+		assert.True(t, hm.ecmpGateways.isUp(target), "ECMP gateway stays up while newer tunnel is active")
 		assert.Empty(t, *sent)
 	})
 
@@ -142,5 +171,51 @@ func TestConfirming(t *testing.T) {
 		// Its Machine is not waiting for the peer; here because it never started, in life because it is complete.
 		hm.continueAsInitiator(ViaSender{UdpAddr: netip.MustParseAddrPort("192.0.2.1:4242")}, hh, make([]byte, header.Len+50), false)
 		assert.Same(t, hh, hm.queryIndex(99), "a late copy of msg2 does not disturb it")
+	})
+}
+
+func TestBuildInitialPacketFailure(t *testing.T) {
+	target := netip.MustParseAddr("10.0.0.2")
+
+	t.Run("missing credential keeps retrying", func(t *testing.T) {
+		hm, _ := newFragTestManager(t)
+		hm.f.pki.cs.Store(&CertState{initiatingVersion: cert.Version2})
+
+		hh := &HandshakeHostInfo{
+			attempt:  1,
+			phase:    phaseInit,
+			hostinfo: &HostInfo{vpnAddrs: []netip.Addr{target}, remotes: hm.lightHouse.QueryCache([]netip.Addr{target})},
+		}
+		hm.vpnIps[target] = hh
+		retry := outboundRetry{vpnAddr: target, attempt: 1}
+
+		hm.handleOutbound(retry, false)
+		assert.Same(t, hh, hm.queryVpnIp(target), "handshake stays pending to retry")
+		assert.Nil(t, hh.machine)
+		assert.Equal(t, 1, testCountTimerWheelEntries(hm.OutboundHandshakeTimer))
+	})
+
+	t.Run("fatal failure after machine is attached abandons immediately", func(t *testing.T) {
+		hm, _ := newFragTestManager(t)
+		cs := hm.f.pki.getCertState()
+		badCred := *cs.v2Credential
+		// Oversized cert bytes exceed Noise's max message size, causing machine.Initiate(nil) to fail
+		// after hh.machine is attached.
+		badCred.Bytes = make([]byte, 70000)
+		hm.f.pki.cs.Store(&CertState{initiatingVersion: cert.Version2, v2Credential: &badCred})
+
+		hh := &HandshakeHostInfo{
+			attempt:  1,
+			phase:    phaseInit,
+			hostinfo: &HostInfo{vpnAddrs: []netip.Addr{target}, remotes: hm.lightHouse.QueryCache([]netip.Addr{target})},
+		}
+		hm.vpnIps[target] = hh
+		retry := outboundRetry{vpnAddr: target, attempt: 1}
+
+		hm.handleOutbound(retry, false)
+		assert.NotNil(t, hh.machine, "machine was attached before failure")
+		assert.Nil(t, hm.queryVpnIp(target), "pending handshake deleted immediately")
+		assert.Empty(t, hm.indexes, "allocated index cleaned up")
+		assert.Zero(t, testCountTimerWheelEntries(hm.OutboundHandshakeTimer), "not re-added to timer wheel")
 	})
 }

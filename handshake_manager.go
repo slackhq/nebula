@@ -439,6 +439,12 @@ func (hm *HandshakeManager) handleOutbound(retryAttempt outboundRetry, lighthous
 
 	if hh.phase == phaseInit {
 		if !hm.buildInitialPacket(hh) {
+			if hh.machine != nil {
+				// Failed after attaching the Machine (which cannot be replaced);
+				// abandon immediately rather than spinning empty retries until timeout.
+				hm.DeleteHostInfo(hh.hostinfo)
+				return
+			}
 			hm.OutboundHandshakeTimer.Add(retryAttempt, hm.config.tryInterval*time.Duration(hh.counter))
 			return
 		}
@@ -472,7 +478,12 @@ func (hm *HandshakeManager) timeoutHandshake(hh *HandshakeHostInfo, vpnIp netip.
 		hh.hostinfo.logger(hm.l).Info("Handshake timed out", fields...)
 	}
 	hm.metricTimedOut.Inc(1)
-	hm.ecmpGateways.markDown(vpnIp)
+	// A newer handshake may have already installed an active tunnel for vpnIp
+	// (e.g., while a confirming handshake was still retrying); only mark the
+	// ECMP gateway down if no active tunnel remains.
+	if hm.mainHostMap.QueryVpnAddr(vpnIp) == nil {
+		hm.ecmpGateways.markDown(vpnIp)
+	}
 	hm.DeleteHostInfo(hh.hostinfo)
 }
 
@@ -1013,8 +1024,7 @@ func hsTimeout(tries int64, interval time.Duration) time.Duration {
 // buildInitialPacket creates the initiator's first handshake message.
 func (hm *HandshakeManager) buildInitialPacket(hh *HandshakeHostInfo) bool {
 	if hh.machine != nil {
-		// An earlier try failed after its Machine was attached. That Machine is spent and is not replaced, see
-		// HandshakeHostInfo.machine, so this handshake times out and the next packet starts another.
+		// A Machine is never replaced once attached, see HandshakeHostInfo.machine.
 		return false
 	}
 
@@ -1280,6 +1290,14 @@ func (hm *HandshakeManager) continueAsResponder(via ViaSender, hh *HandshakeHost
 	}
 
 	hostinfo := hh.hostinfo
+	if !via.IsRelayed {
+		if !hm.f.lightHouse.GetRemoteAllowList().AllowAll(hostinfo.vpnAddrs, via.UdpAddr.Addr()) {
+			hm.l.Debug("lighthouse.remote_allow_list denied incoming handshake",
+				"vpnAddrs", hostinfo.vpnAddrs, "from", via)
+			return
+		}
+	}
+
 	response, result, err := hh.machine.ProcessPacket(nil, packet)
 	if err != nil {
 		if hh.machine.Failed() {
@@ -1476,9 +1494,13 @@ func (hm *HandshakeManager) continueAsInitiator(via ViaSender, hh *HandshakeHost
 			newHH.packetStore = hh.packetStore
 			hh.packetStore = []*cachedPacket{}
 		})
-		// sendCloseTunnel may take the hostmap lock, so run it outside StartHandshake's lock.
-		hostinfo.vpnAddrs = vpnAddrs
-		f.sendCloseTunnel(hostinfo)
+		// Only send CloseTunnel when the responder already has a live tunnel; if response != nil,
+		// we never sent our final message so the responder has no tunnel and will just expire.
+		if response == nil {
+			// sendCloseTunnel may take the hostmap lock, so run it outside StartHandshake's lock.
+			hostinfo.vpnAddrs = vpnAddrs
+			f.sendCloseTunnel(hostinfo)
+		}
 		return
 	}
 
