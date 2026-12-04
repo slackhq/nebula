@@ -31,11 +31,11 @@ const (
 	// handshake before dropping further ones.
 	maxCachedPackets = 100
 
-	// HandshakePacket map keys mirror the IX protocol stage convention:
-	//   stage 0 = the initiator's first message (and what the responder
-	//             receives, stripped of header)
+	// HandshakePacket map keys, for the two messages stored on a responder's hostinfo. They are used to detect a
+	// repeated first message and to resend the same reply to it:
+	//   stage 0 = the initiator's first message, as the responder received it, stripped of header
 	//   stage 2 = the responder's reply
-	// Other handshake patterns will need new keys when added.
+	// An initiator's hostinfo stores neither. The message an initiator may resend is in HandshakeHostInfo.outbound.
 	handshakePacketStage0 uint8 = 0
 	handshakePacketStage2 uint8 = 2
 )
@@ -93,9 +93,6 @@ type HandshakeManager struct {
 	fragTable *fragment.Table[fragKey, fragSource]
 	cookies   *fragCookies
 
-	// confirms delivers initiators' hybrid handshakes that wait to hear from the responder, each when its next check
-	// is due.
-	confirms *Scheduler[*hybridConfirm]
 	// curveLimiter rate limits the log of msg1s for the curve this node does not have.
 	curveLimiter *ratelimit.Limiter
 }
@@ -105,9 +102,8 @@ type HandshakeHostInfo struct {
 
 	startTime                 time.Time        // Time that we first started trying with this handshake
 	attempt                   uint64           // Which outbound attempt this is, fixed when it starts; 0 for a responder
-	ready                     bool             // Is the handshake ready
 	initiatingVersionOverride cert.Version     // Should we use a non-default cert version for this handshake?
-	counter                   int64            // How many attempts have we made so far
+	counter                   int64            // How many times the outbound message has been tried
 	lastRemotes               []netip.AddrPort // Remotes that we sent to during the previous attempt
 	lastRelays                []netip.Addr     // Relays we attempted to use during the previous attempt
 	packetStore               []*cachedPacket  // A set of packets to be transmitted once the handshake completes
@@ -117,9 +113,65 @@ type HandshakeHostInfo struct {
 	// whoever finds the entry there can ask it which side this is without hh's lock. Every other use needs the lock.
 	machine *handshake.Machine
 
-	sender         *fragment.Sender        // msg1 as fragments, when it travels so
+	// outbound is the last message an initiator sent, and the one resent on each retry. It is nil until the first
+	// message is built.
+	outbound *outboundMessage
+	// confirming is set on an initiator that finished the handshake by sending its last message rather than by
+	// reading the peer's. Its tunnel is up and carries traffic, but nothing has shown that the message arrived. So
+	// the handshake is kept, found by its index and no longer by the peer's address, and outbound is sent again
+	// until a packet from the peer decrypts on the tunnel. See outboundMessage.
+	confirming bool
+
 	msg2           [fragMsg2Slots]msg2Slot // msg2 fragments being reassembled, per responder; an array, one slot is used nearly always
 	cookieResendAt time.Time               // last resend prompted by a cookie reply
+}
+
+// outboundMessage is the last handshake message an initiator sent, kept so that it can be resent.
+//
+// All retries are on the initiator's side. Its latest message is resent, with a longer wait before each retry, until
+// the peer's answer is read. A responder has no retry timer: it sends only in answer to a message it receives,
+// repeats included. When an initiator writes a new message, that message replaces the previous one as the outbound
+// message and the retry count starts over.
+//
+// For an initiator, a handshake ends when the answer to its last message is received. In a pattern that ends with
+// the peer's message, as IX does, that answer is the peer's message. In a pattern that ends with the initiator's own
+// message, as ix_hybrid does, the keys are available as soon as that message is written, so the tunnel is brought up
+// then and is used for traffic at once. No handshake message acknowledges it, so the first packet from the peer that
+// decrypts on the tunnel is taken as the answer. Until then the handshake is kept, with
+// HandshakeHostInfo.confirming set, and the message is resent.
+type outboundMessage struct {
+	msg    []byte           // the message as one packet
+	sender *fragment.Sender // the message as fragments, when it travels so
+	// sendOnReturnPath sends a packet by the path the peer's last message arrived on, the only path known to work.
+	// It is nil for a handshake's first message: no such path is known yet, so that message is sent to every
+	// address and relay known for the peer.
+	sendOnReturnPath func([]byte) error
+	// replaced is set when a later message becomes the outbound message. A delayed repair of this message is
+	// skipped once it is set.
+	replaced atomic.Bool
+}
+
+// packets returns the packets of one attempt at the message: the single packet, or a fresh set of fragments, now
+// to send at once and later after the repair delay.
+func (o *outboundMessage) packets() (now, later [][]byte, err error) {
+	if o.sender == nil {
+		return [][]byte{o.msg}, nil, nil
+	}
+	return o.sender.Attempt(fragment.DefaultRepair(o.sender.Layout().K))
+}
+
+// firstMessage returns hh's outbound message if it is the handshake's first, the only one that is sent to addresses
+// the peer has not answered from. It returns nil if no message is built yet or the outbound message is a later one.
+func (hh *HandshakeHostInfo) firstMessage() *outboundMessage {
+	if hh.outbound == nil || hh.outbound.sendOnReturnPath != nil {
+		return nil
+	}
+	return hh.outbound
+}
+
+// repairOwner is the owner of the delayed repair for a send of hh's outbound message.
+func (hh *HandshakeHostInfo) repairOwner() repairOwner {
+	return repairOwner{hostinfo: hh.hostinfo, pendingOnly: true, message: hh.outbound}
 }
 
 func (hh *HandshakeHostInfo) cachePacket(l *slog.Logger, t header.MessageType, st header.MessageSubType, packet []byte, f packetCallback, m *cachedPacketMetrics) {
@@ -243,7 +295,6 @@ func NewHandshakeManager(l *slog.Logger, mainHostMap *HostMap, lightHouse *Light
 	hm.fragTable = fragment.NewTable[fragKey, fragSource](fragTableConfig)
 	hm.cookies = newFragCookies(time.Now())
 	hm.curveLimiter, _ = ratelimit.New(1, time.Second)
-	hm.confirms = NewScheduler[*hybridConfirm](hybridConfirmQueueSize)
 	return hm
 }
 
@@ -257,14 +308,12 @@ func (hm *HandshakeManager) Run(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case vpnIP := <-hm.trigger:
-			hm.handleOutbound(vpnIP, 0, true)
+			hm.handleOutbound(outboundRetry{vpnAddr: vpnIP}, true)
 		case now := <-clockSource.C:
 			hm.NextOutboundHandshakeTimerTick(now)
 			hm.fragTable.Expire(now)
 			hm.cookies.tick(now)
 			hm.expireHybridResponders(now)
-		case c := <-hm.confirms.queue:
-			hm.checkHybridConfirm(c)
 		}
 	}
 }
@@ -337,6 +386,24 @@ func (hm *HandshakeManager) handleMessage(via ViaSender, packet []byte, h *heade
 type outboundRetry struct {
 	vpnAddr netip.Addr
 	attempt uint64
+	// confirmingIndex is the local index of a handshake that is confirming, and zero otherwise. A confirming
+	// handshake is no longer in the map by peer address, where a newer handshake with the same peer may be.
+	confirmingIndex uint32
+}
+
+// handshakeForRetry returns the handshake that retryAttempt was scheduled for, or nil if that handshake has ended. A
+// lighthouse trigger has no attempt number, and gets the handshake currently pending for the address.
+func (hm *HandshakeManager) handshakeForRetry(retryAttempt outboundRetry, lighthouseTriggered bool) *HandshakeHostInfo {
+	hm.RLock()
+	defer hm.RUnlock()
+	hh := hm.vpnIps[retryAttempt.vpnAddr]
+	if retryAttempt.confirmingIndex != 0 {
+		hh = hm.indexes[retryAttempt.confirmingIndex]
+	}
+	if hh == nil || (!lighthouseTriggered && hh.attempt != retryAttempt.attempt) {
+		return nil
+	}
+	return hh
 }
 
 func (hm *HandshakeManager) NextOutboundHandshakeTimerTick(now time.Time) {
@@ -346,21 +413,31 @@ func (hm *HandshakeManager) NextOutboundHandshakeTimerTick(now time.Time) {
 		if !has {
 			break
 		}
-		hm.handleOutbound(r.vpnAddr, r.attempt, false)
+		hm.handleOutbound(r, false)
 	}
 }
 
-// handleOutbound sends the next msg1 to vpnIp. A timer retry carries the attempt it was scheduled for and sends nothing
-// if that attempt is no longer current; a lighthouse trigger applies to the current attempt.
-func (hm *HandshakeManager) handleOutbound(vpnIp netip.Addr, attempt uint64, lighthouseTriggered bool) {
-	hh := hm.queryVpnIp(vpnIp)
-	if hh == nil || (!lighthouseTriggered && hh.attempt != attempt) {
+// handleOutbound sends a handshake's outbound message again, or retires the handshake when retries have been exhausted.
+// Nothing is sent for a retryAttempt that is no longer the peer's current attempt. A lighthouse trigger has no
+// attempt number and is handled for whichever attempt is current.
+func (hm *HandshakeManager) handleOutbound(retryAttempt outboundRetry, lighthouseTriggered bool) {
+	hh := hm.handshakeForRetry(retryAttempt, lighthouseTriggered)
+	if hh == nil {
 		return
 	}
 	hh.Lock()
 	defer hh.Unlock()
 
+	vpnIp := retryAttempt.vpnAddr
 	hostinfo := hh.hostinfo
+	if hm.endIfConfirmed(hh) {
+		return
+	}
+	if lighthouseTriggered && hh.outbound != nil && hh.outbound.sendOnReturnPath != nil {
+		// A lighthouse trigger means new addresses for the peer, and this message is not sent to new addresses.
+		return
+	}
+
 	// If we are out of time, clean up
 	if hh.counter >= hm.config.retries {
 		fields := []any{
@@ -377,7 +454,13 @@ func (hm *HandshakeManager) handleOutbound(vpnIp netip.Addr, attempt uint64, lig
 				"style": header.SubTypeName(header.Handshake, hh.machine.Subtype()),
 			})
 		}
-		hh.hostinfo.logger(hm.l).Info("Handshake timed out", fields...)
+		if hh.confirming {
+			// The tunnel has been up since the last message was first sent, and nothing from the peer decrypted on it.
+			hh.hostinfo.logger(hm.l).Info("Handshake timed out, the peer never confirmed it; closing tunnel", fields...)
+			hm.f.closeTunnel(hostinfo)
+		} else {
+			hh.hostinfo.logger(hm.l).Info("Handshake timed out", fields...)
+		}
 		hm.metricTimedOut.Inc(1)
 		hm.ecmpGateways.markDown(vpnIp)
 		hm.DeleteHostInfo(hostinfo)
@@ -388,20 +471,31 @@ func (hm *HandshakeManager) handleOutbound(vpnIp netip.Addr, attempt uint64, lig
 	hh.counter++
 
 	// Check if we have a handshake packet to transmit yet
-	if !hh.ready {
+	if hh.outbound == nil {
 		if !hm.buildStage0Packet(hh) {
-			hm.OutboundHandshakeTimer.Add(outboundRetry{vpnIp, hh.attempt}, hm.config.tryInterval*time.Duration(hh.counter))
+			hm.OutboundHandshakeTimer.Add(retryAttempt, hm.config.tryInterval*time.Duration(hh.counter))
 			return
 		}
 	}
 
-	// TODO: this hardcodes "always retransmit stage 0", which is correct for
-	// IX (the initiator only ever sends one packet, msg1) but wrong the
-	// moment a 3+ message pattern lands. The retry loop should resend the
-	// most recent outgoing message, not always stage 0. That implies
-	// HandshakeHostInfo tracking a single "currentOutbound" packet (bytes +
-	// header metadata) that gets replaced as the handshake progresses,
-	// instead of indexing into HandshakePacket.
+	if hh.outbound.sendOnReturnPath != nil {
+		if hm.l.Enabled(context.Background(), slog.LevelDebug) {
+			hostinfo.logger(hm.l).Debug("Resending handshake message, not answered yet",
+				"attempts", hh.counter,
+				"handshake", m{"stage": uint64(hh.machine.MessageIndex()), "style": header.SubTypeName(header.Handshake, hh.machine.Subtype())},
+			)
+		}
+		hm.sendOutbound(hh)
+		if hh.confirming {
+			// If the peer already has the tunnel, it ignores further handshake messages, and what was lost was its
+			// first packet to us. A TestRequest over the tunnel gets a TestReply in that case.
+			hm.sendTest(hostinfo, header.TestRequest)
+		}
+		hm.OutboundHandshakeTimer.Add(retryAttempt, hm.config.tryInterval*time.Duration(hh.counter))
+		return
+	}
+
+	// A first message is sent to every address known for the peer, and through every relay.
 	remotes := hostinfo.remotes.CopyAddrs(hm.mainHostMap.GetPreferredRanges())
 	remotesHaveChanged := !slices.Equal(remotes, hh.lastRemotes)
 
@@ -413,14 +507,14 @@ func (hm *HandshakeManager) handleOutbound(vpnIp netip.Addr, attempt uint64, lig
 	}
 
 	// msg1 as fragments offers fresh symbols every attempt: now goes out at once, later after the repair delay.
-	now, later, err := hh.stage0Packets()
+	now, later, err := hh.outbound.packets()
 	if err != nil {
 		hostinfo.logger(hm.l).Error("Failed to fragment handshake", "error", err)
-		hm.OutboundHandshakeTimer.Add(outboundRetry{vpnIp, hh.attempt}, hm.config.tryInterval*time.Duration(hh.counter))
+		hm.OutboundHandshakeTimer.Add(retryAttempt, hm.config.tryInterval*time.Duration(hh.counter))
 		return
 	}
 	subtype := hh.machine.Subtype()
-	if hh.sender != nil {
+	if hh.outbound.sender != nil {
 		// A sender only exists for a subtype with a fragmented form.
 		subtype, _ = header.FragmentedSubtype(subtype)
 	}
@@ -446,7 +540,7 @@ func (hm *HandshakeManager) handleOutbound(vpnIp netip.Addr, attempt uint64, lig
 	hostinfo.remotes.ForEach(hm.mainHostMap.GetPreferredRanges(), func(addr netip.AddrPort, _ bool) {
 		err := hm.sendFragmented(now, later, func(p []byte) error {
 			return hm.outside.WriteTo(p, addr)
-		}, repairOwner{hostinfo: hh.hostinfo, pendingOnly: true})
+		}, hh.repairOwner())
 		if err != nil {
 			// These repeat every attempt, so match the success log below and only shout when the remotes changed
 			level := slog.LevelDebug
@@ -486,8 +580,99 @@ func (hm *HandshakeManager) handleOutbound(vpnIp netip.Addr, attempt uint64, lig
 
 	// If a lighthouse triggered this attempt then we are still in the timer wheel and do not need to re-add
 	if !lighthouseTriggered {
-		hm.OutboundHandshakeTimer.Add(outboundRetry{vpnIp, hh.attempt}, hm.config.tryInterval*time.Duration(hh.counter))
+		hm.OutboundHandshakeTimer.Add(retryAttempt, hm.config.tryInterval*time.Duration(hh.counter))
 	}
+}
+
+// setOutbound replaces hh's outbound message with msg, which was written in answer to a message received by via.
+// answeringFragments is true if that received message arrived as fragments.
+// If msg can not be sent at all, an error is returned and the outbound message is left unchanged.
+func (hm *HandshakeManager) setOutbound(hh *HandshakeHostInfo, msg []byte, via ViaSender, answeringFragments bool) error {
+	outbound := &outboundMessage{msg: msg}
+	var err error
+	if outbound.sendOnReturnPath, err = hm.sendTo(via); err != nil {
+		return err
+	}
+	if hm.shouldFragment(len(msg), answeringFragments) {
+		if outbound.sender, err = fragment.NewSender(msg, hh.hostinfo.localIndexId); err != nil {
+			return err
+		}
+	}
+	if hh.outbound != nil {
+		hh.outbound.replaced.Store(true)
+	}
+	hh.outbound = outbound
+	// The previous message was answered, so the retry count and the wait between retries start over.
+	hh.counter = 1
+	return nil
+}
+
+// sendOutbound sends hh's outbound message on its return path. It sends nothing if there is no outbound message or
+// it has no return path: a first message is sent to every known address by handleOutbound.
+// Errors are only logged, since the message is sent again on the next retry.
+func (hm *HandshakeManager) sendOutbound(hh *HandshakeHostInfo) {
+	if hh.outbound == nil || hh.outbound.sendOnReturnPath == nil {
+		return
+	}
+	now, later, err := hh.outbound.packets()
+	if err == nil {
+		if hh.confirming {
+			// The repair fragments are sent with the data fragments rather than after the repair delay. The packets
+			// cached during the handshake are sent right after this message, and the peer drops any that arrive
+			// before the message is reassembled. With a delayed repair, one lost fragment would lose all of them.
+			now, later = append(now, later...), nil
+		}
+		err = hm.sendFragmented(now, later, hh.outbound.sendOnReturnPath, hh.repairOwner())
+	}
+	if err != nil {
+		hh.hostinfo.logger(hm.l).Debug("Failed to send handshake message", "error", err)
+	}
+}
+
+// endIfConfirmed deletes hh if it is confirming and either a packet from the peer has decrypted on its tunnel or the
+// tunnel is no longer in the main hostmap. It reports whether it did.
+func (hm *HandshakeManager) endIfConfirmed(hh *HandshakeHostInfo) bool {
+	if !hh.confirming {
+		return false
+	}
+	hostinfo := hh.hostinfo
+	switch {
+	case hm.mainHostMap.QueryIndex(hostinfo.localIndexId) != hostinfo:
+		// Closed already.
+	case hostinfo.ConnectionState.heardFromPeer(uint64(hh.machine.MessageIndex())):
+	default:
+		return false
+	}
+	hm.DeleteHostInfo(hostinfo)
+	return true
+}
+
+// testReplyReceived ends the handshake that is confirming on hostinfo's tunnel, if there is one, rather than leave
+// that to its next retry. A responder sends a TestReply when it completes a handshake whose last message was the
+// initiator's.
+func (hm *HandshakeManager) testReplyReceived(hostinfo *HostInfo) {
+	hh := hm.queryIndex(hostinfo.localIndexId)
+	if hh == nil || hh.hostinfo != hostinfo {
+		return
+	}
+	hh.Lock()
+	defer hh.Unlock()
+	hm.endIfConfirmed(hh)
+}
+
+// sendTest sends an empty test packet over a tunnel that a handshake just brought up. A responder sends a TestReply
+// when it completes a handshake whose last message was the initiator's, which confirms that message arrived. A
+// confirming initiator sends a TestRequest with each retry, so that a responder which already has the tunnel sends
+// another TestReply.
+func (hm *HandshakeManager) sendTest(hostinfo *HostInfo, st header.MessageSubType) {
+	cs := hostinfo.ConnectionState
+	if cs == nil {
+		// No tunnel, so no keys to send with.
+		return
+	}
+	// The packet is empty, so even relayed it is just two headers and two tags.
+	out := make([]byte, 2*(header.Len+cs.eKey.Overhead()))
+	hm.f.send(header.Test, st, cs, hostinfo, []byte{}, make([]byte, 12, 12), out)
 }
 
 // GetOrHandshake will try to find a hostinfo with a fully formed tunnel or start a new handshake if one is not present
@@ -542,7 +727,7 @@ func (hm *HandshakeManager) StartHandshake(vpnAddr netip.Addr, cacheCb func(*Han
 	}
 	hm.vpnIps[vpnAddr] = hh
 	hm.metricInitiated.Inc(1)
-	hm.OutboundHandshakeTimer.Add(outboundRetry{vpnAddr, hh.attempt}, hm.config.tryInterval)
+	hm.OutboundHandshakeTimer.Add(outboundRetry{vpnAddr: vpnAddr, attempt: hh.attempt}, hm.config.tryInterval)
 
 	if cacheCb != nil {
 		cacheCb(hh)
@@ -640,8 +825,10 @@ func (hm *HandshakeManager) CheckAndComplete(hostinfo *HostInfo, f *Interface) (
 
 // Complete is a simpler version of CheckAndComplete when we already know we
 // won't have a localIndexId collision because we already have an entry in the
-// pendingHostMap. An existing hostinfo is returned if there was one.
-func (hm *HandshakeManager) Complete(hostinfo *HostInfo, f *Interface) {
+// pendingHostMap. It brings up the tunnel of hh, an initiator, and removes hh from the map by peer address, since
+// the tunnel now exists. If hh is confirming it stays in the map by index.
+func (hm *HandshakeManager) Complete(hh *HandshakeHostInfo, f *Interface) {
+	hostinfo := hh.hostinfo
 	hm.mainHostMap.Lock()
 	defer hm.mainHostMap.Unlock()
 	hm.Lock()
@@ -657,7 +844,11 @@ func (hm *HandshakeManager) Complete(hostinfo *HostInfo, f *Interface) {
 	}
 
 	// We need to remove from the pending hostmap first to avoid undoing work when after to the main hostmap.
-	hm.unlockedDeleteHostInfo(hostinfo)
+	if hh.confirming {
+		hm.unlockedDeleteVpnAddrs(hostinfo)
+	} else {
+		hm.unlockedDeleteHostInfo(hostinfo)
+	}
 	hm.mainHostMap.unlockedAddHostInfo(hostinfo, f)
 	hm.ecmpGateways.markUp(hostinfo.vpnAddrs...)
 }
@@ -691,13 +882,17 @@ func (hm *HandshakeManager) allocateIndex(hh *HandshakeHostInfo) (uint32, error)
 }
 
 // settle is called when a pending handshake's Machine has taken a step, by whoever holds hh. A handshake is pending
-// for as long as its Machine has a message to send or to wait for, and no longer: one whose Machine is complete,
-// failed or abandoned leaves here, if nothing took it out before. By then a completed one has its tunnel, or was
-// dropped.
+// for as long as its Machine has a message to send or to wait for, and after that only while it is confirming. A
+// handshake whose Machine is failed or abandoned is deleted here. So is a completed one that is not confirming, if
+// it was not deleted already: by then its tunnel is up, or it was dropped.
 func (hm *HandshakeManager) settle(hh *HandshakeHostInfo) {
 	switch hh.machine.State() {
 	case handshake.StateStart, handshake.StateAwaitingPeer:
 		return
+	case handshake.StateComplete:
+		if hh.confirming {
+			return
+		}
 	}
 	hm.DeleteHostInfo(hh.hostinfo)
 }
@@ -708,7 +903,8 @@ func (hm *HandshakeManager) DeleteHostInfo(hostinfo *HostInfo) {
 	hm.unlockedDeleteHostInfo(hostinfo)
 }
 
-func (hm *HandshakeManager) unlockedDeleteHostInfo(hostinfo *HostInfo) {
+// unlockedDeleteVpnAddrs removes hostinfo's handshake from the map by peer address.
+func (hm *HandshakeManager) unlockedDeleteVpnAddrs(hostinfo *HostInfo) {
 	for _, addr := range hostinfo.vpnAddrs {
 		if cur, ok := hm.vpnIps[addr]; ok && cur.hostinfo == hostinfo {
 			delete(hm.vpnIps, addr)
@@ -718,6 +914,10 @@ func (hm *HandshakeManager) unlockedDeleteHostInfo(hostinfo *HostInfo) {
 	if len(hm.vpnIps) == 0 {
 		hm.vpnIps = map[netip.Addr]*HandshakeHostInfo{}
 	}
+}
+
+func (hm *HandshakeManager) unlockedDeleteHostInfo(hostinfo *HostInfo) {
+	hm.unlockedDeleteVpnAddrs(hostinfo)
 
 	if cur, ok := hm.indexes[hostinfo.localIndexId]; ok && cur.hostinfo == hostinfo {
 		delete(hm.indexes, hostinfo.localIndexId)
@@ -886,17 +1086,19 @@ func (hm *HandshakeManager) buildStage0Packet(hh *HandshakeHostInfo) bool {
 		return false
 	}
 
-	if err := hm.fragmentStage0(hh, msg); err != nil {
-		hm.f.l.Error("Failed to fragment handshake",
-			"vpnAddrs", hh.hostinfo.vpnAddrs, "error", err)
-		return false
+	outbound := &outboundMessage{msg: msg}
+	if hm.shouldFragment(len(msg), false) {
+		if err := outbound.useFragments(hh.hostinfo.localIndexId); err != nil {
+			hm.f.l.Error("Failed to fragment handshake",
+				"vpnAddrs", hh.hostinfo.vpnAddrs, "error", err)
+			return false
+		}
 	}
 
 	// hostinfo.ConnectionState stays nil until the handshake completes in
 	// continueHandshake. Pre-completion control surfaces guard with nil
 	// checks; the data plane never observes a pending hostinfo.
-	hh.hostinfo.HandshakePacket[handshakePacketStage0] = msg
-	hh.ready = true
+	hh.outbound = outbound
 	return true
 }
 
@@ -1129,8 +1331,14 @@ func (hm *HandshakeManager) continueAsInitiator(via ViaSender, hh *HandshakeHost
 		return
 	}
 
-	// From here the handshake stays pending only if its Machine still waits for the peer: every return below that
-	// leaves the Machine complete or failed drops it, unless its tunnel came up first.
+	if machine.State() != handshake.StateAwaitingPeer {
+		// The Machine is not waiting for a message. For a confirming handshake, whose Machine is complete, this is a
+		// late copy of a message already read.
+		return
+	}
+
+	// From here the handshake stays pending only if its Machine still waits for the peer, or it is confirming:
+	// every other return below drops it, unless its tunnel came up first.
 	defer hm.settle(hh)
 
 	response, result, err := machine.ProcessPacket(nil, packet)
@@ -1150,8 +1358,16 @@ func (hm *HandshakeManager) continueAsInitiator(via ViaSender, hh *HandshakeHost
 	}
 
 	if machine.State() == handshake.StateAwaitingPeer {
+		// The pattern has more messages. If one was written here, it becomes the outbound message. It is sent now,
+		// and its first retry is at the time already scheduled for the previous message.
 		if response != nil {
-			hm.sendHandshakeResponse(via, response, hostinfo, false, msg1Info{validated: true})
+			if err := hm.setOutbound(hh, response, via, fragmented); err != nil {
+				f.l.Error("Failed to send handshake message, abandoning",
+					"vpnAddrs", hostinfo.vpnAddrs, "from", via, "error", err)
+				machine.Abandon()
+				return
+			}
+			hm.sendOutbound(hh)
 		}
 		return
 	}
@@ -1172,6 +1388,7 @@ func (hm *HandshakeManager) continueAsInitiator(via ViaSender, hh *HandshakeHost
 	}
 
 	vpnNetworks := remoteCert.Certificate.Networks()
+	requestedVpnAddr := hostinfo.vpnAddrs[0]
 	hostinfo.remoteIndexId = result.RemoteIndex
 	hostinfo.lastHandshakeTime = result.HandshakeTime
 
@@ -1238,12 +1455,23 @@ func (hm *HandshakeManager) continueAsInitiator(via ViaSender, hh *HandshakeHost
 		return
 	}
 
+	if response != nil {
+		// The pattern ends with a message of ours, which no handshake message acknowledges. It is resent until a
+		// packet from the peer decrypts on the tunnel.
+		if err := hm.setOutbound(hh, response, via, fragmented); err != nil {
+			f.l.Error("Failed to send handshake message, abandoning",
+				"vpnAddrs", hostinfo.vpnAddrs, "from", via, "error", err)
+			return
+		}
+		hh.confirming = true
+	}
+
 	hostinfo.vpnAddrs = vpnAddrs
 	hostinfo.buildNetworks(f.myVpnNetworksTable, remoteCert.Certificate)
 
-	hm.Complete(hostinfo, f)
+	hm.Complete(hh, f)
 
-	// Complete took the handshake out of the pending hostmap, so nothing is added to its stored packets any more.
+	// Complete removed the handshake from the map by peer address, so no more packets are added to its store.
 	duration := time.Since(hh.startTime).Nanoseconds()
 	msg := "Handshake message received"
 	if !anyVpnAddrsInCommon {
@@ -1263,10 +1491,10 @@ func (hm *HandshakeManager) continueAsInitiator(via ViaSender, hh *HandshakeHost
 		"sentCachedPackets", len(hh.packetStore),
 	)
 
-	// A three message pattern finishes with our msg3, which goes out before any
-	// cached packets do and keeps going until the responder is heard from.
-	if response != nil && !hm.startHybridConfirm(via, hostinfo, response, result.MessageIndex, fragmented) {
-		return
+	if hh.confirming {
+		// Our last message is sent before the cached packets, which the peer can not decrypt until it has read it.
+		hm.sendOutbound(hh)
+		hm.OutboundHandshakeTimer.Add(outboundRetry{vpnAddr: requestedVpnAddr, attempt: hh.attempt, confirmingIndex: hostinfo.localIndexId}, hm.config.tryInterval)
 	}
 
 	if len(hh.packetStore) > 0 {

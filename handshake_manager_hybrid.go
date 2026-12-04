@@ -2,14 +2,11 @@ package nebula
 
 import (
 	"bytes"
-	"context"
-	"log/slog"
 	"net/netip"
 	"time"
 
 	"github.com/slackhq/nebula/cert"
 	"github.com/slackhq/nebula/handshake"
-	"github.com/slackhq/nebula/handshake/fragment"
 	"github.com/slackhq/nebula/header"
 	"github.com/slackhq/nebula/logging"
 )
@@ -27,24 +24,10 @@ import (
 //     meanwhile, it must not draw a RecvError. Once msg3 verifies the tunnel
 //     goes live and an empty TestReply tells the initiator so.
 //   - The initiator has the keys as soon as it writes msg3, so the tunnel goes
-//     live then, readable only by the real responder. msg3 is resent with fresh
+//     live then, readable only by the real responder. The handshake has not
+//     ended, though: it is confirming, see outboundMessage. msg3 is resent with fresh
 //     symbols until something from the responder decrypts, and if nothing does
 //     within the handshake timeout the tunnel is closed.
-
-// hybridConfirm is an initiator's completed hybrid handshake that has not yet
-// heard from the responder. It is held by its own timer between checks, see
-// checkHybridConfirm, and by nothing once it is settled.
-type hybridConfirm struct {
-	hostinfo     *HostInfo
-	msg3         []byte           // msg3 as one packet
-	sender       *fragment.Sender // msg3 as fragments, when it travels so
-	send         func([]byte) error
-	handshakeLen uint64 // messages the handshake took, which the replay window was seeded with
-	attempts     int64  // times msg3 was sent
-}
-
-// hybridConfirmQueueSize buffers the channel that hybridConfirms land on when their check is due.
-const hybridConfirmQueueSize = 64
 
 // patternOf is the handshake pattern a handshake subtype names, fragmented or not.
 func patternOf(st header.MessageSubType) header.MessageSubType {
@@ -170,16 +153,7 @@ func (hm *HandshakeManager) continueAsResponder(via ViaSender, hh *HandshakeHost
 	)
 
 	// Let the initiator know, even if there is no traffic to do it. Should this be lost, the initiator asks.
-	hm.sendHybridTest(hostinfo, header.TestReply)
-}
-
-// sendHybridTest sends an empty test packet over a new hybrid tunnel: a responder's TestReply confirms the handshake to
-// the initiator, and an initiator's TestRequest asks a responder that already has the tunnel to confirm it again.
-func (hm *HandshakeManager) sendHybridTest(hostinfo *HostInfo, st header.MessageSubType) {
-	// The packet is empty, so even relayed it is just two headers and two tags.
-	cs := hostinfo.ConnectionState
-	out := make([]byte, 2*(header.Len+cs.eKey.Overhead()))
-	hm.f.send(header.Test, st, cs, hostinfo, []byte{}, make([]byte, 12, 12), out)
+	hm.sendTest(hostinfo, header.TestReply)
 }
 
 // expireHybridResponders drops responders that never got their msg3.
@@ -191,82 +165,5 @@ func (hm *HandshakeManager) expireHybridResponders(now time.Time) {
 		if !hh.machine.Initiator() && now.After(hh.startTime.Add(timeout)) {
 			delete(hm.indexes, idx)
 		}
-	}
-}
-
-// startHybridConfirm sends an initiator's msg3 and keeps resending it until the
-// responder is heard from on the new tunnel. It returns false, having closed the
-// tunnel, when msg3 can not be sent at all. answeringFragments says msg2 came as fragments.
-func (hm *HandshakeManager) startHybridConfirm(via ViaSender, hostinfo *HostInfo, msg3 []byte, handshakeLen uint64, answeringFragments bool) bool {
-	// The tunnel is already up. If msg3 can not go out at all, the responder can never complete it and nothing would
-	// ever close it, so close it now and let the next packet start over.
-	fail := func(msg string, err error) bool {
-		hostinfo.logger(hm.l).Error(msg+", closing tunnel", "error", err)
-		hm.f.closeTunnel(hostinfo)
-		return false
-	}
-	c := &hybridConfirm{hostinfo: hostinfo, msg3: msg3, handshakeLen: handshakeLen}
-	var err error
-	if hm.shouldFragment(len(msg3), answeringFragments) {
-		if c.sender, err = fragment.NewSender(msg3, hostinfo.localIndexId); err != nil {
-			return fail("Failed to fragment handshake", err)
-		}
-	}
-	if c.send, err = hm.sendTo(via); err != nil {
-		return fail("Failed to send handshake message", err)
-	}
-
-	hm.sendHybridMsg3(c)
-	return true
-}
-
-// sendHybridMsg3 sends msg3, as fragments fresh symbols each time, and has checkHybridConfirm look in on it after a
-// wait that grows with every send, as an initiator's wait between msg1s does.
-func (hm *HandshakeManager) sendHybridMsg3(c *hybridConfirm) {
-	c.attempts++
-	pkts := [][]byte{c.msg3}
-	var err error
-	if c.sender != nil {
-		// The repair goes out with the data rather than after the repair delay: the
-		// packets cached during the handshake go out right behind msg3, and the
-		// responder drops whatever arrives before msg3 completes. With the repair
-		// trailing, losing either data fragment would cost them. msg3 is a few
-		// packets, too short for the tail drop the delay guards against.
-		var later [][]byte
-		pkts, later, err = c.sender.Attempt(fragment.DefaultRepair(c.sender.Layout().K))
-		pkts = append(pkts, later...)
-	}
-	if err == nil {
-		err = hm.sendFragmented(pkts, nil, c.send, repairOwner{})
-	}
-	if err != nil {
-		c.hostinfo.logger(hm.l).Debug("Failed to send handshake message", "error", err)
-	}
-	hm.confirms.Schedule(hm.f.ctx, c, hm.config.tryInterval*time.Duration(c.attempts))
-}
-
-// checkHybridConfirm settles an initiator's hybrid handshake once the responder is heard from on the new tunnel. Until
-// then it resends msg3, and closes the tunnel of a responder that never is.
-func (hm *HandshakeManager) checkHybridConfirm(c *hybridConfirm) {
-	hostinfo := c.hostinfo
-	switch {
-	case hm.mainHostMap.QueryIndex(hostinfo.localIndexId) != hostinfo:
-		// Replaced or closed already.
-	case hostinfo.ConnectionState.heardFromPeer(c.handshakeLen):
-	case c.attempts >= hm.config.retries:
-		hostinfo.logger(hm.l).Info("Responder never confirmed the handshake, closing tunnel",
-			"localIndex", hostinfo.localIndexId, "remoteIndex", hostinfo.remoteIndexId)
-		// The handshake timed out after all, as one whose msg1 was never answered does.
-		hm.metricTimedOut.Inc(1)
-		hm.ecmpGateways.markDown(hostinfo.vpnAddrs[0])
-		hm.f.closeTunnel(hostinfo)
-	default:
-		if hm.l.Enabled(context.Background(), slog.LevelDebug) {
-			hostinfo.logger(hm.l).Debug("Resending handshake message, responder not heard from yet", "attempts", c.attempts)
-		}
-		hm.sendHybridMsg3(c)
-		// A responder that has the tunnel already takes no more msg3s: its confirmation was lost, so ask for another
-		// over the tunnel, which it answers as it does any test.
-		hm.sendHybridTest(hostinfo, header.TestRequest)
 	}
 }

@@ -642,7 +642,7 @@ func TestFragSourceQuotaAsksForCookie(t *testing.T) {
 func TestNeverDropsFragments(t *testing.T) {
 	hm, conn := newFragTestManager(t)
 	via := ViaSender{UdpAddr: netip.MustParseAddrPort("192.0.2.1:4242")}
-	hh := &HandshakeHostInfo{ready: true, machine: testMachine(t, true), hostinfo: &HostInfo{localIndexId: 99, HandshakePacket: map[uint8][]byte{handshakePacketStage0: make([]byte, header.Len+600)}}}
+	hh := &HandshakeHostInfo{outbound: &outboundMessage{msg: make([]byte, header.Len+600)}, machine: testMachine(t, true), hostinfo: &HostInfo{localIndexId: 99}}
 	hm.indexes[99] = hh
 
 	hm.frag.Store(&fragmentConfig{mode: fragmentNever})
@@ -651,7 +651,7 @@ func TestNeverDropsFragments(t *testing.T) {
 	assert.Zero(t, hm.fragTable.Len())
 	reply, rh := cookieReply(t, 99, 0xab)
 	hm.HandleIncoming(via, reply, rh)
-	assert.Nil(t, hh.sender)
+	assert.Nil(t, hh.outbound.sender)
 	assert.Empty(t, conn.take())
 
 	hm.frag.Store(&fragmentConfig{mode: fragmentAuto})
@@ -679,16 +679,16 @@ func TestHandleCookie(t *testing.T) {
 	header.Encode(stage0, header.Version, header.Handshake, header.HandshakeIXPSK0, 0, 1)
 	stage0 = append(stage0, make([]byte, 600)...)
 	hh := &HandshakeHostInfo{
-		ready:       true,
+		outbound:    &outboundMessage{msg: stage0},
 		machine:     testMachine(t, true),
-		hostinfo:    &HostInfo{localIndexId: 99, HandshakePacket: map[uint8][]byte{handshakePacketStage0: stage0}},
+		hostinfo:    &HostInfo{localIndexId: 99},
 		lastRemotes: []netip.AddrPort{via.UdpAddr},
 	}
 	hm.indexes[99] = hh
 
 	reply, h := cookieReply(t, 99, 0xab)
 	hm.handleFragment(via, reply, h)
-	require.NotNil(t, hh.sender)
+	require.NotNil(t, hh.outbound.sender)
 	sent := conn.take()
 	require.NotEmpty(t, sent, "an immediate resend")
 	for _, p := range sent {
@@ -728,7 +728,7 @@ func TestHandleCookie(t *testing.T) {
 		assert.Empty(t, conn.take(), "no resend to it")
 
 		// The cookie still rides on the next attempt.
-		now, later, err := hh.stage0Packets()
+		now, later, err := hh.outbound.packets()
 		require.NoError(t, err)
 		fragH, _, err := fragment.Parse(append(now, later...)[0][header.Len:])
 		require.NoError(t, err)
@@ -974,24 +974,41 @@ func TestSendFragmentedDelayedRepair(t *testing.T) {
 	assert.Equal(t, int64(1), counter.Count()-before, "and not counted")
 }
 
-// An initiator whose msg3 can not go out at all closes the tunnel it just made, rather than keep one the responder can
-// never complete and no confirmation deadline would ever close.
-func TestStartHybridConfirmUnsendable(t *testing.T) {
+// A message that can not go out at all, here one answering a relayed message with no relay to send through, does not
+// become the outbound message: the handshake is abandoned by its caller instead of retrying what can never arrive.
+func TestSetOutboundUnsendable(t *testing.T) {
 	hm, conn := newFragTestManager(t)
-	hm.f.hostMap = hm.mainHostMap
-	hm.f.lightHouse = hm.lightHouse
-	hostinfo := &HostInfo{localIndexId: 42, vpnAddrs: []netip.Addr{netip.MustParseAddr("10.0.0.2")}}
-	hm.mainHostMap.unlockedAddHostInfo(hostinfo, hm.f)
+	msg1 := &outboundMessage{msg: make([]byte, header.Len+100)}
+	hh := &HandshakeHostInfo{outbound: msg1, counter: 4, hostinfo: &HostInfo{localIndexId: 42}}
 
 	msg3 := make([]byte, header.Len, header.Len+100)
 	header.Encode(msg3, header.Version, header.Handshake, header.HandshakeIXHybrid, 7, 3)
 	msg3 = append(msg3, make([]byte, 100)...)
 
-	// Relayed, but with no relay to send through.
-	ok := hm.startHybridConfirm(ViaSender{IsRelayed: true}, hostinfo, msg3, 3, true)
-	assert.False(t, ok)
-	assert.Nil(t, hm.mainHostMap.QueryIndex(42), "the tunnel is closed")
+	require.Error(t, hm.setOutbound(hh, msg3, ViaSender{IsRelayed: true}, true))
+	assert.Same(t, msg1, hh.outbound)
+	assert.False(t, msg1.replaced.Load())
+	assert.Equal(t, int64(4), hh.counter)
 	assert.Empty(t, conn.take())
+
+	// By a path that exists it takes msg1's place, as fragments since it answers fragments, and the retries start over.
+	via := ViaSender{UdpAddr: netip.MustParseAddrPort("192.0.2.1:4242")}
+	require.NoError(t, hm.setOutbound(hh, msg3, via, true))
+	require.NotSame(t, msg1, hh.outbound)
+	assert.True(t, msg1.replaced.Load(), "a delayed repair of msg1 is no longer wanted")
+	assert.False(t, hm.repairWanted(repairOwner{hostinfo: hh.hostinfo, pendingOnly: true, message: msg1}))
+	assert.NotNil(t, hh.outbound.sender)
+	assert.Equal(t, int64(1), hh.counter)
+	assert.Nil(t, hh.firstMessage(), "it is bound to the path msg2 came by")
+
+	hm.sendOutbound(hh)
+	sent := conn.take()
+	require.NotEmpty(t, sent)
+	for _, p := range sent {
+		var h header.H
+		require.NoError(t, h.Parse(p))
+		assert.Equal(t, header.HandshakeIXHybridFragmented, h.Subtype)
+	}
 }
 
 // A relay coming up sends the pending handshake through it at once, the attempt's packets as they are, rather than
@@ -1013,21 +1030,21 @@ func TestRelayEstablished(t *testing.T) {
 	stage0 := make([]byte, header.Len, header.Len+600)
 	header.Encode(stage0, header.Version, header.Handshake, header.HandshakeIXPSK0, 0, 1)
 	stage0 = append(stage0, make([]byte, 600)...)
-	hh := &HandshakeHostInfo{hostinfo: &HostInfo{vpnAddrs: []netip.Addr{target}, localIndexId: 99, HandshakePacket: map[uint8][]byte{handshakePacketStage0: stage0}}}
+	hh := &HandshakeHostInfo{hostinfo: &HostInfo{vpnAddrs: []netip.Addr{target}, localIndexId: 99}}
 	hm.vpnIps[target] = hh
 
 	// Pending, but its msg1 is not built yet.
 	hm.relayEstablished(target, relay, send)
 	assert.Empty(t, sent)
 
-	hh.ready = true
+	hh.outbound = &outboundMessage{msg: stage0}
 	hm.relayEstablished(target, relay, send)
 	require.Len(t, sent, 1)
 	assert.Equal(t, stage0, sent[0])
 
 	// As fragments, when msg1 travels so.
 	sent = nil
-	require.NoError(t, hm.useFragments(hh, stage0))
+	require.NoError(t, hh.outbound.useFragments(99))
 	hm.relayEstablished(target, relay, send)
 	require.NotEmpty(t, sent)
 	for _, p := range sent {
@@ -1035,4 +1052,10 @@ func TestRelayEstablished(t *testing.T) {
 		require.NoError(t, h.Parse(p))
 		assert.Equal(t, header.HandshakeIXPSK0Fragmented, h.Subtype)
 	}
+
+	// A later message is bound to the path the peer answered by, and a new relay is not that path.
+	sent = nil
+	hh.outbound.sendOnReturnPath = send
+	hm.relayEstablished(target, relay, send)
+	assert.Empty(t, sent)
 }

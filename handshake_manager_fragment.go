@@ -247,32 +247,14 @@ func reassembled(h *header.H, pkt []byte) []byte {
 	return header.Encode(pkt, header.Version, header.Handshake, pattern, h.RemoteIndex, h.MessageCounter)[:len(pkt)]
 }
 
-// fragmentStage0 prepares the initiator's msg1 as fragments, named by its local index, when it should travel so.
-func (hm *HandshakeManager) fragmentStage0(hh *HandshakeHostInfo, msg []byte) error {
-	hh.sender = nil
-	if !hm.shouldFragment(len(msg), false) {
-		return nil
-	}
-	return hm.useFragments(hh, msg)
-}
-
-// useFragments makes the initiator's msg1 travel as fragments from now on.
-func (hm *HandshakeManager) useFragments(hh *HandshakeHostInfo, msg []byte) error {
-	s, err := fragment.NewSender(msg, hh.hostinfo.localIndexId)
+// useFragments sets the message to be sent as fragments from now on, with localIndex, the sender's, as their FragID.
+func (o *outboundMessage) useFragments(localIndex uint32) error {
+	s, err := fragment.NewSender(o.msg, localIndex)
 	if err != nil {
 		return err
 	}
-	hh.sender = s
+	o.sender = s
 	return nil
-}
-
-// stage0Packets returns the packets of one attempt at the initiator's msg1: the single packet, or a fresh set of
-// fragments, now immediately and later after the repair delay.
-func (hh *HandshakeHostInfo) stage0Packets() (now, later [][]byte, err error) {
-	if hh.sender == nil {
-		return [][]byte{hh.hostinfo.HandshakePacket[handshakePacketStage0]}, nil, nil
-	}
-	return hh.sender.Attempt(fragment.DefaultRepair(hh.sender.Layout().K))
 }
 
 // relayEstablished sends the pending handshake with target through a relay that just came up, rather than leaving it
@@ -286,15 +268,17 @@ func (hm *HandshakeManager) relayEstablished(target, relayAddr netip.Addr, send 
 	}
 	hh.Lock()
 	defer hh.Unlock()
-	if hm.queryVpnIp(target) != hh || !hh.ready {
+	// Only a first message is sent by a path the peer has not answered on.
+	firstMessage := hh.firstMessage()
+	if hm.queryVpnIp(target) != hh || firstMessage == nil {
 		return
 	}
-	now, later, err := hh.stage0Packets()
+	now, later, err := firstMessage.packets()
 	if err != nil {
 		return
 	}
 	hh.hostinfo.logger(hm.l).Info("Send handshake via new relay", "relay", relayAddr)
-	if err := hm.sendFragmented(now, later, send, repairOwner{hostinfo: hh.hostinfo, pendingOnly: true}); err != nil {
+	if err := hm.sendFragmented(now, later, send, hh.repairOwner()); err != nil {
 		hh.hostinfo.logger(hm.l).Debug("Failed to send handshake via new relay", "relay", relayAddr, "error", err)
 	}
 }
@@ -424,6 +408,10 @@ func (hm *HandshakeManager) collectFragment(via ViaSender, hh *HandshakeHostInfo
 	if cur := hm.queryIndex(hh.hostinfo.localIndexId); cur != hh {
 		return nil, false
 	}
+	if hh.machine.State() != handshake.StateAwaitingPeer {
+		// The Machine is not waiting for a message, as when the handshake is confirming.
+		return nil, false
+	}
 	if !hh.machine.Initiator() && fh.FragID != hh.hostinfo.remoteIndexId {
 		return nil, false
 	}
@@ -448,13 +436,15 @@ func (hm *HandshakeManager) collectFragment(via ViaSender, hh *HandshakeHostInfo
 // when due, the hostinfo is still pending under its index or, when pendingOnly is false, is the tunnel under that
 // index in the main hostmap.
 //
-// An initiator's msg1 repair is pendingOnly: a completed handshake no longer needs msg1, though Complete moves the same
-// hostinfo to the main hostmap. So is the msg2 repair of a responder waiting for msg3, which proves msg2 arrived. Any
-// other responder's msg2 repair is wanted after its tunnel is up, which for IX is before msg2 is sent; see
-// responseRepairOwner.
+// The repair of an initiator's message is pendingOnly and has message set. It is sent only while that message is
+// still the handshake's outbound message, see outboundMessage, and not after the handshake completes, though Complete
+// moves the same hostinfo to the main hostmap. The msg2 repair of a responder waiting for msg3, which proves msg2
+// arrived, is pendingOnly too. Any other responder's msg2 repair is wanted after its tunnel is up, which for IX is
+// before msg2 is sent; see responseRepairOwner.
 type repairOwner struct {
 	hostinfo    *HostInfo
 	pendingOnly bool
+	message     *outboundMessage
 }
 
 // repairWanted reports whether o is still current. An owner without a hostinfo always is. Nothing is wanted once the
@@ -465,6 +455,9 @@ func (hm *HandshakeManager) repairWanted(o repairOwner) bool {
 	}
 	if o.hostinfo == nil {
 		return true
+	}
+	if o.message != nil && o.message.replaced.Load() {
+		return false
 	}
 	if hh := hm.queryIndex(o.hostinfo.localIndexId); hh != nil && hh.hostinfo == o.hostinfo {
 		return true
@@ -678,18 +671,20 @@ func (hm *HandshakeManager) handleCookie(via ViaSender, packet []byte, h *header
 	}
 	hh.Lock()
 	defer hh.Unlock()
-	if hm.queryIndex(hh.hostinfo.localIndexId) != hh || !hh.ready {
+	// A cookie is only requested for a first message, before the responder does any work for its sender.
+	firstMessage := hh.firstMessage()
+	if hm.queryIndex(hh.hostinfo.localIndexId) != hh || firstMessage == nil {
 		return
 	}
-	if hh.sender == nil {
-		if err := hm.useFragments(hh, hh.hostinfo.HandshakePacket[handshakePacketStage0]); err != nil {
+	if firstMessage.sender == nil {
+		if err := firstMessage.useFragments(hh.hostinfo.localIndexId); err != nil {
 			hm.l.Debug("Failed to fragment handshake for a cookie", "to", via, "error", err)
 			return
 		}
 	}
 	var c fragment.Cookie
 	copy(c[:], packet[header.Len:])
-	hh.sender.SetCookie(c)
+	firstMessage.sender.SetCookie(c)
 
 	if !via.IsRelayed && !slices.Contains(hh.lastRemotes, via.UdpAddr) {
 		return
@@ -699,7 +694,7 @@ func (hm *HandshakeManager) handleCookie(via ViaSender, packet []byte, h *header
 		return
 	}
 	hh.cookieResendAt = now
-	pkts, later, err := hh.stage0Packets()
+	pkts, later, err := firstMessage.packets()
 	if err != nil {
 		return
 	}
@@ -708,7 +703,7 @@ func (hm *HandshakeManager) handleCookie(via ViaSender, packet []byte, h *header
 		hm.l.Debug("Failed to resend handshake with cookie", "to", via, "error", err)
 		return
 	}
-	if err := hm.sendFragmented(pkts, later, send, repairOwner{hostinfo: hh.hostinfo, pendingOnly: true}); err != nil {
+	if err := hm.sendFragmented(pkts, later, send, hh.repairOwner()); err != nil {
 		hm.l.Debug("Failed to resend handshake with cookie", "to", via, "error", err)
 	}
 }
