@@ -105,7 +105,7 @@ There is no version 1 certificate on the curve, and no classical certificate bes
 
 ## Handshake
 
-`ix_hybrid` (subtype 3, on the wire always as its fragmented form 0x83) runs `HandshakeHybridIX` from
+`ix_hybrid` (subtype 3, or 0x83 when a message travels as fragments) runs `HandshakeHybridIX` from
 [github.com/DefinedNet/noise](https://github.com/DefinedNet/noise) (its `PQ_RESEARCH.md` gives the
 design rationale and security argument), with X25519 for the DH tokens, ML-KEM-768 for the KEM
 tokens, SHA-512 as the hash and the operator's `cipher`: `Noise_IXhybrid_25519+MLKEM768_AESGCM_SHA512`.
@@ -153,30 +153,32 @@ each):
 The minimal certificate has a 9 byte name, no groups and one IPv4 network; the typical one a 33
 byte name, three groups (`prod`, `web`, `ssh-admins`) and an IPv4 and an IPv6 network.
 
-Hybrid handshakes always travel as fragments: `handshakes.fragment: never` applies to classical
-handshakes only.
+Hybrid messages follow `handshakes.fragment` as classical ones do. Under `auto`, msg1 and msg2 are
+too big for one packet and travel as fragments, and msg3 goes as fragments too because it answers
+a fragmented msg2. Under `never` each message goes as one packet, as big as it is, relying on IP
+fragmentation, and fragments from others are dropped.
 
 ### Three messages in the manager
 
 - **Responder.** After msg2 the responder keeps the handshake pending under its local index. A
   repeat of that msg1, from an initiator still waiting for msg2, gets msg2 resent with fresh
   symbols on the path the repeat came by, and starts no second handshake; so does a repeat that
-  arrives after the tunnel is up, as a classical repeat does. msg3's fragments name the responder's index, so they reach the pending entry and never
-  the pre-authentication table; its reassembly is capped at 4 KiB. Until msg3 verifies, data for
+  arrives after the tunnel is up, as a classical repeat does. msg3 names the responder's index, so
+  its fragments reach the pending entry and never the pre-authentication table. Until msg3 verifies, data for
   that index is dropped quietly: a RecvError would tear down the initiator's new tunnel. On
   completing, the responder sends an empty `Test`/`TestReply` under the new keys so the initiator
   hears back without traffic. A pending responder expires after the handshake timeout.
 - **Initiator.** Writing msg3 yields the transport keys, so the tunnel goes live at once, readable
   only by the real responder; msg3 goes out before any packets cached during the handshake. Until
   anything from the responder decrypts on the new tunnel, msg3 is resent with fresh symbols on a
-  linear backoff, and if nothing has decrypted by the handshake timeout the tunnel is closed.
-- **Lost confirmation.** A msg3 fragment for a hybrid tunnel the responder already completed means
-  the initiator is still waiting, so the responder confirms again, at most once per retry interval
-  and only to the tunnel's own remote, never to the fragment's source.
+  linear backoff, and if nothing has decrypted by the handshake timeout the tunnel is closed and
+  the handshake counted as timed out.
+- **Lost confirmation.** A responder that already completed the tunnel takes no more msg3s. The
+  initiator follows each msg3 it resends with an empty `Test`/`TestRequest` over the new tunnel,
+  which the responder answers as it does any test, so a lost confirmation is replaced.
 - **Crossing handshakes.** When both nodes initiate at once, each answers the other's msg1 as a
-  responder. msg3 settles it: the initiator only sends msg3 once it has committed to its tunnel,
-  so a responder takes the tunnel msg3 completes even over a newer one, rather than refusing it as
-  too old and leaving the initiator with a tunnel no one holds.
+  responder. The tunnel a node already holds is then one it initiated itself, so the tunnel msg3
+  completes is taken over it, by the rule classical handshakes use.
 
 ### Pending hybrid responders
 

@@ -132,7 +132,7 @@ func pendingResponders(hm *HandshakeManager) int {
 	defer hm.RUnlock()
 	n := 0
 	for _, hh := range hm.indexes {
-		if hh.responder {
+		if hh.awaitingMsg3 {
 			n++
 		}
 	}
@@ -302,7 +302,7 @@ func TestHybridRepeatChecksPeer(t *testing.T) {
 	assert.Equal(t, 1, pendingIndexes(hm))
 }
 
-// A node answers msg1s for its own curve only, and an unfragmented hybrid packet is malformed.
+// A node answers msg1s for its own curve only, fragmented or whole.
 func TestHybridAnswersPattern(t *testing.T) {
 	ca, responder, _ := newHybridPeers(t)
 	via := ViaSender{UdpAddr: netip.MustParseAddrPort("192.0.2.1:4242")}
@@ -327,13 +327,16 @@ func TestHybridAnswersPattern(t *testing.T) {
 	hybrid.HandleIncoming(via, p, h)
 	assert.Zero(t, hybrid.fragTable.Len())
 
-	// Hybrid fragments do reach the table on a hybrid node, even with handshakes.fragment never.
-	hybrid.frag.Store(&fragmentConfig{mode: fragmentNever})
+	// Hybrid fragments reach the table on a hybrid node, unless handshakes.fragment is never, as for any pattern.
 	p, h = hybridMsg1Fragment(t, 9)
 	hybrid.HandleIncoming(via, p, h)
-	assert.Equal(t, 1, hybrid.fragTable.Len(), "never leaves hybrid fragments alone")
+	assert.Equal(t, 1, hybrid.fragTable.Len())
+	hybrid.frag.Store(&fragmentConfig{mode: fragmentNever})
+	p, h = hybridMsg1Fragment(t, 10)
+	hybrid.HandleIncoming(via, p, h)
+	assert.Equal(t, 1, hybrid.fragTable.Len(), "never drops hybrid fragments too")
 
-	// An unfragmented hybrid packet goes nowhere.
+	// A hybrid msg1 that is one packet is read as one; this one is not a message and starts nothing.
 	single := header.Encode(make([]byte, header.Len, header.Len+100), header.Version, header.Handshake, header.HandshakeIXHybrid, 0, 1)
 	single = append(single, make([]byte, 100)...)
 	var sh header.H
@@ -356,14 +359,19 @@ func hybridMsg1Fragment(t *testing.T, fragID uint32) ([]byte, *header.H) {
 	return pkts[0], &h
 }
 
-// A hybrid node initiates ix_hybrid, always as fragments, whatever handshakes.fragment says.
+// A hybrid node initiates ix_hybrid. Its msg1 is too big for one packet, so it travels as fragments unless
+// handshakes.fragment is never, as any message that size does.
 func TestHybridInitiates(t *testing.T) {
 	ca, responder, _ := newHybridPeers(t)
 	hm, _ := newHybridTestManager(t, ca, responder.cs)
-	hm.frag.Store(&fragmentConfig{mode: fragmentNever})
-	hh := &HandshakeHostInfo{hostinfo: &HostInfo{vpnAddrs: []netip.Addr{netip.MustParseAddr("10.0.0.2")}, HandshakePacket: map[uint8][]byte{}}}
-	require.True(t, hm.buildStage0Packet(hh))
-	assert.Equal(t, header.HandshakeIXHybrid, hh.machine.Subtype())
+	newAttempt := func() *HandshakeHostInfo {
+		hh := &HandshakeHostInfo{hostinfo: &HostInfo{vpnAddrs: []netip.Addr{netip.MustParseAddr("10.0.0.2")}, HandshakePacket: map[uint8][]byte{}}}
+		require.True(t, hm.buildStage0Packet(hh))
+		assert.Equal(t, header.HandshakeIXHybrid, hh.machine.Subtype())
+		return hh
+	}
+
+	hh := newAttempt()
 	require.NotNil(t, hh.sender, "msg1 travels as fragments")
 	now, later, err := hh.stage0Packets()
 	require.NoError(t, err)
@@ -373,6 +381,18 @@ func TestHybridInitiates(t *testing.T) {
 		assert.Equal(t, ixHybridFragmented, h.Subtype)
 		assert.LessOrEqual(t, len(p), fragment.MaxPacketLen)
 	}
+
+	hm.frag.Store(&fragmentConfig{mode: fragmentNever})
+	hh = newAttempt()
+	require.Nil(t, hh.sender, "never sends msg1 as one packet")
+	now, later, err = hh.stage0Packets()
+	require.NoError(t, err)
+	require.Len(t, now, 1)
+	assert.Empty(t, later)
+	var h header.H
+	require.NoError(t, h.Parse(now[0]))
+	assert.Equal(t, header.HandshakeIXHybrid, h.Subtype)
+	assert.Greater(t, len(now[0]), fragment.MaxPacketLen)
 }
 
 // Fragments of a hybrid msg1 the responder already answered are recognised and counted, never reassembled, both while
