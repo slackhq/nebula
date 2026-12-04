@@ -234,8 +234,7 @@ func TestHybridRepeatAfterComplete(t *testing.T) {
 	hm.beginHandshake(via, msg1, &h, in)
 	assert.Zero(t, pendingResponders(hm), "a repeat after completion starts nothing")
 	assert.Zero(t, pendingIndexes(hm))
-	_, n := responderFragIDs(t, conn.take())
-	assert.Positive(t, n, "the cached msg2 is resent, as for a classical repeat")
+	assert.Empty(t, conn.take(), "a 3-message responder drops its cached msg2 on completion")
 }
 
 // A repeat answered by a pending responder, reassembled or recognised fragment by fragment, is held to the remote
@@ -358,7 +357,7 @@ func TestHybridInitiates(t *testing.T) {
 	ca, responder, _ := newHybridPeers(t)
 	hm, _ := newHybridTestManager(t, ca, responder)
 	newAttempt := func() *HandshakeHostInfo {
-		hh := &HandshakeHostInfo{hostinfo: &HostInfo{vpnAddrs: []netip.Addr{netip.MustParseAddr("10.0.0.2")}, HandshakePacket: map[uint8][]byte{}}}
+		hh := &HandshakeHostInfo{hostinfo: &HostInfo{vpnAddrs: []netip.Addr{netip.MustParseAddr("10.0.0.2")}}}
 		require.True(t, hm.buildInitialPacket(hh))
 		assert.Equal(t, header.HandshakeIXHybrid, hh.machine.Subtype())
 		return hh
@@ -449,7 +448,8 @@ func TestHybridRepeatFragments(t *testing.T) {
 	assert.Equal(t, 1, pendingResponders(hm), "no second handshake")
 	assert.Equal(t, 1, pendingIndexes(hm))
 
-	// msg3 completes the tunnel; a retry still in flight is answered from it, the same way.
+	// msg3 completes the tunnel and drops the 3-message handshake packets, keeping only the msg1 digest:
+	// a repeat still in flight draws no msg2 and starts nothing.
 	msg3, res, err := im.ProcessPacket(nil, decodeMsg2(t, sent))
 	require.NoError(t, err)
 	require.NotNil(t, res)
@@ -462,8 +462,6 @@ func TestHybridRepeatFragments(t *testing.T) {
 	require.NotNil(t, hm.mainHostMap.QueryVpnAddr(netip.MustParseAddr("10.0.0.2")))
 
 	answers, _ = feed(direct, attempt())
-	assert.GreaterOrEqual(t, answers, 1)
-	assert.LessOrEqual(t, answers, 2)
-	assert.Zero(t, hm.fragTable.Len())
+	assert.Zero(t, answers, "a 3-message responder drops its cached msg2 on completion")
 	assert.Zero(t, pendingIndexes(hm), "a repeat after completion starts nothing")
 }

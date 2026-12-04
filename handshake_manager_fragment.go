@@ -98,9 +98,12 @@ func (hh *HandshakeHostInfo) repairOwner() repairOwner {
 	return repairOwner{hostinfo: hh.hostinfo, pendingOnly: true, message: hh.outbound}
 }
 
-// responseRepairOwner is the owner of the delayed repair for a responder's msg2.
-func responseRepairOwner(hostinfo *HostInfo) repairOwner {
-	return repairOwner{hostinfo: hostinfo, pendingOnly: hostinfo.ConnectionState == nil}
+// responseRepairOwner is the owner of the delayed repair for a responder's msg2. Where msg2 ends the handshake, as in
+// IX, the responder has its tunnel before it sends msg2 and nothing later says the initiator got it, so the repair is
+// wanted for as long as the tunnel lives. A responder still waiting for msg3 has no keys yet, and msg3 proves msg2
+// arrived, so its repair is wanted only while the handshake is pending.
+func responseRepairOwner(hostinfo *HostInfo, pending bool) repairOwner {
+	return repairOwner{hostinfo: hostinfo, pendingOnly: pending}
 }
 
 func (hm *HandshakeManager) initFragmentTransport(cfg fragmentConfig) {
@@ -177,7 +180,7 @@ func (hm *HandshakeManager) sendOutboundBroadcast(hh *HandshakeHostInfo, vpnIp n
 
 // transmitResponse sends a responder's handshake message, transparently fragmenting it and
 // falling back to a cookie reply if the response would exceed the amplification budget.
-func (hm *HandshakeManager) transmitResponse(via ViaSender, msg []byte, hostinfo *HostInfo, send func([]byte) error, in inboundInfo) (cookieSent bool, err error) {
+func (hm *HandshakeManager) transmitResponse(via ViaSender, msg []byte, hostinfo *HostInfo, send func([]byte) error, pending bool, in inboundInfo) (cookieSent bool, err error) {
 	now, later := [][]byte{msg}, [][]byte(nil)
 	if hm.shouldFragment(len(msg), in.fragmented) {
 		now, later, err = fragmentResponse(msg, hostinfo, in.budget())
@@ -192,7 +195,7 @@ func (hm *HandshakeManager) transmitResponse(via ViaSender, msg []byte, hostinfo
 			return false, err
 		}
 	}
-	return false, hm.sendFragmented(now, later, send, responseRepairOwner(hostinfo))
+	return false, hm.sendFragmented(now, later, send, responseRepairOwner(hostinfo, pending))
 }
 
 // fragmentMode says when this node sends its own handshake messages as fragments. It reassembles fragments from others
@@ -517,8 +520,8 @@ func (hm *HandshakeManager) reassemble(via ViaSender, packet []byte, h *header.H
 // next answer, so about repair of every K retries are answered twice, never one fewer than once. It returns false for
 // a fragment of any other message, which goes on to be reassembled.
 func (hm *HandshakeManager) answerRepeat(via ViaSender, key fragKey, fh fragment.Header, sym []byte, received int, now time.Time) bool {
-	hostinfo := hm.answeredMsg1(fh, sym)
-	if hostinfo == nil {
+	ans, ok := hm.answeredMsg1(fh, sym)
+	if !ok {
 		return false
 	}
 	l, err := fh.Layout()
@@ -530,28 +533,48 @@ func (hm *HandshakeManager) answerRepeat(via ViaSender, key fragKey, fh fragment
 		return true
 	}
 	validated := via.IsRelayed || (fh.HasCookie() && hm.cookies.valid(key, fh.Cookie, now))
-	hm.answerAlreadySeen(via, hostinfo, inboundInfo{fragmented: true, validated: validated, received: got})
+	hm.answerAlreadySeen(via, ans, inboundInfo{fragmented: true, validated: validated, received: got})
 	return true
 }
 
-// answeredMsg1 returns the responder HostInfo whose msg1 a fragment is part of (either a live tunnel or a
-// pending responder waiting for its follow-up message), matched by FragID and symbol content.
-func (hm *HandshakeManager) answeredMsg1(fh fragment.Header, sym []byte) *HostInfo {
-	answered := func(hostinfo *HostInfo) bool {
-		return hostinfo != nil && hostinfo.HandshakePacket[handshakePacketStage2] != nil &&
-			fragment.Matches(hostinfo.HandshakePacket[handshakePacketStage0], fh, sym)
-	}
-	if hostinfo := hm.mainHostMap.QueryReverseIndex(fh.FragID); answered(hostinfo) {
-		return hostinfo
-	}
-	hm.RLock()
-	defer hm.RUnlock()
-	for _, hh := range hm.indexes {
-		if !hh.machine.Initiator() && hh.hostinfo.remoteIndexId == fh.FragID && answered(hh.hostinfo) {
-			return hh.hostinfo
+// answeredMsg1 returns the responder (either a live tunnel or a pending responder waiting for its
+// follow-up message) whose msg1 a fragment is part of, matched by FragID and symbol content.
+// Candidate lookup is O(1) via pendingRespondersByRemote and fragment.Matches runs outside hm.RLock.
+func (hm *HandshakeManager) answeredMsg1(fh fragment.Header, sym []byte) (answeredResponder, bool) {
+	if hostinfo := hm.mainHostMap.QueryReverseIndex(fh.FragID); hostinfo != nil {
+		if pkts := hostinfo.handshakePackets.Load(); pkts != nil && pkts.msg2 != nil &&
+			fragment.Matches(pkts.msg1, fh, sym) {
+			return answeredResponder{hostinfo: hostinfo, msg2: pkts.msg2, pending: false}, true
 		}
 	}
-	return nil
+
+	hm.RLock()
+	candidates := hm.pendingRespondersByRemote[fh.FragID]
+	if len(candidates) == 1 {
+		hi := candidates[0].hostinfo
+		hm.RUnlock()
+		if pkts := hi.handshakePackets.Load(); pkts != nil && pkts.msg2 != nil &&
+			fragment.Matches(pkts.msg1, fh, sym) {
+			return answeredResponder{hostinfo: hi, msg2: pkts.msg2, pending: true}, true
+		}
+		return answeredResponder{}, false
+	}
+	var copied []*HostInfo
+	if len(candidates) > 1 {
+		copied = make([]*HostInfo, len(candidates))
+		for i, hh := range candidates {
+			copied[i] = hh.hostinfo
+		}
+	}
+	hm.RUnlock()
+
+	for _, hi := range copied {
+		if pkts := hi.handshakePackets.Load(); pkts != nil && pkts.msg2 != nil &&
+			fragment.Matches(pkts.msg1, fh, sym) {
+			return answeredResponder{hostinfo: hi, msg2: pkts.msg2, pending: true}, true
+		}
+	}
+	return answeredResponder{}, false
 }
 
 // collectFragment collects fragments of the message a pending handshake reads next and returns the first to complete:
