@@ -285,14 +285,14 @@ func TestBlocklistedHandshakeLogLevelAndCounter(t *testing.T) {
 
 	h := &header.H{}
 	require.NoError(t, h.Parse(packet))
-	hm.beginHandshake(via, packet, h, msg1Info{})
+	hm.beginHandshake(via, packet, h, inboundInfo{})
 	entry := findEntry(t, handler.entries, "Failed to process handshake packet")
 	assert.Equal(t, slog.LevelDebug, entry.Level)
 	require.ErrorIs(t, entry.Attrs["error"].(error), cert.ErrBlockListed)
 	assert.Equal(t, int64(1), hm.metricRejectedBlocklisted.Count())
 
 	handler.entries = nil
-	hm.beginHandshake(via, nil, h, msg1Info{})
+	hm.beginHandshake(via, nil, h, inboundInfo{})
 	entry = findEntry(t, handler.entries, "Failed to process handshake packet")
 	assert.Equal(t, slog.LevelError, entry.Level)
 	assert.Equal(t, int64(1), hm.metricRejectedBlocklisted.Count())
@@ -319,13 +319,14 @@ func TestBlocklistedHandshakeLogLevelAndCounter(t *testing.T) {
 	initiatingHM.f = &Interface{l: logger}
 	hh := &HandshakeHostInfo{
 		machine:  initiator,
+		phase:    phaseBroadcasting,
 		hostinfo: &HostInfo{localIndexId: 1, vpnAddrs: []netip.Addr{netip.MustParseAddr("10.0.0.2")}},
 	}
 	initiatingHM.indexes[1] = hh
 	via.IsRelayed = true // skip the remote allow list before certificate validation
 	initiatingHM.continueHandshake(via, hh, response, false)
 	assert.Equal(t, int64(1), initiatingHM.metricRejectedBlocklisted.Count())
-	assert.Equal(t, handshake.StateFailed, initiator.State())
+	assert.True(t, initiator.Failed())
 	assert.Empty(t, initiatingHM.indexes, "a handshake whose Machine failed is no longer pending")
 }
 

@@ -34,8 +34,8 @@ const (
 	// received from it.
 	fragAmplification = 3
 
-	// fragMsg2Slots is how many responders' msg2s one attempt reassembles at once.
-	fragMsg2Slots = 2
+	// maxFragSlots is how many concurrent fragmented continuation messages (by FragID) a pending handshake reassembles.
+	maxFragSlots = 2
 )
 
 // fragmentMode says when this node sends its own handshake messages as fragments. It reassembles fragments from others
@@ -152,22 +152,20 @@ var fragTableConfig = fragment.TableConfig{
 	TTL:          3 * time.Second,
 }
 
-// msg2Slot reassembles one responder's msg2 or, for a responder waiting on it, its initiator's msg3.
-type msg2Slot struct {
+// fragSlot reassembles one incoming fragmented continuation message (msg2 for an initiator, msg3 for a responder).
+type fragSlot struct {
 	fragID uint32
 	msgLen uint16
 	a      *fragment.Assembly
 }
 
-// slotFor returns the assembly collecting msg2 fragments with fh's FragID, starting one if there is none. A responder
-// never changes its FragID or MsgLen, so a fragment whose MsgLen disagrees with its slot is a stray or a forgery and
-// starts that slot over. When every slot is taken the one holding the least is replaced: a third responder is
-// vanishingly rare, and a forged FragID could already spoil an attempt. It returns nil if no assembly can be made for
-// fh.
+// slotFor returns the assembly collecting fragments with fh's FragID, starting one if there is none. A peer
+// never changes its FragID or MsgLen, so a fragment whose MsgLen disagrees with its slot starts that slot over.
+// When every slot is taken, the one holding the fewest symbols is replaced.
 func (hh *HandshakeHostInfo) slotFor(fh fragment.Header) *fragment.Assembly {
 	victim := -1
-	for i := range hh.msg2 {
-		s := &hh.msg2[i]
+	for i := range hh.fragSlots {
+		s := &hh.fragSlots[i]
 		if s.a != nil && s.fragID == fh.FragID {
 			if s.msgLen == fh.MsgLen {
 				return s.a
@@ -177,8 +175,8 @@ func (hh *HandshakeHostInfo) slotFor(fh fragment.Header) *fragment.Assembly {
 		}
 	}
 	if victim < 0 {
-		for i := range hh.msg2 {
-			if hh.msg2[i].a == nil {
+		for i := range hh.fragSlots {
+			if hh.fragSlots[i].a == nil {
 				victim = i
 				break
 			}
@@ -186,8 +184,8 @@ func (hh *HandshakeHostInfo) slotFor(fh fragment.Header) *fragment.Assembly {
 	}
 	if victim < 0 {
 		victim = 0
-		for i := 1; i < len(hh.msg2); i++ {
-			if hh.msg2[i].a.Stored() < hh.msg2[victim].a.Stored() {
+		for i := 1; i < len(hh.fragSlots); i++ {
+			if hh.fragSlots[i].a.Stored() < hh.fragSlots[victim].a.Stored() {
 				victim = i
 			}
 		}
@@ -197,15 +195,15 @@ func (hh *HandshakeHostInfo) slotFor(fh fragment.Header) *fragment.Assembly {
 	if err != nil {
 		return nil
 	}
-	hh.msg2[victim] = msg2Slot{fragID: fh.FragID, msgLen: fh.MsgLen, a: a}
+	hh.fragSlots[victim] = fragSlot{fragID: fh.FragID, msgLen: fh.MsgLen, a: a}
 	return a
 }
 
 // dropSlot releases the slot holding a.
 func (hh *HandshakeHostInfo) dropSlot(a *fragment.Assembly) {
-	for i := range hh.msg2 {
-		if hh.msg2[i].a == a {
-			hh.msg2[i] = msg2Slot{}
+	for i := range hh.fragSlots {
+		if hh.fragSlots[i].a == a {
+			hh.fragSlots[i] = fragSlot{}
 		}
 	}
 }
@@ -294,7 +292,7 @@ func (hm *HandshakeManager) handleFragment(via ViaSender, packet []byte, h *head
 // reassemble takes a fragment of a handshake message, or a cookie reply. When the fragment completes its message it
 // returns the message, as the packet it would have been unfragmented, and how it arrived. Everything else is dealt
 // with here: a cookie, a repeat of a msg1 already answered, a fragment that has to wait for more.
-func (hm *HandshakeManager) reassemble(via ViaSender, packet []byte, h *header.H) (msg []byte, in msg1Info, ok bool) {
+func (hm *HandshakeManager) reassemble(via ViaSender, packet []byte, h *header.H) (msg []byte, in inboundInfo, ok bool) {
 	if h.MessageCounter == fragCookieCounter {
 		hm.handleCookie(via, packet, h)
 		return nil, in, false
@@ -341,7 +339,7 @@ func (hm *HandshakeManager) reassemble(via ViaSender, packet []byte, h *header.H
 		// fragment because a path's packets are read in order by one reader, and the caller has beginHandshake make
 		// the tunnel before it reads another. Were it not so, a fragment would only start a second reassembly, which
 		// ends in a cached response as an unfragmented repeat does.
-		in = msg1Info{fragmented: true, validated: validated, received: res.Received}
+		in = inboundInfo{fragmented: true, validated: validated, received: res.Received}
 		return reassembled(h, res.Packet), in, true
 
 	default:
@@ -351,7 +349,7 @@ func (hm *HandshakeManager) reassemble(via ViaSender, packet []byte, h *header.H
 			return nil, in, false
 		}
 		msg, ok = hm.collectFragment(via, hh, h, fh, sym)
-		return msg, msg1Info{fragmented: true}, ok
+		return msg, inboundInfo{fragmented: true}, ok
 	}
 }
 
@@ -375,13 +373,12 @@ func (hm *HandshakeManager) answerRepeat(via ViaSender, key fragKey, fh fragment
 		return true
 	}
 	validated := via.IsRelayed || (fh.HasCookie() && hm.cookies.valid(key, fh.Cookie, now))
-	hm.answerAlreadySeen(via, hostinfo, msg1Info{fragmented: true, validated: validated, received: got})
+	hm.answerAlreadySeen(via, hostinfo, inboundInfo{fragmented: true, validated: validated, received: got})
 	return true
 }
 
-// answeredMsg1 returns the responder side of the handshake whose msg1 a fragment is part of: the tunnel it made, or a
-// hybrid responder still waiting for msg3, found by the fragment's FragID, the initiator's index, and only when the
-// fragment's symbol matches the msg1 cached there. A responder keeps both messages; an initiator keeps no msg2.
+// answeredMsg1 returns the responder HostInfo whose msg1 a fragment is part of (either a live tunnel or a
+// pending responder waiting for its follow-up message), matched by FragID and symbol content.
 func (hm *HandshakeManager) answeredMsg1(fh fragment.Header, sym []byte) *HostInfo {
 	answered := func(hostinfo *HostInfo) bool {
 		return hostinfo != nil && hostinfo.HandshakePacket[handshakePacketStage2] != nil &&
@@ -408,8 +405,7 @@ func (hm *HandshakeManager) collectFragment(via ViaSender, hh *HandshakeHostInfo
 	if cur := hm.queryIndex(hh.hostinfo.localIndexId); cur != hh {
 		return nil, false
 	}
-	if hh.machine.State() != handshake.StateAwaitingPeer {
-		// The Machine is not waiting for a message, as when the handshake is confirming.
+	if hh.machine == nil || hh.phase == phaseConfirming {
 		return nil, false
 	}
 	if !hh.machine.Initiator() && fh.FragID != hh.hostinfo.remoteIndexId {
@@ -508,16 +504,16 @@ func (hm *HandshakeManager) countSent(pkts [][]byte) {
 	}
 }
 
-// msg1Info describes the msg1 a responder answers, for the fragment transport.
-type msg1Info struct {
+// inboundInfo describes how an incoming handshake message arrived, for fragment transport and amplification budgeting.
+type inboundInfo struct {
 	fragmented bool // it came as fragments, so its sender reassembles them
 	validated  bool // it came by a relay, or with a valid cookie, so its address is known to receive
 	received   int  // the bytes it took, which bound the answer to an address not validated
 }
 
-// budget is how many bytes may answer the msg1 before its address is validated: any number for a validated one, -1,
-// and fragAmplification times what it took otherwise.
-func (in msg1Info) budget() int {
+// budget is how many bytes may answer an incoming message before its address is validated: -1 for a validated
+// address, and fragAmplification times received otherwise.
+func (in inboundInfo) budget() int {
 	if in.validated {
 		return -1
 	}

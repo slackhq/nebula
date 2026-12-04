@@ -63,7 +63,7 @@ type Machine struct {
 	msgs           []msgFlags
 	myVersion      cert.Version
 	subtype        header.MessageSubType
-	hybrid         bool
+	withKEM        bool
 	indexAllocated bool
 	remoteCertSet  bool
 	payloadSet     bool
@@ -91,9 +91,8 @@ func NewMachine(
 	if cred == nil {
 		return nil, fmt.Errorf("%w: %v", ErrNoCredential, version)
 	}
-	// Certificates on a hybrid curve go with hybrid patterns and nothing else.
-	hybrid := info.withKEM
-	if curve := cred.Cert.Curve(); hybrid != curve.Hybrid() {
+	// Certificates on a hybrid curve go with KEM patterns and nothing else.
+	if curve := cred.Cert.Curve(); info.withKEM != curve.Hybrid() {
 		return nil, fmt.Errorf("%w: %s", ErrCurveMismatch, curve)
 	}
 
@@ -106,7 +105,7 @@ func NewMachine(
 		hs:         hs,
 		subtype:    subtype,
 		msgs:       info.msgs,
-		hybrid:     hybrid,
+		withKEM:    info.withKEM,
 		getCred:    getCred,
 		allocIndex: allocIndex,
 		verifier:   verifier,
@@ -118,46 +117,12 @@ func NewMachine(
 	}, nil
 }
 
-// State is where a Machine is in its handshake.
-type State uint8
-
-const (
-	// StateStart is an initiator that has not built its first message yet.
-	StateStart State = iota
-	// StateAwaitingPeer is a Machine whose next step is to read a message from the peer.
-	StateAwaitingPeer
-	// StateComplete is a Machine that has its Result.
-	StateComplete
-	// StateFailed is a Machine that can not go on: an unrecoverable error, or Abandon.
-	StateFailed
-)
-
-// State returns where the Machine is in its handshake.
-func (m *Machine) State() State {
-	switch {
-	case m.failed:
-		return StateFailed
-	case m.result.EKey != nil:
-		return StateComplete
-	case m.result.Initiator && m.hs.MessageIndex() == 0:
-		return StateStart
-	default:
-		return StateAwaitingPeer
-	}
-}
-
 // Failed returns true if the Machine is in an unrecoverable state.
 func (m *Machine) Failed() bool {
 	return m.failed
 }
 
-// Abandon fails the Machine for a reason of the caller's: a peer it will not talk to, or a message it answered before.
-func (m *Machine) Abandon() {
-	m.failed = true
-}
-
-// Initiator reports which side of the handshake this Machine is. It is fixed when the Machine is made, so it is safe
-// to read while another goroutine drives the Machine.
+// Initiator reports whether this Machine is the initiator side of the handshake.
 func (m *Machine) Initiator() bool {
 	return m.result.Initiator
 }
@@ -432,7 +397,7 @@ func (m *Machine) validateCert(payload Payload) error {
 	// PeerStatic builds a fresh composite key, DH || KEM, on every call for
 	// hybrid patterns, which a hybrid curve's certificate may lay out otherwise.
 	peerStatic := m.hs.PeerStatic()
-	if m.hybrid {
+	if m.withKEM {
 		peerStatic = hybridPeerStatic(cred.Cert.Curve(), cred.cipherSuite.DHLen(), peerStatic)
 	}
 	rc, err := cert.Recombine(

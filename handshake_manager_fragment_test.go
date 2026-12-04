@@ -267,7 +267,7 @@ func TestResponseOverBudgetAsksForCookie(t *testing.T) {
 	hostinfo := &HostInfo{localIndexId: 77, remoteIndexId: 1234, HandshakePacket: map[uint8][]byte{handshakePacketStage0: msg1}, ConnectionState: &ConnectionState{}}
 	msg2 := testMsg2(4000, 2)
 
-	hm.sendHandshakeResponse(via, msg2, hostinfo, false, msg1Info{received: 300})
+	hm.sendHandshakeResponse(via, msg2, hostinfo, false, inboundInfo{received: 300})
 	sent := conn.take()
 	require.Len(t, sent, 1)
 	var h header.H
@@ -278,12 +278,12 @@ func TestResponseOverBudgetAsksForCookie(t *testing.T) {
 	assert.Equal(t, uint32(1234), h.RemoteIndex, "the reply names the initiator by its index")
 
 	// The cookie validates the address, so the retry gets the whole response.
-	hm.sendHandshakeResponse(via, msg2, hostinfo, true, msg1Info{fragmented: true, validated: true, received: 300})
+	hm.sendHandshakeResponse(via, msg2, hostinfo, true, inboundInfo{fragmented: true, validated: true, received: 300})
 	assert.NotEmpty(t, fragmentIndexes(t, conn.take(), 77, 5))
 
 	// A response that fits one packet goes as one, whatever the budget.
 	small := testMsg2(500, 3)
-	hm.sendHandshakeResponse(via, small, hostinfo, false, msg1Info{received: 10})
+	hm.sendHandshakeResponse(via, small, hostinfo, false, inboundInfo{received: 10})
 	sent = conn.take()
 	require.Len(t, sent, 1)
 	assert.Equal(t, small, sent[0])
@@ -642,7 +642,12 @@ func TestFragSourceQuotaAsksForCookie(t *testing.T) {
 func TestNeverDropsFragments(t *testing.T) {
 	hm, conn := newFragTestManager(t)
 	via := ViaSender{UdpAddr: netip.MustParseAddrPort("192.0.2.1:4242")}
-	hh := &HandshakeHostInfo{outbound: &outboundMessage{msg: make([]byte, header.Len+600)}, machine: testMachine(t, true), hostinfo: &HostInfo{localIndexId: 99}}
+	hh := &HandshakeHostInfo{
+		phase:    phaseBroadcasting,
+		outbound: &outboundMessage{msg: make([]byte, header.Len+600)},
+		machine:  testMachine(t, true),
+		hostinfo: &HostInfo{localIndexId: 99},
+	}
 	hm.indexes[99] = hh
 
 	hm.frag.Store(&fragmentConfig{mode: fragmentNever})
@@ -679,6 +684,7 @@ func TestHandleCookie(t *testing.T) {
 	header.Encode(stage0, header.Version, header.Handshake, header.HandshakeIXPSK0, 0, 1)
 	stage0 = append(stage0, make([]byte, 600)...)
 	hh := &HandshakeHostInfo{
+		phase:       phaseBroadcasting,
 		outbound:    &outboundMessage{msg: stage0},
 		machine:     testMachine(t, true),
 		hostinfo:    &HostInfo{localIndexId: 99},
@@ -767,7 +773,7 @@ func feedMsg2(t *testing.T, hh *HandshakeHostInfo, p []byte) (*fragment.Assembly
 }
 
 func slotsUsed(hh *HandshakeHostInfo) (n int, ids []uint32) {
-	for _, s := range hh.msg2 {
+	for _, s := range hh.fragSlots {
 		if s.a != nil {
 			n++
 			ids = append(ids, s.fragID)
@@ -979,7 +985,7 @@ func TestSendFragmentedDelayedRepair(t *testing.T) {
 func TestSetOutboundUnsendable(t *testing.T) {
 	hm, conn := newFragTestManager(t)
 	msg1 := &outboundMessage{msg: make([]byte, header.Len+100)}
-	hh := &HandshakeHostInfo{outbound: msg1, counter: 4, hostinfo: &HostInfo{localIndexId: 42}}
+	hh := &HandshakeHostInfo{phase: phaseBroadcasting, outbound: msg1, counter: 4, hostinfo: &HostInfo{localIndexId: 42}}
 
 	msg3 := make([]byte, header.Len, header.Len+100)
 	header.Encode(msg3, header.Version, header.Handshake, header.HandshakeIXHybrid, 7, 3)
@@ -1037,6 +1043,7 @@ func TestRelayEstablished(t *testing.T) {
 	hm.relayEstablished(target, relay, send)
 	assert.Empty(t, sent)
 
+	hh.phase = phaseBroadcasting
 	hh.outbound = &outboundMessage{msg: stage0}
 	hm.relayEstablished(target, relay, send)
 	require.Len(t, sent, 1)
@@ -1055,6 +1062,7 @@ func TestRelayEstablished(t *testing.T) {
 
 	// A later message is bound to the path the peer answered by, and a new relay is not that path.
 	sent = nil
+	hh.phase = phaseAwaitingPeer
 	hh.outbound.sendOnReturnPath = send
 	hm.relayEstablished(target, relay, send)
 	assert.Empty(t, sent)

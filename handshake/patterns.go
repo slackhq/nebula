@@ -71,12 +71,6 @@ var subtypeInfos = map[header.MessageSubType]subtypeInfo{
 	//},
 }
 
-// IsHybrid reports whether subtype is a hybrid handshake, one that needs
-// certificates on a hybrid curve.
-func IsHybrid(subtype header.MessageSubType) bool {
-	return subtypeInfos[subtype].withKEM
-}
-
 func subtypeInfoFor(subtype header.MessageSubType) (subtypeInfo, error) {
 	if info, ok := subtypeInfos[subtype]; ok {
 		return info, nil
