@@ -113,34 +113,6 @@ func (hm *HandshakeManager) alreadyAnswered(addr netip.Addr, msg1 []byte) *HostI
 	return nil
 }
 
-// startHybridResponder answers a msg1 whose pattern goes on to a msg3: it sends msg2 and keeps the handshake pending
-// until msg3 comes. The Machine has read msg1 and built msg2 already, and hostinfo holds both.
-func (hm *HandshakeManager) startHybridResponder(via ViaSender, hostinfo *HostInfo, machine *handshake.Machine, in msg1Info) {
-	msg1, msg2 := hostinfo.HandshakePacket[handshakePacketStage0], hostinfo.HandshakePacket[handshakePacketStage2]
-
-	// An initiator repeats msg1 until msg2 reaches it. A repeat gets the msg2 the first copy got, as a classical
-	// repeat does, and the handshake just built for it is dropped.
-	if existing := hm.alreadyAnswered(hostinfo.vpnAddrs[0], msg1); existing != nil {
-		hm.answerAlreadySeen(via, existing, in)
-		return
-	}
-
-	// msg3 comes addressed to the index msg2 carries, and finds the handshake pending under it.
-	hh := &HandshakeHostInfo{
-		hostinfo:  hostinfo,
-		startTime: time.Now(),
-		machine:   machine,
-	}
-	if !hm.registerHybridResponder(hh) {
-		// The Machine picked the index at random and something else has it. msg2 can not be changed now, so the
-		// handshake is dropped, as a classical responder drops it; the initiator's next msg1 gets a new index.
-		hm.l.Error("Failed to add HostInfo due to localIndex collision",
-			"vpnAddrs", hostinfo.vpnAddrs, "from", via, "responderIndex", hostinfo.localIndexId)
-		return
-	}
-	hm.sendHandshakeResponse(via, msg2, hostinfo, false, in)
-}
-
 // continueAsResponder reads msg3 for hh, a pending responder, and brings the
 // tunnel up once it verifies. fragmented says msg3 came as fragments.
 func (hm *HandshakeManager) continueAsResponder(via ViaSender, hh *HandshakeHostInfo, packet []byte, fragmented bool) {
@@ -151,22 +123,22 @@ func (hm *HandshakeManager) continueAsResponder(via ViaSender, hh *HandshakeHost
 		return
 	}
 
+	defer hm.settleResponder(hh)
+
 	_, result, err := hh.machine.ProcessPacket(nil, packet)
 	if err != nil {
-		if hh.machine.Failed() {
+		if hh.machine.State() == handshake.StateFailed {
 			hm.l.Warn("Failed to process handshake packet, abandoning",
 				"vpnAddrs", hh.hostinfo.vpnAddrs, "from", via, "error", err)
-			hm.forgetHybridResponder(hh)
 		} else {
 			hm.l.Debug("Failed to process handshake packet",
 				"vpnAddrs", hh.hostinfo.vpnAddrs, "from", via, "error", err)
 		}
 		return
 	}
-	if result == nil {
+	if hh.machine.State() == handshake.StateAwaitingPeer {
 		return
 	}
-	defer hm.forgetHybridResponder(hh)
 
 	// The initiator sends msg3 by the path its msg2 got through, so that path
 	// works both ways: send by it. A relayed msg3 also means the direct address
@@ -210,25 +182,13 @@ func (hm *HandshakeManager) sendHybridTest(hostinfo *HostInfo, st header.Message
 	hm.f.send(header.Test, st, cs, hostinfo, []byte{}, make([]byte, 12, 12), out)
 }
 
-// registerHybridResponder makes hh findable by its local index, for msg3. It reports false when the index is taken.
-func (hm *HandshakeManager) registerHybridResponder(hh *HandshakeHostInfo) bool {
-	hm.mainHostMap.RLock()
-	defer hm.mainHostMap.RUnlock()
-	hm.Lock()
-	defer hm.Unlock()
-
-	index := hh.hostinfo.localIndexId
-	_, inPending := hm.indexes[index]
-	_, inMain := hm.mainHostMap.Indexes[index]
-	if inPending || inMain {
-		return false
+// settleResponder is called when a responder's Machine has taken a step. The handshake is pending for as long as its
+// Machine waits for the peer's next message, and no longer: one that is complete, failed or abandoned gives up its
+// index here, if it took one.
+func (hm *HandshakeManager) settleResponder(hh *HandshakeHostInfo) {
+	if hh.machine.State() == handshake.StateAwaitingPeer {
+		return
 	}
-	hm.indexes[index] = hh
-	return true
-}
-
-// forgetHybridResponder releases a pending responder's index.
-func (hm *HandshakeManager) forgetHybridResponder(hh *HandshakeHostInfo) {
 	hm.Lock()
 	defer hm.Unlock()
 	idx := hh.hostinfo.localIndexId

@@ -118,9 +118,42 @@ func NewMachine(
 	}, nil
 }
 
+// State is where a Machine is in its handshake.
+type State uint8
+
+const (
+	// StateStart is an initiator that has not built its first message yet.
+	StateStart State = iota
+	// StateAwaitingPeer is a Machine whose next step is to read a message from the peer.
+	StateAwaitingPeer
+	// StateComplete is a Machine that has its Result.
+	StateComplete
+	// StateFailed is a Machine that can not go on: an unrecoverable error, or Abandon.
+	StateFailed
+)
+
+// State returns where the Machine is in its handshake.
+func (m *Machine) State() State {
+	switch {
+	case m.failed:
+		return StateFailed
+	case m.result.EKey != nil:
+		return StateComplete
+	case m.result.Initiator && m.hs.MessageIndex() == 0:
+		return StateStart
+	default:
+		return StateAwaitingPeer
+	}
+}
+
 // Failed returns true if the Machine is in an unrecoverable state.
 func (m *Machine) Failed() bool {
 	return m.failed
+}
+
+// Abandon fails the Machine for a reason of the caller's: a peer it will not talk to, or a message it answered before.
+func (m *Machine) Abandon() {
+	m.failed = true
 }
 
 // Initiator reports which side of the handshake this Machine is. It is fixed when the Machine is made, so it is safe

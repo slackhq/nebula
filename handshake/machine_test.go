@@ -678,3 +678,52 @@ func TestMachineVersionNegotiation(t *testing.T) {
 			"responder should keep V1 when V2 not available")
 	})
 }
+
+// A Machine says where it is in its handshake: its caller keeps it for as long as it waits for the peer.
+func TestMachineState(t *testing.T) {
+	ca, _, caKey, _ := ct.NewTestCaCert(
+		cert.Version2, cert.Curve_CURVE25519, time.Time{}, time.Time{}, nil, nil, nil,
+	)
+	v := testVerifier(ct.NewTestCAPool(ca))
+	initCS := newTestCertState(t, ca, caKey, "initiator", []netip.Prefix{netip.MustParsePrefix("10.0.0.1/24")})
+	respCS := newTestCertState(t, ca, caKey, "responder", []netip.Prefix{netip.MustParsePrefix("10.0.0.2/24")})
+
+	initM := newTestMachine(t, initCS, v, true, 1000)
+	respM := newTestMachine(t, respCS, v, false, 2000)
+	assert.Equal(t, StateStart, initM.State(), "an initiator has msg1 to build")
+	assert.Equal(t, StateAwaitingPeer, respM.State(), "a responder waits for msg1")
+
+	msg1, err := initM.Initiate(nil)
+	require.NoError(t, err)
+	assert.Equal(t, StateAwaitingPeer, initM.State())
+
+	// A packet that is refused before the noise state moves leaves the Machine waiting.
+	_, _, err = respM.ProcessPacket(nil, msg1[:header.Len-1])
+	require.Error(t, err)
+	assert.Equal(t, StateAwaitingPeer, respM.State())
+
+	msg2, _, err := respM.ProcessPacket(nil, msg1)
+	require.NoError(t, err)
+	assert.Equal(t, StateComplete, respM.State(), "IX ends for the responder with msg1")
+
+	_, _, err = initM.ProcessPacket(nil, msg2)
+	require.NoError(t, err)
+	assert.Equal(t, StateComplete, initM.State())
+
+	t.Run("a refused certificate fails it", func(t *testing.T) {
+		refuse := func(cert.Certificate) (*cert.CachedCertificate, error) { return nil, assert.AnError }
+		_, respM, _, _, err := initiateHandshake(t, initCS, v, respCS, refuse)
+		require.ErrorIs(t, err, assert.AnError)
+		assert.Equal(t, StateFailed, respM.State())
+	})
+
+	t.Run("abandoned by its caller", func(t *testing.T) {
+		m := newTestMachine(t, initCS, v, true, 1000)
+		_, err := m.Initiate(nil)
+		require.NoError(t, err)
+		m.Abandon()
+		assert.Equal(t, StateFailed, m.State())
+		_, _, err = m.ProcessPacket(nil, msg2)
+		require.ErrorIs(t, err, ErrMachineFailed)
+	})
+}
