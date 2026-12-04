@@ -323,7 +323,7 @@ func TestBlocklistedHandshakeLogLevelAndCounter(t *testing.T) {
 	}
 	initiatingHM.indexes[1] = hh
 	via.IsRelayed = true // skip the remote allow list before certificate validation
-	initiatingHM.continueHandshake(via, hh, response)
+	initiatingHM.continueHandshake(via, hh, response, false)
 	assert.Equal(t, int64(1), initiatingHM.metricRejectedBlocklisted.Count())
 }
 

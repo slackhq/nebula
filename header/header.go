@@ -78,9 +78,9 @@ const (
 
 	// HandshakeIXHybrid is the hybrid IX of github.com/DefinedNet/noise, for
 	// certificates on hybrid curves: IX with the DH function and KEM of the
-	// curve side by side. It takes three messages, too big for one packet, so they always
-	// travel as fragments, HandshakeIXHybridFragmented; the pattern's own
-	// subtype only names the reassembled message the handshake Machine reads.
+	// curve side by side. It takes three messages, the first two too big for most
+	// paths as one packet, so they usually travel as fragments,
+	// HandshakeIXHybridFragmented.
 	HandshakeIXHybrid           MessageSubType = 3
 	HandshakeIXHybridFragmented MessageSubType = 0x83
 )
@@ -248,7 +248,6 @@ func IsValidSubType(t MessageType, s MessageSubType) bool {
 	case Message:
 		return s == MessageNone || s == MessageRelay
 	case Handshake:
-		// ix_hybrid is valid here; the handshake manager drops one that is not fragmented.
 		return s == HandshakeIXPSK0 || s == HandshakeIXPSK0Fragmented || s == HandshakeIXHybrid || s == HandshakeIXHybridFragmented
 	case Test:
 		return s == TestReply || s == TestRequest

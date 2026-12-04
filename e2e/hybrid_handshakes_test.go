@@ -245,8 +245,8 @@ func TestHybridCurvesNeverMeet(t *testing.T) {
 	bControl.Stop()
 }
 
-// TestHybridFragmentNever checks handshakes.fragment: never, which only covers classical handshakes, does not stop a
-// hybrid one: it has no unfragmented form.
+// TestHybridFragmentNever checks a hybrid handshake does not need fragments: with handshakes.fragment: never each of
+// its three messages travels as one packet, as big as it is, as a classical one does.
 func TestHybridFragmentNever(t *testing.T) {
 	t.Parallel()
 	never := func() m { return m{"handshakes": m{"repair_delay": "0s", "fragment": "never"}} }
@@ -254,9 +254,18 @@ func TestHybridFragmentNever(t *testing.T) {
 	defer r.RenderFlow()
 
 	myControl.InjectTunPacket(BuildTunUDPPacket(theirVpn[0].Addr(), 80, myVpn[0].Addr(), 80, []byte("Hi from me")))
-	require.True(t, routeUntilTunnelData(t, r, theirControl, 5*time.Second, nil), "tunnel never came up")
+	seen := map[uint64]int{}
+	require.True(t, routeUntilTunnelData(t, r, theirControl, 5*time.Second, func(p *udp.Packet, _ *nebula.Control) router.ExitType {
+		var h header.H
+		if h.Parse(p.Data) == nil && h.Type == header.Handshake {
+			assert.Equal(t, header.HandshakeIXHybrid, h.Subtype, "a handshake message travelled as fragments")
+			seen[h.MessageCounter]++
+		}
+		return router.KeepRouting
+	}), "tunnel never came up")
 	assertUdpPacket(t, []byte("Hi from me"), theirControl.GetFromTun(true), myVpn[0].Addr(), theirVpn[0].Addr(), 80, 80)
 	assert.Equal(t, hybridCurve, peerCurve(t, myControl, theirVpn[0].Addr()))
+	assert.Equal(t, map[uint64]int{1: 1, 2: 1, 3: 1}, seen, "one packet per message")
 
 	myControl.Stop()
 	theirControl.Stop()

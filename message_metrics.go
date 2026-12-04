@@ -56,6 +56,7 @@ func newMessageMetrics() *MessageMetrics {
 		handshake[header.HandshakeIXPSK0] = metrics.GetOrRegisterCounter(fmt.Sprintf("messages.%s.handshake_ixpsk0", t), nil)
 		handshake[header.HandshakeIXPSK0Fragmented] = metrics.GetOrRegisterCounter(fmt.Sprintf("messages.%s.handshake_ixpsk0_fragmented", t), nil)
 		handshake[header.HandshakeXXPSK0Fragmented] = metrics.GetOrRegisterCounter(fmt.Sprintf("messages.%s.handshake_xxpsk0_fragmented", t), nil)
+		handshake[header.HandshakeIXHybrid] = metrics.GetOrRegisterCounter(fmt.Sprintf("messages.%s.handshake_ixhybrid", t), nil)
 		handshake[header.HandshakeIXHybridFragmented] = metrics.GetOrRegisterCounter(fmt.Sprintf("messages.%s.handshake_ixhybrid_fragmented", t), nil)
 		return [][]metrics.Counter{
 			handshake,

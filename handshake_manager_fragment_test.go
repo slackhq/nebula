@@ -183,9 +183,7 @@ func TestShouldFragment(t *testing.T) {
 		{fragmentNever, small, true, false},
 	} {
 		hm.frag.Store(&fragmentConfig{mode: tc.mode})
-		assert.Equal(t, tc.want, hm.shouldFragment(header.HandshakeIXPSK0, tc.msgLen, tc.answeringFragments), "%+v", tc)
-		// Hybrid handshakes have no unfragmented form.
-		assert.True(t, hm.shouldFragment(header.HandshakeIXHybrid, tc.msgLen, tc.answeringFragments), "%+v", tc)
+		assert.Equal(t, tc.want, hm.shouldFragment(tc.msgLen, tc.answeringFragments), "%+v", tc)
 	}
 }
 
@@ -852,7 +850,7 @@ func TestMsg2Slots(t *testing.T) {
 		hh := &HandshakeHostInfo{hostinfo: &HostInfo{localIndexId: 42}}
 		fh, sym, err := fragment.Parse(pktsB[0][header.Len:])
 		require.NoError(t, err)
-		hm.continueFragmented(ViaSender{}, hh, &header.H{RemoteIndex: 42, MessageCounter: 2}, fh, sym)
+		hm.collectFragment(ViaSender{}, hh, &header.H{RemoteIndex: 42, MessageCounter: 2}, fh, sym)
 		n, _ := slotsUsed(hh)
 		assert.Zero(t, n)
 	})
@@ -975,7 +973,7 @@ func TestStartHybridConfirmUnsendable(t *testing.T) {
 	msg3 = append(msg3, make([]byte, 100)...)
 
 	// Relayed, but with no relay to send through.
-	ok := hm.startHybridConfirm(ViaSender{IsRelayed: true}, hostinfo, msg3, 3)
+	ok := hm.startHybridConfirm(ViaSender{IsRelayed: true}, hostinfo, msg3, 3, true)
 	assert.False(t, ok)
 	assert.Nil(t, hm.mainHostMap.QueryIndex(42), "the tunnel is closed")
 	assert.Empty(t, conn.take())
