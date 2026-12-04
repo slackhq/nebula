@@ -4,7 +4,6 @@ package nebula
 
 import (
 	"encoding/binary"
-	"log/slog"
 	"net/netip"
 	"testing"
 	"time"
@@ -21,23 +20,17 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-const ixHybridFragmented = header.HandshakeIXHybridFragmented
-
-// hybridPeer is a node on the hybrid curve: its cert state, and the CA that signed it.
-type hybridPeer struct {
-	cs *CertState
-}
-
-func newHybridPeers(t *testing.T) (ca cert.Certificate, responder, initiator hybridPeer) {
+// newHybridPeers makes a hybrid CA and the cert states of two nodes it signed.
+func newHybridPeers(t *testing.T) (ca cert.Certificate, responder, initiator *CertState) {
 	t.Helper()
 	ca, _, caKey, _ := cert_test.NewTestCaCert(cert.Version2, cert.Curve_Ed25519_MLKEM768_MLDSA65, time.Time{}, time.Time{}, nil, nil, nil)
-	mk := func(name, network string) hybridPeer {
+	mk := func(name, network string) *CertState {
 		c, _, keyPEM, _ := cert_test.NewTestCert(cert.Version2, cert.Curve_Ed25519_MLKEM768_MLDSA65, ca, caKey, name, time.Time{}, time.Time{}, []netip.Prefix{netip.MustParsePrefix(network)}, nil, nil)
 		key, _, curve, err := cert.UnmarshalPrivateKeyFromPEM(keyPEM)
 		require.NoError(t, err)
 		cs, err := newCertState(cert.Version2, nil, c, false, curve, key, "aes")
 		require.NoError(t, err)
-		return hybridPeer{cs: cs}
+		return cs
 	}
 	return ca, mk("responder", "10.0.0.1/24"), mk("initiator", "10.0.0.2/24")
 }
@@ -65,15 +58,15 @@ func newHybridTestManager(t *testing.T, ca cert.Certificate, cs *CertState) (*Ha
 }
 
 // hybridMsg1 is a msg1 from the initiator's hybrid Machine, and the Machine.
-func hybridMsg1(t *testing.T, ca cert.Certificate, initiator hybridPeer) ([]byte, *handshake.Machine) {
+func hybridMsg1(t *testing.T, ca cert.Certificate, initiator *CertState) ([]byte, *handshake.Machine) {
 	t.Helper()
 	pool := cert.NewCAPool()
 	require.NoError(t, pool.AddCA(ca))
-	m, err := handshake.NewMachine(nil, cert.Version2, initiator.cs.GetCredential,
+	m, err := handshake.NewMachine(cert.Version2, initiator.GetCredential,
 		func(c cert.Certificate) (*cert.CachedCertificate, error) {
 			return pool.VerifyCertificate(time.Now(), c)
 		},
-		func(*slog.Logger) (uint32, error) { return 777, nil }, true, header.HandshakeIXHybrid)
+		func() (uint32, error) { return 777, nil }, true, header.HandshakeIXHybrid)
 	require.NoError(t, err)
 	msg1, err := m.Initiate(nil)
 	require.NoError(t, err)
@@ -88,7 +81,7 @@ func responderFragIDs(t *testing.T, pkts [][]byte) (map[uint32]int, int) {
 	for _, p := range pkts {
 		var h header.H
 		require.NoError(t, h.Parse(p))
-		if h.Subtype != ixHybridFragmented || h.MessageCounter != 2 {
+		if h.Subtype != header.HandshakeIXHybridFragmented || h.MessageCounter != 2 {
 			continue
 		}
 		fh, _, err := fragment.Parse(p[header.Len:])
@@ -149,7 +142,7 @@ func pendingIndexes(hm *HandshakeManager) int {
 // starting a second handshake under a second index.
 func TestHybridRepeatWhilePending(t *testing.T) {
 	ca, responder, initiator := newHybridPeers(t)
-	hm, conn := newHybridTestManager(t, ca, responder.cs)
+	hm, conn := newHybridTestManager(t, ca, responder)
 	via := ViaSender{UdpAddr: netip.MustParseAddrPort("192.0.2.2:4242")}
 	msg1, _ := hybridMsg1(t, ca, initiator)
 	var h header.H
@@ -179,7 +172,7 @@ func TestHybridRepeatWhilePending(t *testing.T) {
 // tunnel and confirms it.
 func TestHybridMsg3WrongCounter(t *testing.T) {
 	ca, responder, initiator := newHybridPeers(t)
-	hm, conn := newHybridTestManager(t, ca, responder.cs)
+	hm, conn := newHybridTestManager(t, ca, responder)
 	via := ViaSender{UdpAddr: netip.MustParseAddrPort("192.0.2.2:4242")}
 	msg1, im := hybridMsg1(t, ca, initiator)
 	var h header.H
@@ -212,7 +205,7 @@ func TestHybridMsg3WrongCounter(t *testing.T) {
 // A repeat of a hybrid msg1 whose tunnel is already up starts no pending responder: the initiator has its tunnel.
 func TestHybridRepeatAfterComplete(t *testing.T) {
 	ca, responder, initiator := newHybridPeers(t)
-	hm, conn := newHybridTestManager(t, ca, responder.cs)
+	hm, conn := newHybridTestManager(t, ca, responder)
 	via := ViaSender{UdpAddr: netip.MustParseAddrPort("192.0.2.2:4242")}
 	msg1, im := hybridMsg1(t, ca, initiator)
 	var h header.H
@@ -250,7 +243,7 @@ func TestHybridRepeatAfterComplete(t *testing.T) {
 // which does not exist yet and would start a handshake of our own.
 func TestHybridRepeatChecksPeer(t *testing.T) {
 	ca, responder, initiator := newHybridPeers(t)
-	hm, conn := newHybridTestManager(t, ca, responder.cs)
+	hm, conn := newHybridTestManager(t, ca, responder)
 	direct := ViaSender{UdpAddr: netip.MustParseAddrPort("192.0.2.2:4242")}
 	denied := ViaSender{UdpAddr: netip.MustParseAddrPort("198.51.100.2:4242")}
 	lan := ViaSender{UdpAddr: netip.MustParseAddrPort("172.16.0.2:4242")}
@@ -307,9 +300,9 @@ func TestHybridAnswersPattern(t *testing.T) {
 	ca, responder, _ := newHybridPeers(t)
 	via := ViaSender{UdpAddr: netip.MustParseAddrPort("192.0.2.1:4242")}
 
-	hybrid, _ := newHybridTestManager(t, ca, responder.cs)
+	hybrid, _ := newHybridTestManager(t, ca, responder)
 	assert.True(t, hybrid.answersPattern(via, header.HandshakeIXHybrid))
-	assert.True(t, hybrid.answersPattern(via, ixHybridFragmented))
+	assert.True(t, hybrid.answersPattern(via, header.HandshakeIXHybridFragmented))
 	assert.False(t, hybrid.answersPattern(via, header.HandshakeIXPSK0))
 	assert.False(t, hybrid.answersPattern(via, header.HandshakeIXPSK0Fragmented))
 
@@ -317,7 +310,7 @@ func TestHybridAnswersPattern(t *testing.T) {
 	assert.True(t, classical.answersPattern(via, header.HandshakeIXPSK0))
 	assert.True(t, classical.answersPattern(via, header.HandshakeIXPSK0Fragmented))
 	assert.False(t, classical.answersPattern(via, header.HandshakeIXHybrid))
-	assert.False(t, classical.answersPattern(via, ixHybridFragmented))
+	assert.False(t, classical.answersPattern(via, header.HandshakeIXHybridFragmented))
 
 	// A classical node drops a hybrid msg1 fragment before it reaches the table, a hybrid node a classical one.
 	p, h := hybridMsg1Fragment(t, 7)
@@ -363,7 +356,7 @@ func hybridMsg1Fragment(t *testing.T, fragID uint32) ([]byte, *header.H) {
 // handshakes.fragment is never, as any message that size does.
 func TestHybridInitiates(t *testing.T) {
 	ca, responder, _ := newHybridPeers(t)
-	hm, _ := newHybridTestManager(t, ca, responder.cs)
+	hm, _ := newHybridTestManager(t, ca, responder)
 	newAttempt := func() *HandshakeHostInfo {
 		hh := &HandshakeHostInfo{hostinfo: &HostInfo{vpnAddrs: []netip.Addr{netip.MustParseAddr("10.0.0.2")}, HandshakePacket: map[uint8][]byte{}}}
 		require.True(t, hm.buildStage0Packet(hh))
@@ -378,7 +371,7 @@ func TestHybridInitiates(t *testing.T) {
 	for _, p := range append(now, later...) {
 		var h header.H
 		require.NoError(t, h.Parse(p))
-		assert.Equal(t, ixHybridFragmented, h.Subtype)
+		assert.Equal(t, header.HandshakeIXHybridFragmented, h.Subtype)
 		assert.LessOrEqual(t, len(p), fragment.MaxPacketLen)
 	}
 
@@ -400,7 +393,7 @@ func TestHybridInitiates(t *testing.T) {
 // retry is answered on each path it comes by.
 func TestHybridRepeatFragments(t *testing.T) {
 	ca, responder, initiator := newHybridPeers(t)
-	hm, conn := newHybridTestManager(t, ca, responder.cs)
+	hm, conn := newHybridTestManager(t, ca, responder)
 	direct := ViaSender{UdpAddr: netip.MustParseAddrPort("192.0.2.2:4242")}
 	other := ViaSender{UdpAddr: netip.MustParseAddrPort("198.51.100.2:4242")}
 	msg1, im := hybridMsg1(t, ca, initiator)

@@ -4,7 +4,6 @@ package handshake
 
 import (
 	"crypto/mlkem"
-	"log/slog"
 	"net/netip"
 	"testing"
 	"time"
@@ -48,8 +47,8 @@ func hybridCertStateFor(t *testing.T, c cert.Certificate, priv []byte) *testCert
 func newHybridMachine(t *testing.T, cs *testCertState, verifier CertVerifier, initiator bool, localIndex uint32) *Machine {
 	t.Helper()
 	m, err := NewMachine(
-		nil, cert.Version2, cs.getCredential,
-		verifier, func(*slog.Logger) (uint32, error) { return localIndex, nil },
+		cert.Version2, cs.getCredential,
+		verifier, func() (uint32, error) { return localIndex, nil },
 		initiator, header.HandshakeIXHybrid,
 	)
 	require.NoError(t, err)
@@ -58,8 +57,6 @@ func newHybridMachine(t *testing.T, cs *testCertState, verifier CertVerifier, in
 
 type hybridPeers struct {
 	pool               *cert.CAPool
-	ca                 cert.Certificate
-	caKey              []byte
 	initCS, respCS     *testCertState
 	initPriv, respPriv []byte
 }
@@ -71,7 +68,7 @@ func newHybridPeers(t *testing.T) hybridPeers {
 	require.NoError(t, pool.AddCA(ca))
 	initCS, initPriv := newHybridCertState(t, ca, caKey, "initiator", "10.0.0.1/24")
 	respCS, respPriv := newHybridCertState(t, ca, caKey, "responder", "10.0.0.2/24")
-	return hybridPeers{pool: pool, ca: ca, caKey: caKey, initCS: initCS, respCS: respCS, initPriv: initPriv, respPriv: respPriv}
+	return hybridPeers{pool: pool, initCS: initCS, respCS: respCS, initPriv: initPriv, respPriv: respPriv}
 }
 
 func TestHybridIX(t *testing.T) {
@@ -100,7 +97,6 @@ func TestHybridIX(t *testing.T) {
 	require.Nil(t, out)
 	require.NotNil(t, respResult)
 
-	t.Logf("msg1 %d B, msg2 %d B, msg3 %d B", len(msg1), len(msg2), len(msg3))
 	for i, msg := range [][]byte{msg1, msg2, msg3} {
 		h := &header.H{}
 		require.NoError(t, h.Parse(msg))
@@ -133,12 +129,12 @@ func TestHybridIX_Curves(t *testing.T) {
 	p := newHybridPeers(t)
 	v := testVerifier(p.pool)
 
-	_, err := NewMachine(nil, cert.Version2, p.initCS.getCredential, v, func(*slog.Logger) (uint32, error) { return 1, nil }, true, header.HandshakeIXPSK0)
+	_, err := NewMachine(cert.Version2, p.initCS.getCredential, v, func() (uint32, error) { return 1, nil }, true, header.HandshakeIXPSK0)
 	require.ErrorIs(t, err, ErrCurveMismatch)
 
 	ca, _, caKey, _ := ct.NewTestCaCert(cert.Version2, cert.Curve_CURVE25519, time.Now().Add(-time.Hour), time.Now().Add(time.Hour), nil, nil, nil)
 	classical := newTestCertState(t, ca, caKey, "classical", []netip.Prefix{netip.MustParsePrefix("10.0.0.3/24")})
-	_, err = NewMachine(nil, cert.Version2, classical.getCredential, v, func(*slog.Logger) (uint32, error) { return 1, nil }, true, header.HandshakeIXHybrid)
+	_, err = NewMachine(cert.Version2, classical.getCredential, v, func() (uint32, error) { return 1, nil }, true, header.HandshakeIXHybrid)
 	require.ErrorIs(t, err, ErrCurveMismatch)
 }
 

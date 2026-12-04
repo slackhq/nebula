@@ -69,7 +69,7 @@ so it refuses certificates on it as it refuses any unknown curve.
   bits (NIST SP 800-57 Part 1 r5, Table 3), where SHA-256's 128 would sit below ML-DSA-65's
   category 3. `pki.blocklist` accepts both lengths.
 - The composite signature is checked against the `id-MLDSA65-Ed25519-SHA512` test vector of RFC
-  10073 Appendix E in `cert/curve_hybrid_test.go`, the Ed25519 half byte for byte.
+  10073 Appendix E in `cert/curve_ed25519_mlkem768_mldsa65_test.go`, the Ed25519 half byte for byte.
 
 | PEM banner | Holds |
 |---|---|
@@ -204,11 +204,8 @@ classical and hybrid nodes can not reach each other. A network moves to the curv
 
 ## Open items
 
-- Publish DefinedNet/noise and drop the `replace` in `go.mod`. The DH only responder `e` is on
-  the local clone's `drop-responder-ekem-key` branch (b4a892b), not yet in DefinedNet/noise.
 - DefinedNet/noise `ReadMessage` returns `ErrShortMessage` without rolling back the symmetric
-  state ([DefinedNet/noise#2](https://github.com/DefinedNet/noise/issues/2)): one spoofed short
-  packet to a pending initiator's index kills that attempt until it times out. Blocks publishing
-  the module.
+  state ([DefinedNet/noise#3](https://github.com/DefinedNet/noise/pull/3)): one spoofed short
+  packet to a pending initiator's index kills that attempt until it times out.
 - Field test against the version 3 certificate design (#1974) and the CNSA 2.0 curve,
   `P384_MLKEM1024_MLDSA87` (#2001).

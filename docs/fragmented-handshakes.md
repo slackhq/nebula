@@ -46,10 +46,10 @@ was working.
 ## Wire format
 
 Each handshake pattern has a fragmented subtype of its own, its value with 0x80 added:
-`header.HandshakeIXPSK0Fragmented` (0x80, shown as `ix_psk0_fragmented`) for classical IX, and
+`header.HandshakeIXPSK0Fragmented` (0x80, shown as `ix_psk0_fragmented`) for classical IX,
 `header.HandshakeXXPSK0Fragmented` (0x81) reserved alongside XX, and
-`header.HandshakeIXHybridFragmented` (0x83, `ix_hybrid_fragmented`) for hybrid IX, which only ever
-travels so. Every packet of a fragmented message is:
+`header.HandshakeIXHybridFragmented` (0x83, `ix_hybrid_fragmented`) for hybrid IX. Every packet of
+a fragmented message is:
 
 ```
 Nebula header (16)   Version | Type=Handshake | Subtype (fragmented) | Reserved=0 | RemoteIndex | Counter
