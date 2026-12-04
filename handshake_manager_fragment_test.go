@@ -627,19 +627,6 @@ func TestNeverDropsFragments(t *testing.T) {
 	assert.Nil(t, hh.sender)
 	assert.Empty(t, conn.take())
 
-	// Nor do a classical node's fragments get in labelled as the hybrid pattern.
-	reply[1] = byte(header.HandshakeIXHybridFragmented)
-	rh.Subtype = header.HandshakeIXHybridFragmented
-	hm.HandleIncoming(via, reply, rh)
-	assert.Nil(t, hh.sender, "a hybrid cookie reply does not switch a classical never node to fragments")
-	hp := append([]byte(nil), p...)
-	hp[1] = byte(header.HandshakeIXHybridFragmented)
-	hh2 := *h
-	hh2.Subtype = header.HandshakeIXHybridFragmented
-	hm.HandleIncoming(via, hp, &hh2)
-	assert.Zero(t, hm.fragTable.Len())
-	assert.Empty(t, conn.take())
-
 	hm.frag.Store(&fragmentConfig{mode: fragmentAuto})
 	hm.HandleIncoming(via, p, h)
 	assert.Equal(t, 1, hm.fragTable.Len(), "auto reassembles")

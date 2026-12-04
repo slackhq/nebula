@@ -127,7 +127,7 @@ func TestIsValidSubType(t *testing.T) {
 	assert.True(t, IsValidSubType(Handshake, HandshakeIXPSK0))
 	assert.True(t, IsValidSubType(Handshake, HandshakeIXPSK0Fragmented))
 	assert.True(t, IsValidSubType(Handshake, HandshakeIXHybridFragmented))
-	assert.True(t, IsValidSubType(Handshake, HandshakeIXHybrid), "named, but the handshake manager drops it unfragmented")
+	assert.True(t, IsValidSubType(Handshake, HandshakeIXHybrid))
 	// 2 was the unreleased ix_psk2_mlkem1024 and stays reserved.
 	assert.False(t, IsValidSubType(Handshake, 2))
 	assert.False(t, IsValidSubType(Handshake, HandshakeXXPSK0Fragmented), "a pattern that is not valid is not valid fragmented either")
