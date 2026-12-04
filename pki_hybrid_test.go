@@ -18,7 +18,7 @@ import (
 
 // The cert package has the hybrid curve but there is no handshake for it yet, so it has no cipher suite.
 func TestNewCipherSuite_Hybrid(t *testing.T) {
-	const want = "unsupported curve: Ed25519_MLKEM768_MLDSA65: this version of nebula supports its certificates but can not run a node on it"
+	const want = "unsupported curve: Ed25519_MLKEM768_MLDSA65"
 	for _, cipher := range []string{"aesgcm", "chachapoly"} {
 		for _, fips140Enforced := range []bool{false, true} {
 			cs, err := newCipherSuite(cert.Curve_Ed25519_MLKEM768_MLDSA65, false, cipher, fips140Enforced)
@@ -31,7 +31,7 @@ func TestNewCipherSuite_Hybrid(t *testing.T) {
 // A node can not run on the hybrid curve yet: a valid certificate and key on it are refused at startup, and on a
 // reload, which leaves the node on the certificate it had. A hybrid CA beside a classical one is no trouble.
 func TestPKI_HybridCertRefused(t *testing.T) {
-	const want = "unsupported curve: Ed25519_MLKEM768_MLDSA65: this version of nebula supports its certificates but can not run a node on it"
+	const want = "unsupported curve: Ed25519_MLKEM768_MLDSA65"
 	networks := []netip.Prefix{netip.MustParsePrefix("10.1.0.1/16")}
 
 	ca, _, caKey, caPEM := cert_test.NewTestCaCert(cert.Version2, cert.Curve_Ed25519_MLKEM768_MLDSA65, time.Time{}, time.Time{}, nil, nil, nil)

@@ -300,10 +300,6 @@ func newCipherSuite(curve cert.Curve, pkcs11backed bool, cipher string, fips140E
 			dhFunc = noiseutil.DHP256
 		}
 	default:
-		if curve.Known() {
-			// The cert package can make and verify this curve's certificates, but there is no handshake for it here.
-			return nil, fmt.Errorf("unsupported curve: %s: this version of nebula supports its certificates but can not run a node on it", curve)
-		}
 		return nil, fmt.Errorf("unsupported curve: %s", curve)
 	}
 
