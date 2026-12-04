@@ -187,6 +187,7 @@ func TestMain_configTestRejectsZeroTimers(t *testing.T) {
 
 	for stanza, want := range map[string]string{
 		"handshakes:\n  try_interval: 0s":          "handshakes.try_interval must be greater than 0",
+		"handshakes:\n  try_interval: -100ms":      "handshakes.try_interval must be greater than 0",
 		"timers:\n  connection_alive_interval: 0":  "timers.connection_alive_interval must be greater than 0",
 		"timers:\n  pending_deletion_interval: -1": "timers.pending_deletion_interval must be greater than 0",
 	} {

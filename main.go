@@ -266,6 +266,9 @@ func Main(c *config.C, configTest bool, buildVersion string, l *slog.Logger, dev
 	}
 
 	tryInterval := c.GetDuration("handshakes.try_interval", DefaultHandshakeTryInterval)
+	if tryInterval <= 0 {
+		return nil, fmt.Errorf("handshakes.try_interval must be greater than 0, got: %s", tryInterval)
+	}
 	fragmentCfg, err := fragmentConfigFrom(c, tryInterval)
 	if err != nil {
 		return nil, util.ContextualizeIfNeeded("Failed to load handshake fragment settings", err)
@@ -276,9 +279,6 @@ func Main(c *config.C, configTest bool, buildVersion string, l *slog.Logger, dev
 		triggerBuffer:  c.GetInt("handshakes.trigger_buffer", DefaultHandshakeTriggerBuffer),
 		fragment:       fragmentCfg,
 		messageMetrics: messageMetrics,
-	}
-	if handshakeConfig.tryInterval <= 0 {
-		return nil, fmt.Errorf("handshakes.try_interval must be greater than 0, got: %s", handshakeConfig.tryInterval)
 	}
 
 	handshakeManager := NewHandshakeManager(l, hostMap, lightHouse, udpConns[0], handshakeConfig)

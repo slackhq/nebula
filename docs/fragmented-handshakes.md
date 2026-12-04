@@ -27,7 +27,7 @@ Under `auto` and `always` a node reassembles fragments from others. `handshakes.
 how long repair fragments trail the data fragments; unset, it is a tenth of
 `handshakes.try_interval` (10ms by default). Both settings reload. With message metrics on
 (`stats.message_metrics`), fragment packets and cookie replies are counted in
-`messages.{tx,rx}.handshake_ixpsk0_fragmented` (and `handshake_xxpsk0_fragmented`), apart from
+`messages.{tx,rx}.handshake_ixpsk0_fragmented`, apart from
 the single-packet `handshake_ixpsk0`.
 
 A peer running an older nebula, or set to `never`, can not reassemble fragments. A message too

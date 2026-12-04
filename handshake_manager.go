@@ -1232,9 +1232,10 @@ func (hm *HandshakeManager) sendHandshakeResponse(via ViaSender, msg []byte, hos
 	// Common log fields. peerCert may be nil during intermediate
 	// multi-message flows (handshake hasn't completed yet); skip the cert
 	// block if so.
+	hsFields := m{"stage": uint64(2), "style": header.SubTypeName(header.Handshake, subtype)}
 	logFields := []any{
 		"vpnAddrs", hostinfo.vpnAddrs,
-		"handshake", m{"stage": uint64(2), "style": header.SubTypeName(header.Handshake, subtype)},
+		"handshake", hsFields,
 		"cached", cached,
 		"initiatorIndex", hostinfo.remoteIndexId,
 		"responderIndex", hostinfo.localIndexId,
@@ -1264,6 +1265,7 @@ func (hm *HandshakeManager) sendHandshakeResponse(via ViaSender, msg []byte, hos
 		now, later, err = fragmentResponse(msg, hostinfo, in.budget())
 		// Fragments, or a budget to fit them in, are only reached for a subtype with a fragmented form.
 		fragmented, _ := header.FragmentedSubtype(subtype)
+		hsFields["style"] = header.SubTypeName(header.Handshake, fragmented)
 		if errors.Is(err, errOverBudget) {
 			// The initiator resends msg1 with the cookie as soon as it has it, and that copy is answered with this
 			// response, cached.
