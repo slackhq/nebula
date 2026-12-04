@@ -973,7 +973,7 @@ func (hm *HandshakeManager) beginHandshake(via ViaSender, packet []byte, h *head
 
 	if result == nil {
 		// The pattern has another message for us to read before the tunnel can come up.
-		hm.awaitMsg3(via, hostinfo, machine, in)
+		hm.startHybridResponder(via, hostinfo, machine, in)
 		return
 	}
 	if hm.finishResponder(via, hostinfo, result, subtype, in) {

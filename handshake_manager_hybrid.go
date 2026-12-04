@@ -113,32 +113,32 @@ func (hm *HandshakeManager) alreadyAnswered(addr netip.Addr, msg1 []byte) *HostI
 	return nil
 }
 
-// awaitMsg3 keeps a responder's hybrid handshake pending after msg1, under the
-// local index the Machine put in msg2, and sends msg2.
-func (hm *HandshakeManager) awaitMsg3(via ViaSender, hostinfo *HostInfo, machine *handshake.Machine, in msg1Info) {
-	// A repeat of a msg1 we already answered, the initiator having retried before msg2 reached it, is answered with
-	// the msg2 it already has, as a classical repeat is, rather than starting a second handshake for it.
-	if existing := hm.alreadyAnswered(hostinfo.vpnAddrs[0], hostinfo.HandshakePacket[handshakePacketStage0]); existing != nil {
+// startHybridResponder answers a msg1 whose pattern goes on to a msg3: it sends msg2 and keeps the handshake pending
+// until msg3 comes. The Machine has read msg1 and built msg2 already, and hostinfo holds both.
+func (hm *HandshakeManager) startHybridResponder(via ViaSender, hostinfo *HostInfo, machine *handshake.Machine, in msg1Info) {
+	msg1, msg2 := hostinfo.HandshakePacket[handshakePacketStage0], hostinfo.HandshakePacket[handshakePacketStage2]
+
+	// An initiator repeats msg1 until msg2 reaches it. A repeat gets the msg2 the first copy got, as a classical
+	// repeat does, and the handshake just built for it is dropped.
+	if existing := hm.alreadyAnswered(hostinfo.vpnAddrs[0], msg1); existing != nil {
 		hm.answerAlreadySeen(via, existing, in)
 		return
 	}
+
+	// msg3 comes addressed to the index msg2 carries, and finds the handshake pending under it.
 	hh := &HandshakeHostInfo{
 		hostinfo:  hostinfo,
 		startTime: time.Now(),
 		machine:   machine,
 	}
-
-	// msg3 finds hh as soon as it is registered, so hold it until msg2 is on its way.
-	hh.Lock()
-	defer hh.Unlock()
 	if !hm.registerHybridResponder(hh) {
-		// The index is in msg2 already, so drop the handshake as a classical responder does; the initiator's retry
-		// gets another.
+		// The Machine picked the index at random and something else has it. msg2 can not be changed now, so the
+		// handshake is dropped, as a classical responder drops it; the initiator's next msg1 gets a new index.
 		hm.l.Error("Failed to add HostInfo due to localIndex collision",
 			"vpnAddrs", hostinfo.vpnAddrs, "from", via, "responderIndex", hostinfo.localIndexId)
 		return
 	}
-	hm.sendHandshakeResponse(via, hostinfo.HandshakePacket[handshakePacketStage2], hostinfo, false, in)
+	hm.sendHandshakeResponse(via, msg2, hostinfo, false, in)
 }
 
 // continueAsResponder reads msg3 for hh, a pending responder, and brings the
