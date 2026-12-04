@@ -87,34 +87,27 @@ func (hm *HandshakeManager) answersPattern(via ViaSender, subtype header.Message
 	return false
 }
 
-// resendPendingHybrid answers a repeat of a msg1 a pending responder already answered with its msg2 again, fresh
-// symbols on the path this copy came by, rather than starting a second handshake for it. It reports whether it did.
-// Repeats are normally recognised fragment by fragment before they are reassembled, see answerRepeat; this catches a
-// copy reassembled anyway, one whose fragments started arriving before the responder was registered.
-func (hm *HandshakeManager) resendPendingHybrid(via ViaSender, packet []byte, in msg1Info) bool {
-	var hostinfo *HostInfo
-	hm.RLock()
-	for _, hh := range hm.indexes {
-		if hh.awaitingMsg3 && bytes.Equal(hh.hostinfo.HandshakePacket[handshakePacketStage0], packet[header.Len:]) {
-			hostinfo = hh.hostinfo
-			break
-		}
-	}
-	hm.RUnlock()
-	if hostinfo == nil {
-		return false
-	}
-	hm.answerAlreadySeen(via, hostinfo, in)
-	return true
-}
-
-// completedBy returns the tunnel to addr that msg1 already made, or nil.
-func (hm *HandshakeManager) completedBy(addr netip.Addr, msg1 []byte) *HostInfo {
+// alreadyAnswered returns the responder side of a handshake with addr that this msg1 already started: the tunnel it
+// made, or a responder still waiting for msg3. It returns nil for a msg1 not seen before.
+//
+// Repeats that come as fragments are normally recognised fragment by fragment and never get this far, see
+// answerRepeat. This catches a repeat that came whole, and one reassembled anyway because its fragments started
+// arriving before the first copy was answered.
+func (hm *HandshakeManager) alreadyAnswered(addr netip.Addr, msg1 []byte) *HostInfo {
 	hm.mainHostMap.RLock()
-	defer hm.mainHostMap.RUnlock()
 	for _, hostinfo := range hm.mainHostMap.unlockedGetHostList(addr) {
 		if bytes.Equal(hostinfo.HandshakePacket[handshakePacketStage0], msg1) {
+			hm.mainHostMap.RUnlock()
 			return hostinfo
+		}
+	}
+	hm.mainHostMap.RUnlock()
+
+	hm.RLock()
+	defer hm.RUnlock()
+	for _, hh := range hm.indexes {
+		if hh.awaitingMsg3 && bytes.Equal(hh.hostinfo.HandshakePacket[handshakePacketStage0], msg1) {
+			return hh.hostinfo
 		}
 	}
 	return nil
@@ -123,9 +116,9 @@ func (hm *HandshakeManager) completedBy(addr netip.Addr, msg1 []byte) *HostInfo 
 // awaitMsg3 keeps a responder's hybrid handshake pending after msg1, under the
 // local index the Machine put in msg2, and sends msg2.
 func (hm *HandshakeManager) awaitMsg3(via ViaSender, hostinfo *HostInfo, machine *handshake.Machine, in msg1Info) {
-	// A repeat of a msg1 whose tunnel is already up, the initiator having retried before msg2 reached it, is answered
-	// with the msg2 it already has, as a classical repeat is.
-	if existing := hm.completedBy(hostinfo.vpnAddrs[0], hostinfo.HandshakePacket[handshakePacketStage0]); existing != nil {
+	// A repeat of a msg1 we already answered, the initiator having retried before msg2 reached it, is answered with
+	// the msg2 it already has, as a classical repeat is, rather than starting a second handshake for it.
+	if existing := hm.alreadyAnswered(hostinfo.vpnAddrs[0], hostinfo.HandshakePacket[handshakePacketStage0]); existing != nil {
 		hm.answerAlreadySeen(via, existing, in)
 		return
 	}
@@ -327,6 +320,9 @@ func (hm *HandshakeManager) checkHybridConfirm(c *hybridConfirm) {
 	case c.attempts >= hm.config.retries:
 		hostinfo.logger(hm.l).Info("Responder never confirmed the handshake, closing tunnel",
 			"localIndex", hostinfo.localIndexId, "remoteIndex", hostinfo.remoteIndexId)
+		// The handshake timed out after all, as one whose msg1 was never answered does.
+		hm.metricTimedOut.Inc(1)
+		hm.ecmpGateways.markDown(hostinfo.vpnAddrs[0])
 		hm.f.closeTunnel(hostinfo)
 	default:
 		if hm.l.Enabled(context.Background(), slog.LevelDebug) {

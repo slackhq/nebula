@@ -881,9 +881,6 @@ func (hm *HandshakeManager) beginHandshake(via ViaSender, packet []byte, h *head
 
 	// h may be a fragment's header, packet is always the message reassembled.
 	subtype := patternOf(h.Subtype)
-	if handshake.IsHybrid(subtype) && hm.resendPendingHybrid(via, packet, in) {
-		return
-	}
 
 	machine, err := handshake.NewMachine(
 		f.l, v, cs.GetCredential,
