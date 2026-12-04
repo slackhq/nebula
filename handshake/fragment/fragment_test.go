@@ -494,6 +494,42 @@ func TestTableLimits(t *testing.T) {
 		assert.Zero(t, tb.Len())
 		checkInvariants(t, tb)
 	})
+
+	t.Run("duplicates do not refresh ttl", func(t *testing.T) {
+		cfg := testConfig()
+		tb := NewTable[testKey, string](cfg)
+		s, err := newSender(make([]byte, 5000), testSubtype, 0, 1, 1)
+		require.NoError(t, err)
+		pkts, _, err := s.Attempt(0)
+		require.NoError(t, err)
+
+		_, h0, sym0 := parse(t, pkts[0])
+		_, h1, sym1 := parse(t, pkts[1])
+
+		_, err = tb.Add(testKey{"a", 1}, "a", now, h0, sym0)
+		require.NoError(t, err)
+
+		// Replaying the same symbol within the TTL must not slide the deadline.
+		_, err = tb.Add(testKey{"a", 1}, "a", now.Add(1500*time.Millisecond), h0, sym0)
+		require.NoError(t, err)
+		assert.Equal(t, 1000, tb.bytes)
+
+		// Past the original TTL (but within 1500ms+TTL), Expire drops the entry.
+		tb.Expire(now.Add(cfg.TTL + 500*time.Millisecond))
+		assert.Zero(t, tb.Len())
+		assert.Zero(t, tb.bytes)
+		checkInvariants(t, tb)
+
+		// Same check via Add's inline expiry without an intervening Expire call.
+		_, err = tb.Add(testKey{"a", 1}, "a", now, h0, sym0)
+		require.NoError(t, err)
+		_, err = tb.Add(testKey{"a", 1}, "a", now.Add(1500*time.Millisecond), h0, sym0)
+		require.NoError(t, err)
+		_, err = tb.Add(testKey{"a", 1}, "a", now.Add(cfg.TTL+500*time.Millisecond), h1, sym1)
+		require.NoError(t, err)
+		assert.Equal(t, 1000, tb.bytes, "stale entry restarted rather than merged")
+		checkInvariants(t, tb)
+	})
 }
 
 func FuzzParse(f *testing.F) {
@@ -647,4 +683,63 @@ func TestTableRepeat(t *testing.T) {
 		tb.Expire(now.Add(cfg.TTL + time.Millisecond))
 		assert.Len(t, tb.repeats, 1, "only the count seen within the TTL is left")
 	})
+
+	t.Run("stale counts expire on read", func(t *testing.T) {
+		cfg := testConfig()
+		tb := NewTable[testKey, string](cfg)
+		key := testKey{"a", 1}
+
+		for range k - 1 {
+			_, answer := tb.Repeat(key, now, 100, k)
+			require.False(t, answer)
+		}
+
+		// After TTL with no Expire call, the stale count resets instead of answering.
+		later := now.Add(cfg.TTL + time.Millisecond)
+		got, answer := tb.Repeat(key, later, 200, k)
+		assert.False(t, answer)
+		assert.Zero(t, got)
+
+		got, answer = tb.Repeat(key, later, 201, k)
+		assert.False(t, answer)
+		assert.Zero(t, got)
+
+		got, answer = tb.Repeat(key, later, 202, k)
+		assert.True(t, answer)
+		assert.Equal(t, 200+201+202, got, "only bytes after the reset are counted")
+		checkInvariants(t, tb)
+	})
+}
+
+func TestAssemblyReceivedCookie(t *testing.T) {
+	s, err := newSender(make([]byte, 2000), testSubtype, 0, 1, 42)
+	require.NoError(t, err)
+
+	plain, _, err := s.Attempt(0)
+	require.NoError(t, err)
+	require.Len(t, plain, 2)
+
+	s.SetCookie(Cookie{1, 2, 3})
+	withCookie, _, err := s.Attempt(0)
+	require.NoError(t, err)
+	require.Len(t, withCookie, 2)
+
+	_, h0, sym0 := parse(t, plain[0])
+	_, h1, sym1 := parse(t, withCookie[1])
+	require.False(t, h0.HasCookie())
+	require.True(t, h1.HasCookie())
+
+	a, err := NewAssembly(h0)
+	require.NoError(t, err)
+
+	ready, err := a.Add(h0, sym0)
+	require.NoError(t, err)
+	require.False(t, ready)
+	assert.Equal(t, len(plain[0]), a.Received())
+
+	ready, err = a.Add(h1, sym1)
+	require.NoError(t, err)
+	require.True(t, ready)
+	assert.Equal(t, len(plain[0])+len(withCookie[1]), a.Received())
+	assert.Equal(t, (header.Len+HeaderLen+len(sym0))+(header.Len+HeaderLen+CookieLen+len(sym1)), a.Received())
 }
