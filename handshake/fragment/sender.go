@@ -90,6 +90,12 @@ func (s *Sender) SetCookie(c Cookie) {
 // symbols. now should be sent immediately and later after the repair delay, so
 // a tail drop at the end of the first burst does not also take the repair.
 func (s *Sender) Attempt(repair int) (now, later [][]byte, err error) {
+	return s.AttemptWithCookie(repair, s.cookie)
+}
+
+// AttemptWithCookie is like Attempt, attaching cookie to every packet of the
+// attempt when non-nil (or none when nil), instead of the Sender's cookie.
+func (s *Sender) AttemptWithCookie(repair int, cookie *Cookie) (now, later [][]byte, err error) {
 	if repair < 0 {
 		return nil, nil, errors.New("negative repair count")
 	}
@@ -97,10 +103,13 @@ func (s *Sender) Attempt(repair int) (now, later [][]byte, err error) {
 	now = make([][]byte, 0, k)
 	later = make([][]byte, 0, repair)
 	// One allocation backs every packet of the attempt.
-	pktCap := header.Len + HeaderLen + CookieLen + s.enc.Layout().SymbolSize
+	pktCap := header.Len + HeaderLen + s.enc.Layout().SymbolSize
+	if cookie != nil {
+		pktCap += CookieLen
+	}
 	buf := make([]byte, (k+repair)*pktCap)
 	for i := range k + repair {
-		p, err := s.packet(buf[i*pktCap:i*pktCap:(i+1)*pktCap], s.next)
+		p, err := s.packet(buf[i*pktCap:i*pktCap:(i+1)*pktCap], s.next, cookie)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -116,7 +125,7 @@ func (s *Sender) Attempt(repair int) (now, later [][]byte, err error) {
 
 // packet builds the packet for the symbol at index in the capacity of p, which
 // must have room for it.
-func (s *Sender) packet(p []byte, index int) ([]byte, error) {
+func (s *Sender) packet(p []byte, index int, cookie *Cookie) ([]byte, error) {
 	l := s.enc.Layout()
 	p = header.Encode(p[:header.Len], header.Version, header.Handshake, s.subtype, s.remoteIndex, s.counter)
 	h := Header{
@@ -124,9 +133,9 @@ func (s *Sender) packet(p []byte, index int) ([]byte, error) {
 		MsgLen: uint16(l.MsgLen),
 		Index:  uint8(index),
 	}
-	if s.cookie != nil {
+	if cookie != nil {
 		h.Flags |= FlagCookie
-		h.Cookie = *s.cookie
+		h.Cookie = *cookie
 	}
 	p = h.Encode(p)
 	return s.enc.Symbol(p, index)

@@ -233,6 +233,23 @@ func TestSender(t *testing.T) {
 		assert.Equal(t, Cookie{1, 2, 3}, h.Cookie)
 	}
 
+	// AttemptWithCookie overrides the sender's cookie for that attempt only.
+	override := Cookie{9, 8, 7}
+	pkts, _, err = full.AttemptWithCookie(1, &override)
+	require.NoError(t, err)
+	for _, p := range pkts {
+		assert.Len(t, p, MaxPacketLen)
+		_, h, _ := parse(t, p)
+		assert.True(t, h.HasCookie())
+		assert.Equal(t, override, h.Cookie)
+	}
+	pkts, _, err = full.AttemptWithCookie(1, nil)
+	require.NoError(t, err)
+	for _, p := range pkts {
+		_, h, _ := parse(t, p)
+		assert.False(t, h.HasCookie())
+	}
+
 	// Indexes wrap once the space is used up.
 	for range 19 {
 		_, _, err = s.Attempt(3)

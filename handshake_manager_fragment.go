@@ -250,12 +250,13 @@ func (hm *HandshakeManager) useFragments(hh *HandshakeHostInfo, msg []byte) erro
 }
 
 // stage0Packets returns the packets of one attempt at the initiator's msg1: the single packet, or a fresh set of
-// fragments, now immediately and later after the repair delay.
-func (hh *HandshakeHostInfo) stage0Packets() (now, later [][]byte, err error) {
+// fragments, now immediately and later after the repair delay. When cookie is non-nil and msg1 travels as fragments,
+// cookie is attached to every fragment of this attempt.
+func (hh *HandshakeHostInfo) stage0Packets(cookie *fragment.Cookie) (now, later [][]byte, err error) {
 	if hh.sender == nil {
 		return [][]byte{hh.hostinfo.HandshakePacket[handshakePacketStage0]}, nil, nil
 	}
-	return hh.sender.Attempt(fragment.DefaultRepair(hh.sender.Layout().K))
+	return hh.sender.AttemptWithCookie(fragment.DefaultRepair(hh.sender.Layout().K), cookie)
 }
 
 // relayEstablished sends the pending handshake with target through a relay that just came up, rather than leaving it
@@ -272,7 +273,7 @@ func (hm *HandshakeManager) relayEstablished(target, relayAddr netip.Addr, send 
 	if hm.queryVpnIp(target) != hh || !hh.ready {
 		return
 	}
-	now, later, err := hh.stage0Packets()
+	now, later, err := hh.stage0Packets(nil)
 	if err != nil {
 		return
 	}
@@ -550,10 +551,15 @@ func newFragCookies(now time.Time) *fragCookies {
 }
 
 func (c *fragCookies) rotate(now time.Time) {
-	if now.Sub(c.rotatedAt) < fragCookieRotate {
+	elapsed := now.Sub(c.rotatedAt)
+	if elapsed < fragCookieRotate {
 		return
 	}
-	c.secrets[1] = c.secrets[0]
+	if elapsed >= 2*fragCookieRotate {
+		_, _ = rand.Read(c.secrets[1][:])
+	} else {
+		c.secrets[1] = c.secrets[0]
+	}
 	_, _ = rand.Read(c.secrets[0][:])
 	c.rotatedAt = now
 }
@@ -620,13 +626,43 @@ func (hm *HandshakeManager) sendCookie(via ViaSender, subtype header.MessageSubT
 	}
 }
 
-// handleCookie attaches a responder's cookie to the attempt it names, switching msg1 to fragments if it was a single
-// packet, since only a fragment carries a cookie. When the reply came from an address the last attempt was sent to, or
-// through a relay, it resends right away, at most once per retry interval, rather than waiting for the next attempt.
-// A reply from anywhere else only sets the cookie: anyone who knows the attempt's index can forge one, and an immediate
-// resend to its source would aim the whole msg1 at whatever address it claims.
+// cookiePath identifies a path (a direct remote address, or a relay channel) for per-path cookie tracking.
+type cookiePath struct {
+	addr  netip.AddrPort
+	relay uint32
+}
+
+// cookieState holds the latest cookie received on a path and the time of the last immediate resend on that path.
+type cookieState struct {
+	cookie   fragment.Cookie
+	resendAt time.Time
+}
+
+func cookiePathFor(via ViaSender) cookiePath {
+	if via.IsRelayed {
+		return cookiePath{relay: via.relay.LocalIndex}
+	}
+	return cookiePath{addr: via.UdpAddr}
+}
+
+func (hh *HandshakeHostInfo) cookieFor(path cookiePath) *fragment.Cookie {
+	if cs, ok := hh.cookies[path]; ok {
+		return &cs.cookie
+	}
+	return nil
+}
+
+// handleCookie attaches a responder's cookie to the path it arrived on for the attempt it names, switching msg1 to
+// fragments if it was a single packet, since only a fragment carries a cookie. Only replies from an address the last
+// attempt was sent to, or through a relay, are accepted: anyone who knows the attempt's index can forge a reply, so an
+// off-path reply must neither switch an unfragmented handshake to fragments nor overwrite a valid cookie, nor trigger a
+// resend. Accepted replies resend right away to the path they arrived on, at most once per retry interval per path,
+// rather than waiting for the next attempt.
 func (hm *HandshakeManager) handleCookie(via ViaSender, packet []byte, h *header.H) {
 	if len(packet) != fragCookieReplyLen {
+		return
+	}
+	if via.IsRelayed && via.relay == nil {
 		return
 	}
 	hh := hm.queryIndex(h.RemoteIndex)
@@ -638,6 +674,9 @@ func (hm *HandshakeManager) handleCookie(via ViaSender, packet []byte, h *header
 	if hm.queryIndex(hh.hostinfo.localIndexId) != hh || !hh.ready {
 		return
 	}
+	if !via.IsRelayed && !slices.Contains(hh.lastRemotes, via.UdpAddr) {
+		return
+	}
 	if hh.sender == nil {
 		if err := hm.useFragments(hh, hh.hostinfo.HandshakePacket[handshakePacketStage0]); err != nil {
 			hm.l.Debug("Failed to fragment handshake for a cookie", "to", via, "error", err)
@@ -646,17 +685,22 @@ func (hm *HandshakeManager) handleCookie(via ViaSender, packet []byte, h *header
 	}
 	var c fragment.Cookie
 	copy(c[:], packet[header.Len:])
-	hh.sender.SetCookie(c)
+	path := cookiePathFor(via)
+	if hh.cookies == nil {
+		hh.cookies = make(map[cookiePath]cookieState)
+	}
+	cs := hh.cookies[path]
+	cs.cookie = c
 
-	if !via.IsRelayed && !slices.Contains(hh.lastRemotes, via.UdpAddr) {
-		return
-	}
 	now := time.Now()
-	if now.Sub(hh.cookieResendAt) < hm.config.tryInterval {
+	if now.Sub(cs.resendAt) < hm.config.tryInterval {
+		hh.cookies[path] = cs
 		return
 	}
-	hh.cookieResendAt = now
-	pkts, later, err := hh.stage0Packets()
+	cs.resendAt = now
+	hh.cookies[path] = cs
+
+	pkts, later, err := hh.stage0Packets(&c)
 	if err != nil {
 		return
 	}
