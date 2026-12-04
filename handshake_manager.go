@@ -11,6 +11,7 @@ import (
 	"net/netip"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/rcrowley/go-metrics"
@@ -66,18 +67,19 @@ type HandshakeManager struct {
 	// attempts numbers the outbound handshake attempts, see outboundRetry.
 	attempts uint64
 
-	mainHostMap               *HostMap
-	lightHouse                *LightHouse
-	outside                   udp.Conn
-	config                    HandshakeConfig
-	OutboundHandshakeTimer    *LockingTimerWheel[outboundRetry]
-	messageMetrics            *MessageMetrics
-	metricInitiated           metrics.Counter
-	metricTimedOut            metrics.Counter
-	metricRejectedBlocklisted metrics.Counter
-	ecmpGateways              *ecmpGateways
-	f                         *Interface
-	l                         *slog.Logger
+	mainHostMap                   *HostMap
+	lightHouse                    *LightHouse
+	outside                       udp.Conn
+	config                        HandshakeConfig
+	OutboundHandshakeTimer        *LockingTimerWheel[outboundRetry]
+	messageMetrics                *MessageMetrics
+	metricInitiated               metrics.Counter
+	metricTimedOut                metrics.Counter
+	metricPendingResponderExpired metrics.Counter
+	metricRejectedBlocklisted     metrics.Counter
+	ecmpGateways                  *ecmpGateways
+	f                             *Interface
+	l                             *slog.Logger
 
 	// can be used to trigger outbound handshake for the given vpnIp
 	trigger chan netip.Addr
@@ -124,6 +126,23 @@ type HandshakeHostInfo struct {
 	outbound *outboundMessage // Last message an initiator built, resent on each retry
 
 	fragPeerState
+	// expiresAt is the unix-nano deadline after which a pending responder is expired by
+	// expirePendingResponders. Updated atomically when answerAlreadySeen resends msg2.
+	expiresAt atomic.Int64
+}
+
+// extendExpiry moves hh's pending-responder expiry deadline forward to at least deadline.
+func (hh *HandshakeHostInfo) extendExpiry(deadline time.Time) {
+	target := deadline.UnixNano()
+	for {
+		cur := hh.expiresAt.Load()
+		if target <= cur {
+			return
+		}
+		if hh.expiresAt.CompareAndSwap(cur, target) {
+			return
+		}
+	}
 }
 
 // phase derives the handshake's current lifecycle phase from its underlying fields
@@ -244,22 +263,23 @@ func (g *ecmpGateways) markUp(addrs ...netip.Addr) {
 
 func NewHandshakeManager(l *slog.Logger, mainHostMap *HostMap, lightHouse *LightHouse, outside udp.Conn, config HandshakeConfig) *HandshakeManager {
 	hm := &HandshakeManager{
-		vpnIps:                    map[netip.Addr]*HandshakeHostInfo{},
-		indexes:                   map[uint32]*HandshakeHostInfo{},
-		pendingRespondersByRemote: map[uint32][]*HandshakeHostInfo{},
-		pendingRespondersByMsg1:   map[[32]byte]*HandshakeHostInfo{},
-		mainHostMap:               mainHostMap,
-		lightHouse:                lightHouse,
-		outside:                   outside,
-		config:                    config,
-		trigger:                   make(chan netip.Addr, config.triggerBuffer),
-		OutboundHandshakeTimer:    NewLockingTimerWheel[outboundRetry](config.tryInterval, hsTimeout(config.retries, config.tryInterval)),
-		messageMetrics:            config.messageMetrics,
-		metricInitiated:           metrics.GetOrRegisterCounter("handshake_manager.initiated", nil),
-		metricTimedOut:            metrics.GetOrRegisterCounter("handshake_manager.timed_out", nil),
-		metricRejectedBlocklisted: metrics.GetOrRegisterCounter("handshake_manager.rejected.blocklisted", nil),
-		ecmpGateways:              newECMPGateways(),
-		l:                         l,
+		vpnIps:                        map[netip.Addr]*HandshakeHostInfo{},
+		indexes:                       map[uint32]*HandshakeHostInfo{},
+		pendingRespondersByRemote:     map[uint32][]*HandshakeHostInfo{},
+		pendingRespondersByMsg1:       map[[32]byte]*HandshakeHostInfo{},
+		mainHostMap:                   mainHostMap,
+		lightHouse:                    lightHouse,
+		outside:                       outside,
+		config:                        config,
+		trigger:                       make(chan netip.Addr, config.triggerBuffer),
+		OutboundHandshakeTimer:        NewLockingTimerWheel[outboundRetry](config.tryInterval, hsTimeout(config.retries, config.tryInterval)),
+		messageMetrics:                config.messageMetrics,
+		metricInitiated:               metrics.GetOrRegisterCounter("handshake_manager.initiated", nil),
+		metricTimedOut:                metrics.GetOrRegisterCounter("handshake_manager.timed_out", nil),
+		metricPendingResponderExpired: metrics.GetOrRegisterCounter("handshake_manager.pending_responder.expired", nil),
+		metricRejectedBlocklisted:     metrics.GetOrRegisterCounter("handshake_manager.rejected.blocklisted", nil),
+		ecmpGateways:                  newECMPGateways(),
+		l:                             l,
 	}
 	hm.initFragmentTransport(config.fragment)
 	hm.curveLimiter, _ = ratelimit.New(1, time.Second)
@@ -1038,6 +1058,20 @@ func (hm *HandshakeManager) buildInitialPacket(hh *HandshakeHostInfo) bool {
 
 // beginHandshake handles an incoming msg1 by creating a responder Machine and processing the first message.
 func (hm *HandshakeManager) beginHandshake(via ViaSender, packet []byte, h *header.H, in inboundInfo) {
+	var msg1Raw []byte
+	var msg1Digest [32]byte
+	if len(packet) >= header.Len {
+		msg1Raw = packet[header.Len:]
+		msg1Digest = sha256.Sum256(msg1Raw)
+
+		// Fast-path: if this msg1 already has a pending responder waiting for msg3, resend its
+		// cached msg2 before running handshake crypto (e.g., ML-DSA verify / ML-KEM encaps).
+		if existing, ok := hm.alreadyAnsweredPending(msg1Digest); ok {
+			hm.answerAlreadySeen(via, existing, in)
+			return
+		}
+	}
+
 	f := hm.f
 	cs := f.pki.getCertState()
 
@@ -1081,9 +1115,6 @@ func (hm *HandshakeManager) beginHandshake(via ViaSender, packet []byte, h *head
 	if !ok {
 		return
 	}
-
-	msg1Raw := packet[header.Len:]
-	msg1Digest := sha256.Sum256(msg1Raw)
 
 	// An initiator repeats msg1 until msg2 arrives; answer repeats with the original msg2.
 	if existing, ok := hm.alreadyAnswered(vpnAddrs[0], msg1Raw, msg1Digest); ok {
@@ -1133,11 +1164,13 @@ func (hm *HandshakeManager) beginHandshake(via ViaSender, packet []byte, h *head
 	if result == nil {
 		// Multi-message pattern: hostinfo.handshakePackets holds msg1 and msg2 while pending
 		// and is cleared when msg3 completes the tunnel, leaving only the 32-byte msg1Digest.
+		now := time.Now()
 		hh := &HandshakeHostInfo{
 			hostinfo:  hostinfo,
 			machine:   machine,
-			startTime: time.Now(),
+			startTime: now,
 		}
+		hh.expiresAt.Store(now.Add(hsTimeout(hm.config.retries, hm.config.tryInterval)).UnixNano())
 		if existing, err := hm.registerPendingResponder(hh); err != nil {
 			if errors.Is(err, ErrAlreadySeen) {
 				hm.answerAlreadySeen(via, existing, in)
@@ -1166,6 +1199,7 @@ func (hm *HandshakeManager) beginHandshake(via ViaSender, packet []byte, h *head
 // avoids racing against concurrent completion mutating a pending hostinfo.ConnectionState.
 type answeredResponder struct {
 	hostinfo *HostInfo
+	hh       *HandshakeHostInfo
 	msg2     []byte
 	pending  bool
 }
@@ -1286,6 +1320,7 @@ func (hm *HandshakeManager) registerPendingResponder(hh *HandshakeHostInfo) (ans
 		if pending, ok := hm.pendingRespondersByMsg1[digest]; ok {
 			return answeredResponder{
 				hostinfo: pending.hostinfo,
+				hh:       pending,
 				msg2:     pending.hostinfo.cachedMsg2(),
 				pending:  true,
 			}, ErrAlreadySeen
@@ -1297,6 +1332,14 @@ func (hm *HandshakeManager) registerPendingResponder(hh *HandshakeHostInfo) (ans
 	}
 	if existing, found := hm.indexes[hostinfo.localIndexId]; found {
 		return answeredResponder{hostinfo: existing.hostinfo}, ErrLocalIndexCollision
+	}
+
+	if hh.expiresAt.Load() == 0 {
+		base := hh.startTime
+		if base.IsZero() {
+			base = time.Now()
+		}
+		hh.expiresAt.Store(base.Add(hsTimeout(hm.config.retries, hm.config.tryInterval)).UnixNano())
 	}
 
 	hm.indexes[hostinfo.localIndexId] = hh
@@ -1447,12 +1490,6 @@ func (hm *HandshakeManager) continueAsInitiator(via ViaSender, hh *HandshakeHost
 	}
 
 	machine := hh.machine
-	if machine == nil {
-		f.l.Error("No handshake machine available for continuation",
-			"vpnAddrs", hostinfo.vpnAddrs, "from", via)
-		hm.DeleteHostInfo(hostinfo)
-		return
-	}
 
 	if hh.phase() == phaseConfirming {
 		// Machine is already complete; ignore late copies of earlier messages.
@@ -1697,19 +1734,21 @@ func (hm *HandshakeManager) validatePeerCert(via ViaSender, remoteCert *cert.Cac
 // becomes a cookie reply, and the initiator's fragmented retry with the cookie
 // gets the response.
 func (hm *HandshakeManager) sendHandshakeResponse(via ViaSender, msg []byte, hostinfo *HostInfo, cached, pending bool, in inboundInfo) {
-	if msg == nil {
+	if len(msg) < header.Len {
 		return
 	}
 
 	f := hm.f
-	subtype := header.MessageSubType(msg[1])
+	var h header.H
+	_ = h.Parse(msg)
+	subtype := h.Subtype
 
 	// Common log fields. A pending responder has not completed yet and its
 	// ConnectionState may be written concurrently by continueAsResponder, so only
 	// read ConnectionState once the tunnel is live (!pending).
 	logFields := []any{
 		"vpnAddrs", hostinfo.vpnAddrs,
-		"handshake", m{"stage": uint64(2), "style": header.SubTypeName(header.Handshake, subtype)},
+		"handshake", m{"stage": h.MessageCounter, "style": header.SubTypeName(header.Handshake, subtype)},
 		"cached", cached,
 		"initiatorIndex", hostinfo.remoteIndexId,
 		"responderIndex", hostinfo.localIndexId,
@@ -1773,6 +1812,9 @@ func (hm *HandshakeManager) answerAlreadySeen(via ViaSender, ans answeredRespond
 	// ephemeral keys; a freshly-built one would have different keys and break
 	// the tunnel even though both sides "completed" the handshake.
 	if ans.msg2 != nil {
+		if ans.pending && ans.hh != nil {
+			ans.hh.extendExpiry(time.Now().Add(hsTimeout(hm.config.retries, hm.config.tryInterval)))
+		}
 		hm.sendHandshakeResponse(via, ans.msg2, existing, true, ans.pending, in)
 	}
 }
@@ -1886,6 +1928,23 @@ func (hm *HandshakeManager) answersPattern(via ViaSender, subtype header.Message
 	return false
 }
 
+// alreadyAnsweredPending returns the pending responder that already answered a msg1 with digest,
+// matched in O(1) via pendingRespondersByMsg1.
+func (hm *HandshakeManager) alreadyAnsweredPending(digest [32]byte) (answeredResponder, bool) {
+	hm.RLock()
+	hh := hm.pendingRespondersByMsg1[digest]
+	hm.RUnlock()
+	if hh == nil {
+		return answeredResponder{}, false
+	}
+	return answeredResponder{
+		hostinfo: hh.hostinfo,
+		hh:       hh,
+		msg2:     hh.hostinfo.cachedMsg2(),
+		pending:  true,
+	}, true
+}
+
 // alreadyAnswered returns the responder that already answered msg1 (either a live tunnel in
 // mainHostMap or a pending responder in hm), matched in O(1) via msg1Digest.
 func (hm *HandshakeManager) alreadyAnswered(addr netip.Addr, msg1 []byte, digest [32]byte) (answeredResponder, bool) {
@@ -1902,17 +1961,7 @@ func (hm *HandshakeManager) alreadyAnswered(addr netip.Addr, msg1 []byte, digest
 	}
 	hm.mainHostMap.RUnlock()
 
-	hm.RLock()
-	hh := hm.pendingRespondersByMsg1[digest]
-	hm.RUnlock()
-	if hh != nil {
-		return answeredResponder{
-			hostinfo: hh.hostinfo,
-			msg2:     hh.hostinfo.cachedMsg2(),
-			pending:  true,
-		}, true
-	}
-	return answeredResponder{}, false
+	return hm.alreadyAnsweredPending(digest)
 }
 
 // expirePendingResponders drops pending responders that never received their follow-up message.
@@ -1922,9 +1971,18 @@ func (hm *HandshakeManager) expirePendingResponders(now time.Time) {
 	if len(hm.pendingRespondersByMsg1) == 0 {
 		return
 	}
-	timeout := hsTimeout(hm.config.retries, hm.config.tryInterval)
+	nowNano := now.UnixNano()
 	for _, hh := range hm.pendingRespondersByMsg1 {
-		if now.After(hh.startTime.Add(timeout)) {
+		if nowNano > hh.expiresAt.Load() {
+			if hm.l.Enabled(context.Background(), slog.LevelDebug) {
+				hm.l.Debug("Pending responder handshake expired",
+					"vpnAddrs", hh.hostinfo.vpnAddrs,
+					"initiatorIndex", hh.hostinfo.remoteIndexId,
+					"responderIndex", hh.hostinfo.localIndexId,
+					"durationNs", now.Sub(hh.startTime).Nanoseconds(),
+				)
+			}
+			hm.metricPendingResponderExpired.Inc(1)
 			hm.unlockedDeleteHostInfo(hh.hostinfo)
 		}
 	}

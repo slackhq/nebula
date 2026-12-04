@@ -23,7 +23,8 @@ messages are always several packets long, and works the same for classical ones.
 - `never`: every message goes as one packet however big, and fragments from others are dropped
   unread: the node has no fragment support, as before this change. A node whose certificate is on
   a curve with a handshake message bigger than any packet nebula reads refuses to start with
-  `never`, and refuses a reload that sets it.
+  `never`, and refuses a reload that sets it. A hybrid node set to `never` can only handshake with
+  other `never` nodes, since an `auto` peer fragments msg1/msg2 and `never` drops fragments.
 
 Under `auto` and `always` a node reassembles fragments from others. `handshakes.repair_delay` is
 how long repair fragments trail the data fragments; unset, it is a tenth of

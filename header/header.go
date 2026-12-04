@@ -69,6 +69,8 @@ const (
 	HandshakeXXPSK0   MessageSubType = 1
 	HandshakeIXHybrid MessageSubType = 3
 
+	// HandshakeIXPSK0Fragmented, HandshakeXXPSK0Fragmented, and HandshakeIXHybridFragmented are the subtypes of those
+	// patterns' messages when they travel as fragments, see handshake/fragment.
 	HandshakeIXPSK0Fragmented   MessageSubType = 0x80
 	HandshakeXXPSK0Fragmented   MessageSubType = 0x81
 	HandshakeIXHybridFragmented MessageSubType = 0x83

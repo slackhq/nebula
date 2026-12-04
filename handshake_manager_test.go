@@ -931,3 +931,79 @@ func TestConcurrentMsg1RepeatAndMsg3CompletionRace(t *testing.T) {
 		assert.Empty(t, hm.pendingRespondersByRemote)
 	}
 }
+
+// TestPendingResponderExpiryExtendedOnResendAndMetric verifies that resending msg2 via
+// answerAlreadySeen extends a pending responder's expiry deadline, and that expiring a
+// pending responder increments handshake_manager.pending_responder.expired.
+func TestPendingResponderExpiryExtendedOnResendAndMetric(t *testing.T) {
+	hm, conn, hh, msg1, msg2, _ := newPendingResponderFixture(t)
+	via := ViaSender{UdpAddr: netip.MustParseAddrPort("192.0.2.1:4242")}
+
+	var h1 header.H
+	require.NoError(t, h1.Parse(msg1))
+
+	expiredCounter := metrics.GetOrRegisterCounter("handshake_manager.pending_responder.expired", nil)
+	beforeExpired := expiredCounter.Count()
+
+	// Pull the pending responder's deadline closer to now to simulate elapsed time
+	// before the initiator's msg1 repeat arrives.
+	timeout := hsTimeout(hm.config.retries, hm.config.tryInterval)
+	oldDeadline := time.Now().Add(timeout / 4)
+	hh.expiresAt.Store(oldDeadline.UnixNano())
+
+	// Receiving a duplicate msg1 triggers answerAlreadySeen -> resend msg2 -> extendExpiry.
+	hm.HandleIncoming(via, msg1, &h1)
+	sent := conn.take()
+	require.Len(t, sent, 1)
+	assert.Equal(t, msg2, sent[0])
+
+	newDeadlineNano := hh.expiresAt.Load()
+	assert.Greater(t, newDeadlineNano, oldDeadline.UnixNano(), "resending msg2 must push pending responder expiry forward")
+
+	// Advancing just past the old deadline must NOT expire the responder.
+	hm.expirePendingResponders(oldDeadline.Add(time.Millisecond))
+	assert.Same(t, hh, hm.queryIndex(hh.hostinfo.localIndexId))
+	assert.Equal(t, beforeExpired, expiredCounter.Count())
+
+	// Advancing past the extended deadline expires the responder and increments the metric.
+	hm.expirePendingResponders(time.Unix(0, newDeadlineNano).Add(time.Millisecond))
+	assert.Nil(t, hm.queryIndex(hh.hostinfo.localIndexId))
+	assert.Empty(t, hm.pendingRespondersByMsg1)
+	assert.Empty(t, hm.pendingRespondersByRemote)
+	assert.Equal(t, beforeExpired+1, expiredCounter.Count())
+}
+
+// TestUnfragmentedRepeatFastPathSkipsCrypto verifies that a repeated unfragmented msg1
+// hits the pendingRespondersByMsg1 fast-path before machine.ProcessPacket / cert verification
+// and resends cached msg2 without creating a new responder.
+func TestUnfragmentedRepeatFastPathSkipsCrypto(t *testing.T) {
+	hm, conn, hh, msg1, msg2, _ := newPendingResponderFixture(t)
+	via := ViaSender{UdpAddr: netip.MustParseAddrPort("192.0.2.1:4242")}
+
+	// Simulate handshakes.fragment: never where msg1 repeats arrive unfragmented.
+	neverCfg := fragmentConfig{mode: fragmentNever}
+	hm.frag.Store(&neverCfg)
+
+	// Replace the CA pool with an empty one: if beginHandshake ran machine.ProcessPacket,
+	// cert verification would fail and no msg2 would be sent.
+	hm.f.pki.caPool.Store(cert.NewCAPool())
+
+	var h1 header.H
+	require.NoError(t, h1.Parse(msg1))
+
+	hm.HandleIncoming(via, msg1, &h1)
+	sent := conn.take()
+	require.Len(t, sent, 1, "fast-path must resend cached msg2 without running ProcessPacket/cert verify")
+	assert.Equal(t, msg2, sent[0])
+	assert.Len(t, hm.indexes, 1)
+	assert.Same(t, hh, hm.queryIndex(hh.hostinfo.localIndexId))
+
+	// A different msg1 misses the fast-path, hits ProcessPacket with the empty CA pool, and is dropped.
+	otherMsg1 := append([]byte(nil), msg1...)
+	otherMsg1[len(otherMsg1)-1] ^= 0xff
+	var hOther header.H
+	require.NoError(t, hOther.Parse(otherMsg1))
+	hm.HandleIncoming(via, otherMsg1, &hOther)
+	assert.Empty(t, conn.take())
+	assert.Len(t, hm.indexes, 1)
+}

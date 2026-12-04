@@ -551,27 +551,24 @@ func (hm *HandshakeManager) answeredMsg1(fh fragment.Header, sym []byte) (answer
 	hm.RLock()
 	candidates := hm.pendingRespondersByRemote[fh.FragID]
 	if len(candidates) == 1 {
-		hi := candidates[0].hostinfo
+		c0 := candidates[0]
 		hm.RUnlock()
-		if pkts := hi.handshakePackets.Load(); pkts != nil && pkts.msg2 != nil &&
+		if pkts := c0.hostinfo.handshakePackets.Load(); pkts != nil && pkts.msg2 != nil &&
 			fragment.Matches(pkts.msg1, fh, sym) {
-			return answeredResponder{hostinfo: hi, msg2: pkts.msg2, pending: true}, true
+			return answeredResponder{hostinfo: c0.hostinfo, hh: c0, msg2: pkts.msg2, pending: true}, true
 		}
 		return answeredResponder{}, false
 	}
-	var copied []*HostInfo
+	var copied []*HandshakeHostInfo
 	if len(candidates) > 1 {
-		copied = make([]*HostInfo, len(candidates))
-		for i, hh := range candidates {
-			copied[i] = hh.hostinfo
-		}
+		copied = slices.Clone(candidates)
 	}
 	hm.RUnlock()
 
-	for _, hi := range copied {
-		if pkts := hi.handshakePackets.Load(); pkts != nil && pkts.msg2 != nil &&
+	for _, hh := range copied {
+		if pkts := hh.hostinfo.handshakePackets.Load(); pkts != nil && pkts.msg2 != nil &&
 			fragment.Matches(pkts.msg1, fh, sym) {
-			return answeredResponder{hostinfo: hi, msg2: pkts.msg2, pending: true}, true
+			return answeredResponder{hostinfo: hh.hostinfo, hh: hh, msg2: pkts.msg2, pending: true}, true
 		}
 	}
 	return answeredResponder{}, false
