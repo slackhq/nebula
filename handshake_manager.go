@@ -427,10 +427,12 @@ func (hm *HandshakeManager) handleOutbound(vpnIp netip.Addr, attempt uint64, lig
 
 	// Send the handshake to all known ips, stage 2 takes care of assigning the hostinfo.remote based on the first to reply
 	var sentTo []netip.AddrPort
+	var repairTargets []func([]byte) error
 	hostinfo.remotes.ForEach(hm.mainHostMap.GetPreferredRanges(), func(addr netip.AddrPort, _ bool) {
-		err := hm.sendFragmented(now, later, func(p []byte) error {
+		send := func(p []byte) error {
 			return hm.outside.WriteTo(p, addr)
-		}, repairOwner{hostinfo: hh.hostinfo, pendingOnly: true})
+		}
+		err := hm.sendPackets(now, send)
 		if err != nil {
 			// These repeat every attempt, so match the success log below and only shout when the remotes changed
 			level := slog.LevelDebug
@@ -447,6 +449,9 @@ func (hm *HandshakeManager) handleOutbound(vpnIp netip.Addr, attempt uint64, lig
 
 		} else {
 			sentTo = append(sentTo, addr)
+		}
+		if len(later) > 0 {
+			repairTargets = append(repairTargets, send)
 		}
 	})
 
@@ -466,7 +471,11 @@ func (hm *HandshakeManager) handleOutbound(vpnIp netip.Addr, attempt uint64, lig
 		)
 	}
 
-	hm.f.relayManager.StartRelays(hm.f, vpnIp, hh, now, later)
+	relaySends := hm.f.relayManager.StartRelays(hm.f, vpnIp, hh, now)
+	if len(later) > 0 {
+		repairTargets = append(repairTargets, relaySends...)
+		hm.scheduleRepair(later, repairOwner{hostinfo: hh.hostinfo, pendingOnly: true}, repairTargets...)
+	}
 
 	// If a lighthouse triggered this attempt then we are still in the timer wheel and do not need to re-add
 	if !lighthouseTriggered {

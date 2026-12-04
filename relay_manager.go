@@ -57,15 +57,17 @@ func (rm *relayManager) GetUseRelays() bool {
 
 // StartRelays drives the relay-establishment side of an outbound handshake attempt.
 // For each candidate relay it either kicks off a handshake to the relay, sends a CreateRelayRequest, retransmits
-// one that may have been lost, or, once the relay is Established, forwards the in-progress
-// stage 0 handshake packets for vpnIp through it: now immediately and later after the
-// handshake repair delay.
-func (rm *relayManager) StartRelays(f *Interface, vpnIp netip.Addr, hh *HandshakeHostInfo, now, later [][]byte) {
+// one that may have been lost, or, once the relay is Established, forwards the immediate stage 0 handshake packets
+// (now) for vpnIp through it and returns a send function for each such relay so the caller can coalesce any delayed
+// repair fragments onto a single timer.
+func (rm *relayManager) StartRelays(f *Interface, vpnIp netip.Addr, hh *HandshakeHostInfo, now [][]byte) []func([]byte) error {
 	hostinfo := hh.hostinfo
 	if !rm.GetUseRelays() || len(hostinfo.remotes.relays) == 0 {
 		hh.lastRelays = nil
-		return
+		return nil
 	}
+
+	var sends []func([]byte) error
 
 	relays := hostinfo.remotes.relays
 	listLevel := slog.LevelDebug
@@ -163,10 +165,12 @@ func (rm *relayManager) StartRelays(f *Interface, vpnIp netip.Addr, hh *Handshak
 		switch existingRelay.State {
 		case Established:
 			hl.Log(context.Background(), level, "Send handshake via relay", "relay", relay.String())
-			_ = f.handshakeManager.sendFragmented(now, later, func(p []byte) error {
+			send := func(p []byte) error {
 				f.sendHandshakeVia(relayHostInfo, existingRelay, p)
 				return nil
-			}, repairOwner{hostinfo: hh.hostinfo, pendingOnly: true})
+			}
+			_ = f.handshakeManager.sendPackets(now, send)
+			sends = append(sends, send)
 		case Disestablished:
 			// Mark this relay as 'requested'
 			relayHostInfo.relayState.UpdateRelayForByIpState(vpnIp, Requested)
@@ -227,6 +231,7 @@ func (rm *relayManager) StartRelays(f *Interface, vpnIp netip.Addr, hh *Handshak
 
 		}
 	}
+	return sends
 }
 
 // AddRelay finds an available relay index on the hostmap, and associates the relay info with it.
