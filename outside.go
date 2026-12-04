@@ -101,7 +101,9 @@ func (f *Interface) readOutsidePackets(via ViaSender, packet []byte, rxc *rxCont
 	// At this point we should have a valid existing tunnel, verify and send
 	// recvError if necessary
 	if hostinfo == nil || hostinfo.ConnectionState == nil {
-		if !via.IsRelayed {
+		// An index a handshake is pending under is one we gave out, and the peer may finish its side and send
+		// before we finish ours. A RecvError would tear its new tunnel down.
+		if !via.IsRelayed && f.handshakeManager.queryIndex(h.RemoteIndex) == nil {
 			f.maybeSendRecvError(via.UdpAddr, h.RemoteIndex)
 		}
 		return
@@ -158,7 +160,9 @@ func (f *Interface) readOutsidePackets(via ViaSender, packet []byte, rxc *rxCont
 	case header.Test:
 		switch h.Subtype {
 		case header.TestReply:
-			// No-op, useful for the Roaming and connectionManager side-effects above
+			// Useful for the Roaming and connectionManager side-effects above. It also ends a handshake that is
+			// confirming on this tunnel.
+			f.handshakeManager.testReplyReceived(hostinfo)
 		case header.TestRequest:
 			if header.MaxOverhead+len(out) > len(rxc.scratch) {
 				// A reply that cannot fit in scratch is dropped no matter the log level.

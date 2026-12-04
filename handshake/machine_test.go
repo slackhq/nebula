@@ -518,7 +518,7 @@ func TestMachineExpiredCert(t *testing.T) {
 	expiredCS := &testCertState{
 		version: cert.Version2,
 		creds: map[cert.Version]*Credential{
-			cert.Version2: NewCredential(expCert, expHsBytes, expKey, ncs),
+			cert.Version2: mustCredential(t, expCert, expHsBytes, expKey, ncs),
 		},
 	}
 
@@ -548,7 +548,7 @@ func TestMachineNoCertNetworks(t *testing.T) {
 	noNetCS := &testCertState{
 		version: cert.Version2,
 		creds: map[cert.Version]*Credential{
-			cert.Version2: NewCredential(ca, caHsBytes, caKey, ncs),
+			cert.Version2: mustCredential(t, ca, caHsBytes, caKey, ncs),
 		},
 	}
 
@@ -614,8 +614,8 @@ func TestMachineVersionNegotiation(t *testing.T) {
 		return &testCertState{
 			version: cert.Version1,
 			creds: map[cert.Version]*Credential{
-				cert.Version1: NewCredential(respCertV1, respHsV1, respKey, ncs),
-				cert.Version2: NewCredential(respCertV2, respHsV2, respKey, ncs),
+				cert.Version1: mustCredential(t, respCertV1, respHsV1, respKey, ncs),
+				cert.Version2: mustCredential(t, respCertV2, respHsV2, respKey, ncs),
 			},
 		}
 	}
@@ -662,7 +662,7 @@ func TestMachineVersionNegotiation(t *testing.T) {
 		respCS := &testCertState{
 			version: cert.Version1,
 			creds: map[cert.Version]*Credential{
-				cert.Version1: NewCredential(respCert, respHs, respKey, ncs),
+				cert.Version1: mustCredential(t, respCert, respHs, respKey, ncs),
 			},
 		}
 
@@ -676,5 +676,57 @@ func TestMachineVersionNegotiation(t *testing.T) {
 
 		assert.Equal(t, cert.Version1, respResult.MyCert.Version(),
 			"responder should keep V1 when V2 not available")
+	})
+}
+
+func TestMachineNeedsConfirmation(t *testing.T) {
+	ca, _, caKey, _ := ct.NewTestCaCert(
+		cert.Version2, cert.Curve_CURVE25519, time.Time{}, time.Time{}, nil, nil, nil,
+	)
+	v := testVerifier(ct.NewTestCAPool(ca))
+	initCS := newTestCertState(t, ca, caKey, "initiator", []netip.Prefix{netip.MustParsePrefix("10.0.0.1/24")})
+	respCS := newTestCertState(t, ca, caKey, "responder", []netip.Prefix{netip.MustParsePrefix("10.0.0.2/24")})
+
+	t.Run("2-message IX needs no confirmation", func(t *testing.T) {
+		initM, respM, respResult, msg2, err := initiateHandshake(t, initCS, v, respCS, v)
+		require.NoError(t, err)
+		require.NotNil(t, respResult)
+		_, initResult, err := initM.ProcessPacket(nil, msg2)
+		require.NoError(t, err)
+		require.NotNil(t, initResult)
+		assert.True(t, initM.Complete())
+		assert.True(t, respM.Complete())
+		assert.False(t, initM.NeedsConfirmation())
+		assert.False(t, respM.NeedsConfirmation())
+	})
+
+	t.Run("3-message initiator needs confirmation once complete", func(t *testing.T) {
+		registerTestXXInfo(t)
+		initM, err := NewMachine(cert.Version2, initCS.getCredential, v, func() (uint32, error) { return 1, nil }, true, header.HandshakeXXPSK0)
+		require.NoError(t, err)
+		respM, err := NewMachine(cert.Version2, respCS.getCredential, v, func() (uint32, error) { return 2, nil }, false, header.HandshakeXXPSK0)
+		require.NoError(t, err)
+
+		assert.False(t, initM.NeedsConfirmation())
+		msg1, err := initM.Initiate(nil)
+		require.NoError(t, err)
+		assert.False(t, initM.NeedsConfirmation())
+
+		msg2, res, err := respM.ProcessPacket(nil, msg1)
+		require.NoError(t, err)
+		require.Nil(t, res)
+		assert.False(t, respM.NeedsConfirmation())
+
+		msg3, res, err := initM.ProcessPacket(nil, msg2)
+		require.NoError(t, err)
+		require.NotNil(t, res)
+		assert.True(t, initM.Complete())
+		assert.True(t, initM.NeedsConfirmation())
+
+		_, res, err = respM.ProcessPacket(nil, msg3)
+		require.NoError(t, err)
+		require.NotNil(t, res)
+		assert.True(t, respM.Complete())
+		assert.False(t, respM.NeedsConfirmation())
 	})
 }

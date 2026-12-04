@@ -63,6 +63,7 @@ type Machine struct {
 	msgs           []msgFlags
 	myVersion      cert.Version
 	subtype        header.MessageSubType
+	withKEM        bool
 	indexAllocated bool
 	remoteCertSet  bool
 	payloadSet     bool
@@ -90,8 +91,12 @@ func NewMachine(
 	if cred == nil {
 		return nil, fmt.Errorf("%w: %v", ErrNoCredential, version)
 	}
+	// Certificates on a hybrid curve go with KEM patterns and nothing else.
+	if curve := cred.Cert.Curve(); info.withKEM != curve.Hybrid() {
+		return nil, fmt.Errorf("%w: %s", ErrCurveMismatch, curve)
+	}
 
-	hs, err := cred.buildHandshakeState(initiator, info.pattern)
+	hs, err := cred.buildHandshakeState(initiator, info)
 	if err != nil {
 		return nil, fmt.Errorf("build noise state: %w", err)
 	}
@@ -100,6 +105,7 @@ func NewMachine(
 		hs:         hs,
 		subtype:    subtype,
 		msgs:       info.msgs,
+		withKEM:    info.withKEM,
 		getCred:    getCred,
 		allocIndex: allocIndex,
 		verifier:   verifier,
@@ -116,9 +122,43 @@ func (m *Machine) Failed() bool {
 	return m.failed
 }
 
+// Complete reports whether the Machine has finished the handshake and derived transport keys.
+func (m *Machine) Complete() bool {
+	return !m.failed && m.result.EKey != nil
+}
+
+// NeedsConfirmation reports whether this Machine is an initiator that completed
+// the handshake by writing the final message (an odd-length pattern such as
+// ix_hybrid), so the peer has not yet acknowledged it.
+func (m *Machine) NeedsConfirmation() bool {
+	return m.Complete() && m.result.Initiator && len(m.msgs)%2 == 1
+}
+
+// Initiator reports whether this Machine is the initiator side of the handshake.
+func (m *Machine) Initiator() bool {
+	return m.result.Initiator
+}
+
 // Subtype returns the handshake subtype this Machine was built for.
 func (m *Machine) Subtype() header.MessageSubType {
 	return m.subtype
+}
+
+// PeerCert returns the peer's verified certificate once a message carrying it
+// has been read, which for a three message pattern is before completion.
+func (m *Machine) PeerCert() *cert.CachedCertificate {
+	return m.result.RemoteCert
+}
+
+// LocalIndex returns the index allocated for this side, and 0 before the first
+// outgoing message that carries a payload is built.
+func (m *Machine) LocalIndex() uint32 {
+	return m.result.LocalIndex
+}
+
+// RemoteIndex returns the peer's index, and 0 before a message carrying its payload has been read.
+func (m *Machine) RemoteIndex() uint32 {
+	return m.result.RemoteIndex
 }
 
 // MessageIndex returns the noise handshake message index, which equals the
@@ -137,7 +177,8 @@ func (m *Machine) requireComplete() error {
 	return nil
 }
 
-// myMsgFlags returns the flags for the current outgoing message.
+// myMsgFlags returns the flags for the current outgoing message, which are
+// also the flags of the next incoming message before it is read.
 func (m *Machine) myMsgFlags() msgFlags {
 	idx := m.hs.MessageIndex()
 	if idx < len(m.msgs) {
@@ -220,12 +261,8 @@ func (m *Machine) ProcessPacket(out, packet []byte) ([]byte, *Result, error) {
 		return nil, nil, ErrInitiateNotCalled
 	}
 
-	// The (eKey, dKey) ordering here is correct for IX, where the initiator
-	// completes the handshake by reading the responder's stage-2 message.
-	// noise returns (cs1, cs2) where cs1 is the initiator->responder cipher.
-	// For 3-message patterns where a responder finishes by reading the final
-	// message, this ordering would be wrong; revisit when XX/pqIX lands.
-	msg, eKey, dKey, err := m.hs.ReadMessage(nil, packet[header.Len:])
+	msg, cs1, cs2, err := m.hs.ReadMessage(nil, packet[header.Len:])
+	eKey, dKey := m.cipherStates(cs1, cs2)
 	if err != nil {
 		// Noise ReadMessage failed. The noise library checkpoints and rolls back
 		// on failure, so the Machine is still alive. The caller can retry with
@@ -255,7 +292,7 @@ func (m *Machine) ProcessPacket(out, packet []byte) ([]byte, *Result, error) {
 	}
 
 	// ReadMessage didn't complete, produce the next outgoing message
-	out, dk, ek, err := m.buildResponse(out)
+	out, ek, dk, err := m.buildResponse(out)
 	if err != nil {
 		m.failed = true
 		return nil, nil, err
@@ -273,6 +310,15 @@ func (m *Machine) ProcessPacket(out, packet []byte) ([]byte, *Result, error) {
 	}
 
 	return out, nil, nil
+}
+
+// cipherStates orders the cipher states noise returns, (cs1, cs2) with cs1 the
+// initiator to responder direction, into this side's (eKey, dKey).
+func (m *Machine) cipherStates(cs1, cs2 *noise.CipherState) (*noise.CipherState, *noise.CipherState) {
+	if m.result.Initiator {
+		return cs1, cs2
+	}
+	return cs2, cs1
 }
 
 func (m *Machine) completed(eKey, dKey *noise.CipherState) *Result {
@@ -339,16 +385,37 @@ func (m *Machine) processPayload(msg []byte, flags msgFlags) error {
 	return nil
 }
 
+// hybridPeerStatic lays out the composite static key noise hands back, the
+// DH key of dhLen bytes followed by the KEM key, as a certificate on curve
+// does. A key that does not fit the curve is left as it is, for Recombine to
+// refuse.
+func hybridPeerStatic(curve cert.Curve, dhLen int, ps []byte) []byte {
+	if len(ps) < dhLen {
+		return ps
+	}
+	pk, err := cert.JoinHybridPublicKey(curve, ps[:dhLen], ps[dhLen:])
+	if err != nil {
+		return ps
+	}
+	return pk
+}
+
 func (m *Machine) validateCert(payload Payload) error {
 	cred := m.getCred(m.myVersion)
 	if cred == nil {
 		m.failed = true
 		return fmt.Errorf("%w: %v", ErrNoCredential, m.myVersion)
 	}
+	// PeerStatic builds a fresh composite key, DH || KEM, on every call for
+	// hybrid patterns, which a hybrid curve's certificate may lay out otherwise.
+	peerStatic := m.hs.PeerStatic()
+	if m.withKEM {
+		peerStatic = hybridPeerStatic(cred.Cert.Curve(), cred.cipherSuite.DHLen(), peerStatic)
+	}
 	rc, err := cert.Recombine(
 		cert.Version(payload.CertVersion),
 		payload.Cert,
-		m.hs.PeerStatic(),
+		peerStatic,
 		cred.Cert.Curve(),
 	)
 	if err != nil {
@@ -356,7 +423,7 @@ func (m *Machine) validateCert(payload Payload) error {
 		return fmt.Errorf("recombine cert: %w", err)
 	}
 
-	if !bytes.Equal(rc.PublicKey(), m.hs.PeerStatic()) {
+	if !bytes.Equal(rc.PublicKey(), peerStatic) {
 		m.failed = true
 		return ErrPublicKeyMismatch
 	}
@@ -438,17 +505,11 @@ func (m *Machine) buildResponse(out []byte) ([]byte, *noise.CipherState, *noise.
 
 	// noise.WriteMessage appends the encrypted handshake message to out,
 	// reusing capacity when present.
-	//
-	// The (dKey, eKey) ordering here is correct for IX, where the responder
-	// completes the handshake by writing the stage-2 message. noise returns
-	// (cs1, cs2) where cs1 is the initiator->responder cipher (which is the
-	// responder's decrypt key). For 3-message patterns where an initiator
-	// finishes by writing the final message, this ordering would be wrong;
-	// revisit when XX/pqIX lands.
-	out, dKey, eKey, err := m.hs.WriteMessage(out, hsBytes)
+	out, cs1, cs2, err := m.hs.WriteMessage(out, hsBytes)
 	if err != nil {
 		return nil, nil, nil, fmt.Errorf("noise WriteMessage: %w", err)
 	}
 
-	return out, dKey, eKey, nil
+	eKey, dKey := m.cipherStates(cs1, cs2)
+	return out, eKey, dKey, nil
 }

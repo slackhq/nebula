@@ -62,12 +62,15 @@ func (rm *relayManager) GetUseRelays() bool {
 // handshake repair delay.
 func (rm *relayManager) StartRelays(f *Interface, vpnIp netip.Addr, hh *HandshakeHostInfo, now, later [][]byte) {
 	hostinfo := hh.hostinfo
-	if !rm.GetUseRelays() || len(hostinfo.remotes.relays) == 0 {
+	var relays []netip.Addr
+	if rm.GetUseRelays() {
+		relays = hostinfo.remotes.CopyRelays()
+	}
+	if len(relays) == 0 {
 		hh.lastRelays = nil
 		return
 	}
 
-	relays := hostinfo.remotes.relays
 	listLevel := slog.LevelDebug
 	prior := hh.lastRelays
 	if !slices.Equal(relays, prior) {
@@ -166,7 +169,7 @@ func (rm *relayManager) StartRelays(f *Interface, vpnIp netip.Addr, hh *Handshak
 			_ = f.handshakeManager.sendFragmented(now, later, func(p []byte) error {
 				f.sendHandshakeVia(relayHostInfo, existingRelay, p)
 				return nil
-			}, repairOwner{hostinfo: hh.hostinfo, pendingOnly: true})
+			}, hh.repairOwner())
 		case Disestablished:
 			// Mark this relay as 'requested'
 			relayHostInfo.relayState.UpdateRelayForByIpState(vpnIp, Requested)

@@ -1,16 +1,19 @@
 package nebula
 
 import (
+	"errors"
 	"math/rand/v2"
 	"net/netip"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/DefinedNet/noise"
 	"github.com/rcrowley/go-metrics"
 	"github.com/slackhq/nebula/cert"
 	"github.com/slackhq/nebula/cert_test"
 	"github.com/slackhq/nebula/config"
+	"github.com/slackhq/nebula/handshake"
 	"github.com/slackhq/nebula/handshake/fragment"
 	"github.com/slackhq/nebula/header"
 	"github.com/slackhq/nebula/test"
@@ -41,6 +44,30 @@ func (c *fragRecordingConn) take() [][]byte {
 	return s
 }
 
+// testMachine returns a Machine that has done nothing yet, for a pending handshake a test makes by hand: every entry in
+// hm.indexes has one, and it says which side the entry is.
+func testMachine(t *testing.T, initiator bool) *handshake.Machine {
+	t.Helper()
+	ca, _, caKey, _ := cert_test.NewTestCaCert(cert.Version2, cert.Curve_CURVE25519, time.Time{}, time.Time{}, nil, nil, nil)
+	c, _, rawKey, _ := cert_test.NewTestCert(cert.Version2, cert.Curve_CURVE25519, ca, caKey,
+		"test", ca.NotBefore(), ca.NotAfter(), []netip.Prefix{netip.MustParsePrefix("10.0.0.1/24")}, nil, nil)
+	privateKey, _, _, err := cert.UnmarshalPrivateKeyFromPEM(rawKey)
+	require.NoError(t, err)
+	certBytes, err := c.MarshalForHandshakes()
+	require.NoError(t, err)
+	cred, err := handshake.NewCredential(c, certBytes, privateKey,
+		noise.NewCipherSuite(noise.DH25519, noise.CipherChaChaPoly, noise.HashSHA256))
+	require.NoError(t, err)
+	machine, err := handshake.NewMachine(cert.Version2,
+		func(cert.Version) *handshake.Credential { return cred },
+		func(cert.Certificate) (*cert.CachedCertificate, error) {
+			return nil, errors.New("not verified in this test")
+		},
+		func() (uint32, error) { return 1, nil }, initiator, header.HandshakeIXPSK0)
+	require.NoError(t, err)
+	return machine
+}
+
 func newFragTestManager(t *testing.T) (*HandshakeManager, *fragRecordingConn) {
 	t.Helper()
 	l := test.NewLogger()
@@ -62,6 +89,7 @@ func newFragTestManager(t *testing.T) (*HandshakeManager, *fragRecordingConn) {
 	p := &PKI{}
 	p.cs.Store(cs)
 	hm.f = &Interface{
+		ctx:              t.Context(), // a hybrid confirm's timer is dropped once the test ends
 		handshakeManager: hm,
 		outside:          conn,
 		messageMetrics:   newMessageMetricsOnlyRecvError(),
@@ -239,7 +267,7 @@ func TestResponseOverBudgetAsksForCookie(t *testing.T) {
 	hostinfo := &HostInfo{localIndexId: 77, remoteIndexId: 1234, HandshakePacket: map[uint8][]byte{handshakePacketStage0: msg1}, ConnectionState: &ConnectionState{}}
 	msg2 := testMsg2(4000, 2)
 
-	hm.sendHandshakeResponse(via, msg2, hostinfo, false, msg1Info{received: 300})
+	hm.sendHandshakeResponse(via, msg2, hostinfo, false, inboundInfo{received: 300})
 	sent := conn.take()
 	require.Len(t, sent, 1)
 	var h header.H
@@ -250,12 +278,12 @@ func TestResponseOverBudgetAsksForCookie(t *testing.T) {
 	assert.Equal(t, uint32(1234), h.RemoteIndex, "the reply names the initiator by its index")
 
 	// The cookie validates the address, so the retry gets the whole response.
-	hm.sendHandshakeResponse(via, msg2, hostinfo, true, msg1Info{fragmented: true, validated: true, received: 300})
+	hm.sendHandshakeResponse(via, msg2, hostinfo, true, inboundInfo{fragmented: true, validated: true, received: 300})
 	assert.NotEmpty(t, fragmentIndexes(t, conn.take(), 77, 5))
 
 	// A response that fits one packet goes as one, whatever the budget.
 	small := testMsg2(500, 3)
-	hm.sendHandshakeResponse(via, small, hostinfo, false, msg1Info{received: 10})
+	hm.sendHandshakeResponse(via, small, hostinfo, false, inboundInfo{received: 10})
 	sent = conn.take()
 	require.Len(t, sent, 1)
 	assert.Equal(t, small, sent[0])
@@ -614,7 +642,11 @@ func TestFragSourceQuotaAsksForCookie(t *testing.T) {
 func TestNeverDropsFragments(t *testing.T) {
 	hm, conn := newFragTestManager(t)
 	via := ViaSender{UdpAddr: netip.MustParseAddrPort("192.0.2.1:4242")}
-	hh := &HandshakeHostInfo{ready: true, hostinfo: &HostInfo{localIndexId: 99, HandshakePacket: map[uint8][]byte{handshakePacketStage0: make([]byte, header.Len+600)}}}
+	hh := &HandshakeHostInfo{
+		outbound: &outboundMessage{msg: make([]byte, header.Len+600)},
+		machine:  testMachine(t, true),
+		hostinfo: &HostInfo{localIndexId: 99},
+	}
 	hm.indexes[99] = hh
 
 	hm.frag.Store(&fragmentConfig{mode: fragmentNever})
@@ -623,7 +655,7 @@ func TestNeverDropsFragments(t *testing.T) {
 	assert.Zero(t, hm.fragTable.Len())
 	reply, rh := cookieReply(t, 99, 0xab)
 	hm.HandleIncoming(via, reply, rh)
-	assert.Nil(t, hh.sender)
+	assert.Nil(t, hh.outbound.sender)
 	assert.Empty(t, conn.take())
 
 	hm.frag.Store(&fragmentConfig{mode: fragmentAuto})
@@ -651,15 +683,16 @@ func TestHandleCookie(t *testing.T) {
 	header.Encode(stage0, header.Version, header.Handshake, header.HandshakeIXPSK0, 0, 1)
 	stage0 = append(stage0, make([]byte, 600)...)
 	hh := &HandshakeHostInfo{
-		ready:       true,
-		hostinfo:    &HostInfo{localIndexId: 99, HandshakePacket: map[uint8][]byte{handshakePacketStage0: stage0}},
+		outbound:    &outboundMessage{msg: stage0},
+		machine:     testMachine(t, true),
+		hostinfo:    &HostInfo{localIndexId: 99},
 		lastRemotes: []netip.AddrPort{via.UdpAddr},
 	}
 	hm.indexes[99] = hh
 
 	reply, h := cookieReply(t, 99, 0xab)
 	hm.handleFragment(via, reply, h)
-	require.NotNil(t, hh.sender)
+	require.NotNil(t, hh.outbound.sender)
 	sent := conn.take()
 	require.NotEmpty(t, sent, "an immediate resend")
 	for _, p := range sent {
@@ -699,7 +732,7 @@ func TestHandleCookie(t *testing.T) {
 		assert.Empty(t, conn.take(), "no resend to it")
 
 		// The cookie still rides on the next attempt.
-		now, later, err := hh.stage0Packets()
+		now, later, err := hh.outbound.packets()
 		require.NoError(t, err)
 		fragH, _, err := fragment.Parse(append(now, later...)[0][header.Len:])
 		require.NoError(t, err)
@@ -738,7 +771,7 @@ func feedMsg2(t *testing.T, hh *HandshakeHostInfo, p []byte) (*fragment.Assembly
 }
 
 func slotsUsed(hh *HandshakeHostInfo) (n int, ids []uint32) {
-	for _, s := range hh.msg2 {
+	for _, s := range hh.fragSlots {
 		if s.a != nil {
 			n++
 			ids = append(ids, s.fragID)
@@ -836,7 +869,7 @@ func TestMsg2Slots(t *testing.T) {
 		hh := &HandshakeHostInfo{hostinfo: &HostInfo{localIndexId: 42}}
 		fh, sym, err := fragment.Parse(pktsB[0][header.Len:])
 		require.NoError(t, err)
-		hm.continueFragmented(ViaSender{}, hh, &header.H{RemoteIndex: 42, MessageCounter: 2}, fh, sym)
+		hm.collectFragment(ViaSender{}, hh, &header.H{RemoteIndex: 42, MessageCounter: 2}, fh, sym)
 		n, _ := slotsUsed(hh)
 		assert.Zero(t, n)
 	})
@@ -848,7 +881,7 @@ func TestRepairWanted(t *testing.T) {
 	hm, _ := newFragTestManager(t)
 	pend := func(hostinfo *HostInfo) {
 		hm.Lock()
-		hm.indexes[hostinfo.localIndexId] = &HandshakeHostInfo{hostinfo: hostinfo}
+		hm.indexes[hostinfo.localIndexId] = &HandshakeHostInfo{hostinfo: hostinfo, machine: testMachine(t, true)}
 		hm.Unlock()
 	}
 	establish := func(hostinfo *HostInfo) {
@@ -880,6 +913,35 @@ func TestRepairWanted(t *testing.T) {
 
 	hm.stopped.Store(true)
 	assert.False(t, hm.repairWanted(repairOwner{hostinfo: tunnel}), "nothing once the manager stops")
+}
+
+// A responder's msg2 repair lasts as long as its tunnel when msg2 ends the handshake, and only until msg3 completes it
+// when the responder waits for msg3: msg3 proves msg2 arrived.
+func TestResponseRepairOwner(t *testing.T) {
+	hm, _ := newFragTestManager(t)
+
+	ix := &HostInfo{localIndexId: 1, ConnectionState: &ConnectionState{}}
+	hm.mainHostMap.Lock()
+	hm.mainHostMap.Indexes[ix.localIndexId] = ix
+	hm.mainHostMap.Unlock()
+	assert.True(t, hm.repairWanted(responseRepairOwner(ix)), "IX responder, tunnel up")
+
+	waiting := &HostInfo{localIndexId: 2}
+	owner := responseRepairOwner(waiting)
+	hm.Lock()
+	hm.indexes[waiting.localIndexId] = &HandshakeHostInfo{hostinfo: waiting, machine: testMachine(t, false)}
+	hm.Unlock()
+	assert.True(t, hm.repairWanted(owner), "responder waiting for msg3")
+
+	// msg3 completes it: the responder leaves the indexes and its tunnel goes live.
+	hm.Lock()
+	delete(hm.indexes, waiting.localIndexId)
+	hm.Unlock()
+	waiting.ConnectionState = &ConnectionState{}
+	hm.mainHostMap.Lock()
+	hm.mainHostMap.Indexes[waiting.localIndexId] = waiting
+	hm.mainHostMap.Unlock()
+	assert.False(t, hm.repairWanted(owner), "msg3 arrived, so msg2 did")
 }
 
 // Repair fragments go out after the repair delay, and are counted when sent; a repair whose owner ended before the
@@ -916,6 +978,43 @@ func TestSendFragmentedDelayedRepair(t *testing.T) {
 	assert.Equal(t, int64(1), counter.Count()-before, "and not counted")
 }
 
+// A message that can not go out at all, here one answering a relayed message with no relay to send through, does not
+// become the outbound message: the handshake is abandoned by its caller instead of retrying what can never arrive.
+func TestSetOutboundUnsendable(t *testing.T) {
+	hm, conn := newFragTestManager(t)
+	msg1 := &outboundMessage{msg: make([]byte, header.Len+100)}
+	hh := &HandshakeHostInfo{outbound: msg1, counter: 4, hostinfo: &HostInfo{localIndexId: 42}}
+
+	msg3 := make([]byte, header.Len, header.Len+100)
+	header.Encode(msg3, header.Version, header.Handshake, header.HandshakeIXHybrid, 7, 3)
+	msg3 = append(msg3, make([]byte, 100)...)
+
+	require.Error(t, hm.setOutbound(hh, msg3, ViaSender{IsRelayed: true}, true))
+	assert.Same(t, msg1, hh.outbound)
+	assert.False(t, msg1.replaced.Load())
+	assert.Equal(t, int64(4), hh.counter)
+	assert.Empty(t, conn.take())
+
+	// By a path that exists it takes msg1's place, as fragments since it answers fragments, and the retries start over.
+	via := ViaSender{UdpAddr: netip.MustParseAddrPort("192.0.2.1:4242")}
+	require.NoError(t, hm.setOutbound(hh, msg3, via, true))
+	require.NotSame(t, msg1, hh.outbound)
+	assert.True(t, msg1.replaced.Load(), "a delayed repair of msg1 is no longer wanted")
+	assert.False(t, hm.repairWanted(repairOwner{hostinfo: hh.hostinfo, pendingOnly: true, message: msg1}))
+	assert.NotNil(t, hh.outbound.sender)
+	assert.Equal(t, int64(1), hh.counter)
+	assert.Nil(t, hh.firstMessage(), "it is bound to the path msg2 came by")
+
+	hm.sendOutbound(hh)
+	sent := conn.take()
+	require.NotEmpty(t, sent)
+	for _, p := range sent {
+		var h header.H
+		require.NoError(t, h.Parse(p))
+		assert.Equal(t, header.HandshakeIXHybridFragmented, h.Subtype)
+	}
+}
+
 // A relay coming up sends the pending handshake through it at once, the attempt's packets as they are, rather than
 // leaving it to the next retry.
 func TestRelayEstablished(t *testing.T) {
@@ -935,21 +1034,21 @@ func TestRelayEstablished(t *testing.T) {
 	stage0 := make([]byte, header.Len, header.Len+600)
 	header.Encode(stage0, header.Version, header.Handshake, header.HandshakeIXPSK0, 0, 1)
 	stage0 = append(stage0, make([]byte, 600)...)
-	hh := &HandshakeHostInfo{hostinfo: &HostInfo{vpnAddrs: []netip.Addr{target}, localIndexId: 99, HandshakePacket: map[uint8][]byte{handshakePacketStage0: stage0}}}
+	hh := &HandshakeHostInfo{hostinfo: &HostInfo{vpnAddrs: []netip.Addr{target}, localIndexId: 99}}
 	hm.vpnIps[target] = hh
 
 	// Pending, but its msg1 is not built yet.
 	hm.relayEstablished(target, relay, send)
 	assert.Empty(t, sent)
 
-	hh.ready = true
+	hh.outbound = &outboundMessage{msg: stage0}
 	hm.relayEstablished(target, relay, send)
 	require.Len(t, sent, 1)
 	assert.Equal(t, stage0, sent[0])
 
 	// As fragments, when msg1 travels so.
 	sent = nil
-	require.NoError(t, hm.useFragments(hh, stage0))
+	require.NoError(t, hh.outbound.useFragments(99))
 	hm.relayEstablished(target, relay, send)
 	require.NotEmpty(t, sent)
 	for _, p := range sent {
@@ -957,4 +1056,10 @@ func TestRelayEstablished(t *testing.T) {
 		require.NoError(t, h.Parse(p))
 		assert.Equal(t, header.HandshakeIXPSK0Fragmented, h.Subtype)
 	}
+
+	// A later message is bound to the path the peer answered by, and a new relay is not that path.
+	sent = nil
+	hh.outbound.sendOnReturnPath = send
+	hm.relayEstablished(target, relay, send)
+	assert.Empty(t, sent)
 }

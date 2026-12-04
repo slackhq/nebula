@@ -164,6 +164,15 @@ func (p *PKI) reloadCerts(c *config.C, initial bool) *util.ContextualError {
 	}
 
 	if currentState != nil {
+		// A node's certificates share one curve, and the handshakes it makes follow from it.
+		if oldCurve, newCurve := currentState.GetDefaultCertificate().Curve(), newState.GetDefaultCertificate().Curve(); oldCurve != newCurve {
+			return util.NewContextualError(
+				"Curve in new cert was different from old",
+				m{"newCurve": newCurve, "oldCurve": oldCurve},
+				errCertNeedsRestart,
+			)
+		}
+
 		if newState.v1Cert != nil {
 			if currentState.v1Cert == nil {
 				//adding certs is fine, actually. Networks-in-common confirmed in newCertState().
@@ -173,14 +182,6 @@ func (p *PKI) reloadCerts(c *config.C, initial bool) *util.ContextualError {
 					return util.NewContextualError(
 						"Networks in new cert was different from old",
 						m{"newNetworks": newState.v1Cert.Networks(), "oldNetworks": currentState.v1Cert.Networks(), "certVersion": cert.Version1},
-						errCertNeedsRestart,
-					)
-				}
-
-				if currentState.v1Cert.Curve() != newState.v1Cert.Curve() {
-					return util.NewContextualError(
-						"Curve in new v1 cert was different from old",
-						m{"newCurve": newState.v1Cert.Curve(), "oldCurve": currentState.v1Cert.Curve(), "certVersion": cert.Version1},
 						errCertNeedsRestart,
 					)
 				}
@@ -196,14 +197,6 @@ func (p *PKI) reloadCerts(c *config.C, initial bool) *util.ContextualError {
 					return util.NewContextualError(
 						"Networks in new cert was different from old",
 						m{"newNetworks": newState.v2Cert.Networks(), "oldNetworks": currentState.v2Cert.Networks(), "certVersion": cert.Version2},
-						errCertNeedsRestart,
-					)
-				}
-
-				if currentState.v2Cert.Curve() != newState.v2Cert.Curve() {
-					return util.NewContextualError(
-						"Curve in new cert was different from old",
-						m{"newCurve": newState.v2Cert.Curve(), "oldCurve": currentState.v2Cert.Curve(), "certVersion": cert.Version2},
 						errCertNeedsRestart,
 					)
 				}
@@ -283,24 +276,16 @@ func (cs *CertState) getCertificate(v cert.Version) cert.Certificate {
 
 // newCipherSuite builds the noise.CipherSuite for the given curve and cipher.
 // When fips140Enforced is true (FIPS 140-only mode), non-approved algorithms
-// (Curve25519 and ChaChaPoly) are rejected with an error. Callers pass
-// fips140.Enforced() for fips140Enforced.
+// (curves built on non-approved algorithms, such as Curve25519, and ChaChaPoly)
+// are rejected with an error. Callers pass fips140.Enforced() for fips140Enforced.
 func newCipherSuite(curve cert.Curve, pkcs11backed bool, cipher string, fips140Enforced bool) (noise.CipherSuite, error) {
-	var dhFunc noise.DHFunc
-	switch curve {
-	case cert.Curve_CURVE25519:
-		if fips140Enforced {
-			return nil, errors.New("pki: use of Curve25519 is not allowed in FIPS 140-only mode")
-		}
-		dhFunc = noise.DH25519
-	case cert.Curve_P256:
-		if pkcs11backed {
-			dhFunc = noiseutil.DHP256PKCS11
-		} else {
-			dhFunc = noiseutil.DHP256
-		}
-	default:
-		return nil, fmt.Errorf("unsupported curve: %s", curve)
+	if fips140Enforced && curve.Known() && !curve.FIPSApproved() {
+		return nil, fmt.Errorf("pki: use of %s is not allowed in FIPS 140-only mode", curve)
+	}
+	// A hybrid curve's DH function is its classical half; its KEM comes in through the hybrid pattern.
+	dhFunc, err := handshake.CurveDH(curve, pkcs11backed)
+	if err != nil {
+		return nil, err
 	}
 
 	hash, err := handshake.CurveHash(curve)
@@ -490,7 +475,10 @@ func newCertState(dv cert.Version, v1, v2 cert.Certificate, pkcs11backed bool, p
 			return nil, err
 		}
 		cs.v1Cert = v1
-		cs.v1Credential = handshake.NewCredential(v1, v1hs, privateKey, ncs)
+		cs.v1Credential, err = handshake.NewCredential(v1, v1hs, privateKey, ncs)
+		if err != nil {
+			return nil, err
+		}
 
 		if cs.initiatingVersion == 0 {
 			cs.initiatingVersion = cert.Version1
@@ -515,7 +503,10 @@ func newCertState(dv cert.Version, v1, v2 cert.Certificate, pkcs11backed bool, p
 			return nil, err
 		}
 		cs.v2Cert = v2
-		cs.v2Credential = handshake.NewCredential(v2, v2hs, privateKey, ncs)
+		cs.v2Credential, err = handshake.NewCredential(v2, v2hs, privateKey, ncs)
+		if err != nil {
+			return nil, err
+		}
 
 		if cs.initiatingVersion == 0 {
 			cs.initiatingVersion = cert.Version2
