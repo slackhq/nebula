@@ -135,8 +135,6 @@ func (hh *HandshakeHostInfo) phase() handshakePhase {
 		return phaseResponderWaiting
 	case hh.machine != nil && hh.machine.NeedsConfirmation():
 		return phaseConfirming
-	case hh.hostinfo != nil && hh.hostinfo.ConnectionState != nil:
-		return phaseConfirming
 	case hh.outbound == nil:
 		return phaseInit
 	case hh.outbound.sendOnReturnPath == nil:

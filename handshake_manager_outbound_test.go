@@ -3,8 +3,11 @@ package nebula
 import (
 	"net/netip"
 	"testing"
+	"time"
 
 	"github.com/slackhq/nebula/cert"
+	"github.com/slackhq/nebula/cert_test"
+	"github.com/slackhq/nebula/handshake"
 	"github.com/slackhq/nebula/header"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -69,6 +72,51 @@ func TestRetrySendsOutboundMessage(t *testing.T) {
 	assert.Nil(t, hm.queryIndex(99))
 }
 
+// completedHybridInitiator drives a real HandshakeIXHybrid initiator Machine to completion (NeedsConfirmation == true).
+func completedHybridInitiator(t *testing.T) *handshake.Machine {
+	t.Helper()
+	if !cert.Curve_Ed25519_MLKEM768_MLDSA65.Known() {
+		t.Skip("Ed25519_MLKEM768_MLDSA65 curve not compiled in this build")
+	}
+	ca, _, caKey, _ := cert_test.NewTestCaCert(cert.Version2, cert.Curve_Ed25519_MLKEM768_MLDSA65, time.Time{}, time.Time{}, nil, nil, nil)
+	pool := cert_test.NewTestCAPool(ca)
+	verify := func(c cert.Certificate) (*cert.CachedCertificate, error) {
+		return pool.VerifyCertificate(time.Now(), c)
+	}
+	ncs, err := newCipherSuite(cert.Curve_Ed25519_MLKEM768_MLDSA65, false, "aesgcm", false)
+	require.NoError(t, err)
+
+	makeCred := func(name, cidr string) *handshake.Credential {
+		c, _, privPEM, _ := cert_test.NewTestCert(cert.Version2, cert.Curve_Ed25519_MLKEM768_MLDSA65, ca, caKey, name, time.Time{}, time.Time{}, []netip.Prefix{netip.MustParsePrefix(cidr)}, nil, nil)
+		privKey, _, _, err := cert.UnmarshalPrivateKeyFromPEM(privPEM)
+		require.NoError(t, err)
+		hsBytes, err := c.MarshalForHandshakes()
+		require.NoError(t, err)
+		cred, err := handshake.NewCredential(c, hsBytes, privKey, ncs)
+		require.NoError(t, err)
+		return cred
+	}
+
+	initCred := makeCred("initiator", "10.0.0.1/24")
+	respCred := makeCred("responder", "10.0.0.2/24")
+
+	initM, err := handshake.NewMachine(cert.Version2, func(cert.Version) *handshake.Credential { return initCred }, verify, func() (uint32, error) { return 99, nil }, true, header.HandshakeIXHybrid)
+	require.NoError(t, err)
+	respM, err := handshake.NewMachine(cert.Version2, func(cert.Version) *handshake.Credential { return respCred }, verify, func() (uint32, error) { return 7, nil }, false, header.HandshakeIXHybrid)
+	require.NoError(t, err)
+
+	msg1, err := initM.Initiate(nil)
+	require.NoError(t, err)
+	msg2, res, err := respM.ProcessPacket(nil, msg1)
+	require.NoError(t, err)
+	require.Nil(t, res)
+	_, res, err = initM.ProcessPacket(nil, msg2)
+	require.NoError(t, err)
+	require.NotNil(t, res)
+	require.True(t, initM.NeedsConfirmation())
+	return initM
+}
+
 // An initiator whose own message finished the handshake has its tunnel but is not done: it is kept under its index
 // until the peer is heard on the tunnel, and its tunnel is closed if the peer never is.
 func TestConfirming(t *testing.T) {
@@ -78,6 +126,7 @@ func TestConfirming(t *testing.T) {
 		hm.f.hostMap = hm.mainHostMap
 		hm.f.lightHouse = hm.lightHouse
 		hh, sent := outboundTestHandshake(t, hm, target)
+		hh.machine = completedHybridInitiator(t)
 		hh.hostinfo.ConnectionState = &ConnectionState{window: NewBits(ReplayWindow)}
 		hm.mainHostMap.unlockedAddHostInfo(hh.hostinfo, hm.f)
 		return hm, hh, sent, outboundRetry{vpnAddr: target, attempt: 1, confirmingIndex: 99}
@@ -97,7 +146,7 @@ func TestConfirming(t *testing.T) {
 
 	t.Run("a retry finds the peer was heard", func(t *testing.T) {
 		hm, hh, sent, retry := confirming(t)
-		hh.hostinfo.ConnectionState.window.Update(nil, 1)
+		hh.hostinfo.ConnectionState.window.Update(nil, uint64(hh.machine.MessageIndex())+1)
 		hm.handleOutbound(retry, false)
 		assert.Nil(t, hm.queryIndex(99), "the handshake is over")
 		assert.Same(t, hh.hostinfo, hm.mainHostMap.QueryIndex(99), "and its tunnel stays")
@@ -110,7 +159,7 @@ func TestConfirming(t *testing.T) {
 		hm.testReplyReceived(hh.hostinfo)
 		assert.Same(t, hh, hm.queryIndex(99), "nothing has decrypted yet")
 
-		hh.hostinfo.ConnectionState.window.Update(nil, 1)
+		hh.hostinfo.ConnectionState.window.Update(nil, uint64(hh.machine.MessageIndex())+1)
 		hm.testReplyReceived(&HostInfo{localIndexId: 99})
 		assert.Same(t, hh, hm.queryIndex(99), "another tunnel's reply is not this one's")
 		hm.testReplyReceived(hh.hostinfo)
