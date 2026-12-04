@@ -237,15 +237,6 @@ func (hm *HandshakeManager) forgetHybridResponder(hh *HandshakeHostInfo) {
 	}
 }
 
-// isHybridResponder reports whether index belongs to a responder still waiting
-// for msg3, whose initiator may already be sending data.
-func (hm *HandshakeManager) isHybridResponder(index uint32) bool {
-	hm.RLock()
-	defer hm.RUnlock()
-	hh := hm.indexes[index]
-	return hh != nil && !hh.machine.Initiator()
-}
-
 // expireHybridResponders drops responders that never got their msg3.
 func (hm *HandshakeManager) expireHybridResponders(now time.Time) {
 	hm.Lock()
