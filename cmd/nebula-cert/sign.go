@@ -194,7 +194,7 @@ func signCert(args []string, out io.Writer, errOut io.Writer, pr PasswordReader)
 		version = caCert.Version()
 	}
 	if !curve.SupportsVersion(version) {
-		return newHelpErrorf("a %s CA signs version %d certificates only", curve, cert.Version2)
+		return newHelpErrorf("a %s CA signs version is incompatible with version %d certificates", curve, version)
 	}
 
 	// if no duration is given, expire one second before the root expires
