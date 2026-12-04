@@ -627,7 +627,7 @@ func TestNeverDropsFragments(t *testing.T) {
 	assert.Nil(t, hh.sender)
 	assert.Empty(t, conn.take())
 
-	// Nor do a classical node's fragments get in labelled as the hybrid pattern, which has no unfragmented form.
+	// Nor do a classical node's fragments get in labelled as the hybrid pattern.
 	reply[1] = byte(header.HandshakeIXHybridFragmented)
 	rh.Subtype = header.HandshakeIXHybridFragmented
 	hm.HandleIncoming(via, reply, rh)
