@@ -252,7 +252,9 @@ func TestBlocklistedHandshakeLogLevelAndCounter(t *testing.T) {
 		certBytes, err := c.MarshalForHandshakes()
 		require.NoError(t, err)
 		cipherSuite := noise.NewCipherSuite(noise.DH25519, noise.CipherChaChaPoly, noise.HashSHA256)
-		return c, handshake.NewCredential(c, certBytes, privateKey, cipherSuite)
+		cred, err := handshake.NewCredential(c, certBytes, privateKey, cipherSuite)
+		require.NoError(t, err)
+		return c, cred
 	}
 
 	initiatorCert, initiatorCredential := newCredential("initiator", "10.0.0.1/24")
@@ -281,14 +283,16 @@ func TestBlocklistedHandshakeLogLevelAndCounter(t *testing.T) {
 	hm.f = &Interface{pki: pki, l: logger}
 	via := ViaSender{UdpAddr: netip.MustParseAddrPort("198.51.100.7:4242")}
 
-	hm.beginHandshake(via, packet, nil, msg1Info{})
+	h := &header.H{}
+	require.NoError(t, h.Parse(packet))
+	hm.beginHandshake(via, packet, h, msg1Info{})
 	entry := findEntry(t, handler.entries, "Failed to process handshake packet")
 	assert.Equal(t, slog.LevelDebug, entry.Level)
 	require.ErrorIs(t, entry.Attrs["error"].(error), cert.ErrBlockListed)
 	assert.Equal(t, int64(1), hm.metricRejectedBlocklisted.Count())
 
 	handler.entries = nil
-	hm.beginHandshake(via, nil, nil, msg1Info{})
+	hm.beginHandshake(via, nil, h, msg1Info{})
 	entry = findEntry(t, handler.entries, "Failed to process handshake packet")
 	assert.Equal(t, slog.LevelError, entry.Level)
 	assert.Equal(t, int64(1), hm.metricRejectedBlocklisted.Count())
@@ -319,8 +323,10 @@ func TestBlocklistedHandshakeLogLevelAndCounter(t *testing.T) {
 	}
 	initiatingHM.indexes[1] = hh
 	via.IsRelayed = true // skip the remote allow list before certificate validation
-	initiatingHM.continueHandshake(via, hh, response)
+	initiatingHM.continueHandshake(via, hh, response, false)
 	assert.Equal(t, int64(1), initiatingHM.metricRejectedBlocklisted.Count())
+	assert.Equal(t, handshake.StateFailed, initiator.State())
+	assert.Empty(t, initiatingHM.indexes, "a handshake whose Machine failed is no longer pending")
 }
 
 // Test_PendingHandshakeHasRemotes covers create-tunnel -address: a pending hostinfo must already
@@ -451,4 +457,72 @@ func TestEndedAttemptRetryIgnored(t *testing.T) {
 	require.NotSame(t, first, second)
 	assert.Equal(t, 1, untilSent(), "the new attempt sends msg1 once")
 	assert.Equal(t, int64(1), second.counter, "and counts one try")
+}
+
+// A responder's handshake is pending for as long as its Machine waits for the peer. A classical one never does: the
+// index its Machine took is released when the tunnel is up, and one the Machine refuses takes no index at all.
+func TestResponderPendingFollowsMachine(t *testing.T) {
+	ca, _, caKey, _ := ct.NewTestCaCert(cert.Version2, cert.Curve_CURVE25519, time.Time{}, time.Time{}, nil, nil, nil)
+	pool := ct.NewTestCAPool(ca)
+	certState := func(name, network string) *CertState {
+		c, _, keyPEM, _ := ct.NewTestCert(cert.Version2, cert.Curve_CURVE25519, ca, caKey, name, time.Time{}, time.Time{}, []netip.Prefix{netip.MustParsePrefix(network)}, nil, nil)
+		key, _, curve, err := cert.UnmarshalPrivateKeyFromPEM(keyPEM)
+		require.NoError(t, err)
+		cs, err := newCertState(cert.Version2, nil, c, false, curve, key, "aes")
+		require.NoError(t, err)
+		return cs
+	}
+	responder := certState("responder", "10.0.0.1/24")
+	msg1From := func(cs *CertState) ([]byte, *header.H) {
+		m, err := handshake.NewMachine(cert.Version2, cs.GetCredential,
+			func(c cert.Certificate) (*cert.CachedCertificate, error) {
+				return pool.VerifyCertificate(time.Now(), c)
+			},
+			func() (uint32, error) { return 777, nil }, true, header.HandshakeIXPSK0)
+		require.NoError(t, err)
+		msg1, err := m.Initiate(nil)
+		require.NoError(t, err)
+		h := &header.H{}
+		require.NoError(t, h.Parse(msg1))
+		return msg1, h
+	}
+	newHM := func() (*HandshakeManager, *fragRecordingConn) {
+		hm, conn := newFragTestManager(t)
+		hm.f.pki.cs.Store(responder)
+		hm.f.pki.caPool.Store(pool)
+		hm.f.lightHouse = hm.lightHouse
+		hm.f.hostMap = hm.mainHostMap
+		hm.f.myVpnAddrsTable = responder.myVpnAddrsTable
+		hm.f.myVpnNetworksTable = responder.myVpnNetworksTable
+		hm.f.writers = []udp.Conn{conn}
+		return hm, conn
+	}
+	via := ViaSender{UdpAddr: netip.MustParseAddrPort("192.0.2.1:4242")}
+	peer := netip.MustParseAddr("10.0.0.2")
+
+	t.Run("complete with msg1", func(t *testing.T) {
+		hm, conn := newHM()
+		msg1, h := msg1From(certState("initiator", "10.0.0.2/24"))
+		hm.HandleIncoming(via, msg1, h)
+		assert.Empty(t, hm.indexes, "its Machine is complete, so nothing is pending")
+		tunnel := hm.mainHostMap.QueryVpnAddr(peer)
+		require.NotNil(t, tunnel)
+		assert.Len(t, conn.take(), 1, "msg2")
+
+		// A repeat is refused by the Machine built for it and answered with the first msg2.
+		hm.HandleIncoming(via, msg1, h)
+		assert.Empty(t, hm.indexes)
+		assert.Same(t, tunnel, hm.mainHostMap.QueryVpnAddr(peer))
+		assert.Len(t, conn.take(), 1, "the same msg2 again")
+	})
+
+	t.Run("a peer we refuse", func(t *testing.T) {
+		hm, conn := newHM()
+		// Its certificate has our own address.
+		msg1, h := msg1From(certState("me too", "10.0.0.1/24"))
+		hm.HandleIncoming(via, msg1, h)
+		assert.Empty(t, hm.indexes)
+		assert.Nil(t, hm.mainHostMap.QueryVpnAddr(netip.MustParseAddr("10.0.0.1")))
+		assert.Empty(t, conn.take())
+	})
 }

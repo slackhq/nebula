@@ -4,6 +4,7 @@ import (
 	"testing"
 
 	"github.com/DefinedNet/noise"
+	"github.com/slackhq/nebula/cert"
 	"github.com/slackhq/nebula/header"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -60,4 +61,15 @@ func registerTestXXInfo(t *testing.T) {
 	t.Cleanup(func() {
 		delete(subtypeInfos, header.HandshakeXXPSK0)
 	})
+}
+
+func TestCurveRequiresFragmentation(t *testing.T) {
+	const big = cert.Curve(250)
+	curveSuites[big] = curveSuite{fragmentationRequired: true}
+	t.Cleanup(func() { delete(curveSuites, big) })
+
+	assert.True(t, CurveRequiresFragmentation(big))
+	assert.False(t, CurveRequiresFragmentation(cert.Curve_CURVE25519))
+	assert.False(t, CurveRequiresFragmentation(cert.Curve_P256))
+	assert.False(t, CurveRequiresFragmentation(cert.Curve(251)), "a curve this version does not know")
 }

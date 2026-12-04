@@ -267,6 +267,9 @@ func Main(c *config.C, configTest bool, buildVersion string, l *slog.Logger, dev
 
 	tryInterval := c.GetDuration("handshakes.try_interval", DefaultHandshakeTryInterval)
 	fragmentCfg, err := fragmentConfigFrom(c, tryInterval)
+	if err == nil {
+		err = fragmentCfg.checkCurve(pki.getCertState().GetDefaultCertificate().Curve())
+	}
 	if err != nil {
 		return nil, util.ContextualizeIfNeeded("Failed to load handshake fragment settings", err)
 	}

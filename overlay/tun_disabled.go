@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"net/netip"
 	"strings"
+	"sync"
 
 	"github.com/rcrowley/go-metrics"
 	"github.com/slackhq/nebula/iputil"
@@ -15,7 +16,11 @@ import (
 )
 
 type disabledTun struct {
-	read        chan []byte
+	read chan []byte
+	// done is closed by Close. read itself stays open, so a Write that comes late has somewhere to go.
+	done      chan struct{}
+	closeOnce sync.Once
+
 	vpnNetworks []netip.Prefix
 
 	// Track these metrics since we don't have the tun device to do it for us
@@ -28,8 +33,10 @@ type disabledTun struct {
 // from concurrent queues are safe: the channel receive serializes them and
 // each queue copies into its own private scratch buffer.
 func (t *disabledTun) Read(b []byte) (int, error) {
-	r, ok := <-t.read
-	if !ok {
+	var r []byte
+	select {
+	case r = <-t.read:
+	case <-t.done:
 		return 0, io.EOF
 	}
 
@@ -45,6 +52,7 @@ func newDisabledTun(vpnNetworks []netip.Prefix, queueLen int, metricsEnabled boo
 	tun := &disabledTun{
 		vpnNetworks: vpnNetworks,
 		read:        make(chan []byte, queueLen),
+		done:        make(chan struct{}),
 		l:           l,
 	}
 
@@ -117,10 +125,7 @@ func (t *disabledTun) Queues(n int) ([]tio.Queue, error) {
 }
 
 func (t *disabledTun) Close() error {
-	if t.read != nil {
-		close(t.read)
-		t.read = nil
-	}
+	t.closeOnce.Do(func() { close(t.done) })
 	return nil
 }
 

@@ -1,16 +1,19 @@
 package nebula
 
 import (
+	"errors"
 	"math/rand/v2"
 	"net/netip"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/DefinedNet/noise"
 	"github.com/rcrowley/go-metrics"
 	"github.com/slackhq/nebula/cert"
 	"github.com/slackhq/nebula/cert_test"
 	"github.com/slackhq/nebula/config"
+	"github.com/slackhq/nebula/handshake"
 	"github.com/slackhq/nebula/handshake/fragment"
 	"github.com/slackhq/nebula/header"
 	"github.com/slackhq/nebula/test"
@@ -41,6 +44,30 @@ func (c *fragRecordingConn) take() [][]byte {
 	return s
 }
 
+// testMachine returns a Machine that has done nothing yet, for a pending handshake a test makes by hand: every entry in
+// hm.indexes has one, and it says which side the entry is.
+func testMachine(t *testing.T, initiator bool) *handshake.Machine {
+	t.Helper()
+	ca, _, caKey, _ := cert_test.NewTestCaCert(cert.Version2, cert.Curve_CURVE25519, time.Time{}, time.Time{}, nil, nil, nil)
+	c, _, rawKey, _ := cert_test.NewTestCert(cert.Version2, cert.Curve_CURVE25519, ca, caKey,
+		"test", ca.NotBefore(), ca.NotAfter(), []netip.Prefix{netip.MustParsePrefix("10.0.0.1/24")}, nil, nil)
+	privateKey, _, _, err := cert.UnmarshalPrivateKeyFromPEM(rawKey)
+	require.NoError(t, err)
+	certBytes, err := c.MarshalForHandshakes()
+	require.NoError(t, err)
+	cred, err := handshake.NewCredential(c, certBytes, privateKey,
+		noise.NewCipherSuite(noise.DH25519, noise.CipherChaChaPoly, noise.HashSHA256))
+	require.NoError(t, err)
+	machine, err := handshake.NewMachine(cert.Version2,
+		func(cert.Version) *handshake.Credential { return cred },
+		func(cert.Certificate) (*cert.CachedCertificate, error) {
+			return nil, errors.New("not verified in this test")
+		},
+		func() (uint32, error) { return 1, nil }, initiator, header.HandshakeIXPSK0)
+	require.NoError(t, err)
+	return machine
+}
+
 func newFragTestManager(t *testing.T) (*HandshakeManager, *fragRecordingConn) {
 	t.Helper()
 	l := test.NewLogger()
@@ -62,6 +89,7 @@ func newFragTestManager(t *testing.T) (*HandshakeManager, *fragRecordingConn) {
 	p := &PKI{}
 	p.cs.Store(cs)
 	hm.f = &Interface{
+		ctx:              t.Context(), // a hybrid confirm's timer is dropped once the test ends
 		handshakeManager: hm,
 		outside:          conn,
 		messageMetrics:   newMessageMetricsOnlyRecvError(),
@@ -614,7 +642,7 @@ func TestFragSourceQuotaAsksForCookie(t *testing.T) {
 func TestNeverDropsFragments(t *testing.T) {
 	hm, conn := newFragTestManager(t)
 	via := ViaSender{UdpAddr: netip.MustParseAddrPort("192.0.2.1:4242")}
-	hh := &HandshakeHostInfo{ready: true, hostinfo: &HostInfo{localIndexId: 99, HandshakePacket: map[uint8][]byte{handshakePacketStage0: make([]byte, header.Len+600)}}}
+	hh := &HandshakeHostInfo{ready: true, machine: testMachine(t, true), hostinfo: &HostInfo{localIndexId: 99, HandshakePacket: map[uint8][]byte{handshakePacketStage0: make([]byte, header.Len+600)}}}
 	hm.indexes[99] = hh
 
 	hm.frag.Store(&fragmentConfig{mode: fragmentNever})
@@ -652,6 +680,7 @@ func TestHandleCookie(t *testing.T) {
 	stage0 = append(stage0, make([]byte, 600)...)
 	hh := &HandshakeHostInfo{
 		ready:       true,
+		machine:     testMachine(t, true),
 		hostinfo:    &HostInfo{localIndexId: 99, HandshakePacket: map[uint8][]byte{handshakePacketStage0: stage0}},
 		lastRemotes: []netip.AddrPort{via.UdpAddr},
 	}
@@ -836,7 +865,7 @@ func TestMsg2Slots(t *testing.T) {
 		hh := &HandshakeHostInfo{hostinfo: &HostInfo{localIndexId: 42}}
 		fh, sym, err := fragment.Parse(pktsB[0][header.Len:])
 		require.NoError(t, err)
-		hm.continueFragmented(ViaSender{}, hh, &header.H{RemoteIndex: 42, MessageCounter: 2}, fh, sym)
+		hm.collectFragment(ViaSender{}, hh, &header.H{RemoteIndex: 42, MessageCounter: 2}, fh, sym)
 		n, _ := slotsUsed(hh)
 		assert.Zero(t, n)
 	})
@@ -848,7 +877,7 @@ func TestRepairWanted(t *testing.T) {
 	hm, _ := newFragTestManager(t)
 	pend := func(hostinfo *HostInfo) {
 		hm.Lock()
-		hm.indexes[hostinfo.localIndexId] = &HandshakeHostInfo{hostinfo: hostinfo}
+		hm.indexes[hostinfo.localIndexId] = &HandshakeHostInfo{hostinfo: hostinfo, machine: testMachine(t, true)}
 		hm.Unlock()
 	}
 	establish := func(hostinfo *HostInfo) {
@@ -880,6 +909,35 @@ func TestRepairWanted(t *testing.T) {
 
 	hm.stopped.Store(true)
 	assert.False(t, hm.repairWanted(repairOwner{hostinfo: tunnel}), "nothing once the manager stops")
+}
+
+// A responder's msg2 repair lasts as long as its tunnel when msg2 ends the handshake, and only until msg3 completes it
+// when the responder waits for msg3: msg3 proves msg2 arrived.
+func TestResponseRepairOwner(t *testing.T) {
+	hm, _ := newFragTestManager(t)
+
+	ix := &HostInfo{localIndexId: 1, ConnectionState: &ConnectionState{}}
+	hm.mainHostMap.Lock()
+	hm.mainHostMap.Indexes[ix.localIndexId] = ix
+	hm.mainHostMap.Unlock()
+	assert.True(t, hm.repairWanted(responseRepairOwner(ix)), "IX responder, tunnel up")
+
+	waiting := &HostInfo{localIndexId: 2}
+	owner := responseRepairOwner(waiting)
+	hm.Lock()
+	hm.indexes[waiting.localIndexId] = &HandshakeHostInfo{hostinfo: waiting, machine: testMachine(t, false)}
+	hm.Unlock()
+	assert.True(t, hm.repairWanted(owner), "responder waiting for msg3")
+
+	// msg3 completes it: the responder leaves the indexes and its tunnel goes live.
+	hm.Lock()
+	delete(hm.indexes, waiting.localIndexId)
+	hm.Unlock()
+	waiting.ConnectionState = &ConnectionState{}
+	hm.mainHostMap.Lock()
+	hm.mainHostMap.Indexes[waiting.localIndexId] = waiting
+	hm.mainHostMap.Unlock()
+	assert.False(t, hm.repairWanted(owner), "msg3 arrived, so msg2 did")
 }
 
 // Repair fragments go out after the repair delay, and are counted when sent; a repair whose owner ended before the
@@ -914,6 +972,26 @@ func TestSendFragmentedDelayedRepair(t *testing.T) {
 	time.Sleep(20 * time.Millisecond)
 	assert.Empty(t, conn.take(), "the repair is dropped")
 	assert.Equal(t, int64(1), counter.Count()-before, "and not counted")
+}
+
+// An initiator whose msg3 can not go out at all closes the tunnel it just made, rather than keep one the responder can
+// never complete and no confirmation deadline would ever close.
+func TestStartHybridConfirmUnsendable(t *testing.T) {
+	hm, conn := newFragTestManager(t)
+	hm.f.hostMap = hm.mainHostMap
+	hm.f.lightHouse = hm.lightHouse
+	hostinfo := &HostInfo{localIndexId: 42, vpnAddrs: []netip.Addr{netip.MustParseAddr("10.0.0.2")}}
+	hm.mainHostMap.unlockedAddHostInfo(hostinfo, hm.f)
+
+	msg3 := make([]byte, header.Len, header.Len+100)
+	header.Encode(msg3, header.Version, header.Handshake, header.HandshakeIXHybrid, 7, 3)
+	msg3 = append(msg3, make([]byte, 100)...)
+
+	// Relayed, but with no relay to send through.
+	ok := hm.startHybridConfirm(ViaSender{IsRelayed: true}, hostinfo, msg3, 3, true)
+	assert.False(t, ok)
+	assert.Nil(t, hm.mainHostMap.QueryIndex(42), "the tunnel is closed")
+	assert.Empty(t, conn.take())
 }
 
 // A relay coming up sends the pending handshake through it at once, the attempt's packets as they are, rather than

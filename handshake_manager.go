@@ -18,6 +18,7 @@ import (
 	"github.com/slackhq/nebula/handshake"
 	"github.com/slackhq/nebula/handshake/fragment"
 	"github.com/slackhq/nebula/header"
+	"github.com/slackhq/nebula/ratelimit"
 	"github.com/slackhq/nebula/udp"
 )
 
@@ -91,6 +92,12 @@ type HandshakeManager struct {
 	// their address under load or before a big answer.
 	fragTable *fragment.Table[fragKey, fragSource]
 	cookies   *fragCookies
+
+	// confirms delivers initiators' hybrid handshakes that wait to hear from the responder, each when its next check
+	// is due.
+	confirms *Scheduler[*hybridConfirm]
+	// curveLimiter rate limits the log of msg1s for the curve this node does not have.
+	curveLimiter *ratelimit.Limiter
 }
 
 type HandshakeHostInfo struct {
@@ -106,7 +113,9 @@ type HandshakeHostInfo struct {
 	packetStore               []*cachedPacket  // A set of packets to be transmitted once the handshake completes
 
 	hostinfo *HostInfo
-	machine  *handshake.Machine // The handshake state machine, set during stage 0 (initiator) or beginHandshake (responder multi-message)
+	// machine is the handshake state machine. It is attached before the entry is in hm.indexes and never replaced, so
+	// whoever finds the entry there can ask it which side this is without hh's lock. Every other use needs the lock.
+	machine *handshake.Machine
 
 	sender         *fragment.Sender        // msg1 as fragments, when it travels so
 	msg2           [fragMsg2Slots]msg2Slot // msg2 fragments being reassembled, per responder; an array, one slot is used nearly always
@@ -120,20 +129,14 @@ func (hh *HandshakeHostInfo) cachePacket(l *slog.Logger, t header.MessageType, s
 
 		hh.packetStore = append(hh.packetStore, &cachedPacket{t, st, f, tempPacket})
 		if l.Enabled(context.Background(), slog.LevelDebug) {
-			hh.hostinfo.logger(l).Debug("Packet store",
-				"length", len(hh.packetStore),
-				"stored", true,
-			)
+			hh.hostinfo.logger(l).Debug("Packet store", "length", len(hh.packetStore), "stored", true)
 		}
 
 	} else {
 		m.dropped.Inc(1)
 
 		if l.Enabled(context.Background(), slog.LevelDebug) {
-			hh.hostinfo.logger(l).Debug("Packet store",
-				"length", len(hh.packetStore),
-				"stored", false,
-			)
+			hh.hostinfo.logger(l).Debug("Packet store", "length", len(hh.packetStore), "stored", false)
 		}
 	}
 }
@@ -239,6 +242,8 @@ func NewHandshakeManager(l *slog.Logger, mainHostMap *HostMap, lightHouse *Light
 	hm.frag.Store(&frag)
 	hm.fragTable = fragment.NewTable[fragKey, fragSource](fragTableConfig)
 	hm.cookies = newFragCookies(time.Now())
+	hm.curveLimiter, _ = ratelimit.New(1, time.Second)
+	hm.confirms = NewScheduler[*hybridConfirm](hybridConfirmQueueSize)
 	return hm
 }
 
@@ -257,6 +262,9 @@ func (hm *HandshakeManager) Run(ctx context.Context) {
 			hm.NextOutboundHandshakeTimerTick(now)
 			hm.fragTable.Expire(now)
 			hm.cookies.tick(now)
+			hm.expireHybridResponders(now)
+		case c := <-hm.confirms.queue:
+			hm.checkHybridConfirm(c)
 		}
 	}
 }
@@ -266,11 +274,10 @@ func (hm *HandshakeManager) HandleIncoming(via ViaSender, packet []byte, h *head
 	// don't yet support) are dropped here rather than silently routed through
 	// the IX path. Add a case when introducing a new pattern.
 	switch h.Subtype {
-	case header.HandshakeIXPSK0, header.HandshakeIXPSK0Fragmented:
+	case header.HandshakeIXPSK0, header.HandshakeIXPSK0Fragmented, header.HandshakeIXHybrid, header.HandshakeIXHybridFragmented:
 		// supported
 	default:
-		hm.l.Debug("dropping handshake with unsupported subtype",
-			"from", via, "subtype", h.Subtype)
+		hm.l.Debug("dropping handshake with unsupported subtype", "from", via, "subtype", h.Subtype)
 		return
 	}
 
@@ -282,36 +289,45 @@ func (hm *HandshakeManager) HandleIncoming(via ViaSender, packet []byte, h *head
 		}
 	}
 
+	if h.MessageCounter == 1 && !hm.acceptsMsg1(via, h) {
+		return
+	}
+
 	if _, fragmented := header.FragmentedPattern(h.Subtype); fragmented {
 		if hm.fragConfig().mode == fragmentNever {
 			hm.l.Debug("dropping fragmented handshake, handshakes.fragment is never", "from", via)
 			return
 		}
 		hm.handleFragment(via, packet, h)
-		return
+	} else {
+		hm.handleMessage(via, packet, h, msg1Info{validated: via.IsRelayed, received: len(packet)})
 	}
+}
 
-	// First message of a new handshake. The wire format requires RemoteIndex
-	// to be zero here (the initiator has no responder index to fill in yet),
-	// and generateIndex never allocates 0, so any non-zero RemoteIndex on a
-	// stage-1 packet is malformed or someone probing for an index collision.
-	// Drop without paying the cost of running noise on a pending Machine.
+// acceptsMsg1 reports whether the first message of a new handshake, or a fragment of one, is worth any work.
+func (hm *HandshakeManager) acceptsMsg1(via ViaSender, h *header.H) bool {
+	// The wire format requires RemoteIndex to be zero here (the initiator has no responder index to fill in yet),
+	// and generateIndex never allocates 0, so any non-zero RemoteIndex on a stage-1 packet is malformed or someone
+	// probing for an index collision. Drop without paying the cost of running noise on a pending Machine.
+	if h.RemoteIndex != 0 {
+		hm.l.Debug("dropping stage-1 handshake with non-zero RemoteIndex", "from", via, "remoteIndex", h.RemoteIndex)
+		return false
+	}
+	return hm.answersPattern(via, h.Subtype)
+}
+
+// handleMessage takes a whole handshake message, as it arrived or reassembled from fragments. in says how it arrived.
+func (hm *HandshakeManager) handleMessage(via ViaSender, packet []byte, h *header.H, in msg1Info) {
+	// First message of a new handshake.
 	if h.MessageCounter == 1 {
-		if h.RemoteIndex != 0 {
-			hm.l.Debug("dropping stage-1 handshake with non-zero RemoteIndex",
-				"from", via, "remoteIndex", h.RemoteIndex)
-			return
-		}
-		hm.beginHandshake(via, packet, h, msg1Info{validated: via.IsRelayed, received: len(packet)})
+		hm.beginHandshake(via, packet, h, in)
 		return
 	}
 
-	// Continuation message must match a pending handshake by index.
-	// Anything else is an orphaned packet (e.g., late retransmit after
-	// timeout) and is dropped.
+	// Continuation messages must match a pending handshake by index.
+	// Anything else is an orphaned packet (e.g., late retransmit after timeout) and is dropped.
 	if hh := hm.queryIndex(h.RemoteIndex); hh != nil {
-		hm.continueHandshake(via, hh, packet)
-		return
+		hm.continueHandshake(via, hh, packet, in.fragmented)
 	}
 }
 
@@ -352,7 +368,7 @@ func (hm *HandshakeManager) handleOutbound(vpnIp netip.Addr, attempt uint64, lig
 			"initiatorIndex", hh.hostinfo.localIndexId,
 			"durationNs", time.Since(hh.startTime).Nanoseconds(),
 		}
-		// hh.machine can be nil here if buildStage0Packet never succeeded
+		// hh.machine can be nil here if buildStage0Packet never got as far as making one
 		// (e.g., no certificate available). In that case there's no useful
 		// handshake metadata to log.
 		if hh.machine != nil {
@@ -557,6 +573,7 @@ func (hm *HandshakeManager) StartHandshake(vpnAddr netip.Addr, cacheCb func(*Han
 var (
 	ErrExistingHostInfo    = errors.New("existing hostinfo")
 	ErrAlreadySeen         = errors.New("already seen")
+	errPeerRefused         = errors.New("peer refused")
 	ErrLocalIndexCollision = errors.New("local index collision")
 )
 
@@ -673,6 +690,18 @@ func (hm *HandshakeManager) allocateIndex(hh *HandshakeHostInfo) (uint32, error)
 	return 0, errors.New("failed to generate unique localIndexId")
 }
 
+// settle is called when a pending handshake's Machine has taken a step, by whoever holds hh. A handshake is pending
+// for as long as its Machine has a message to send or to wait for, and no longer: one whose Machine is complete,
+// failed or abandoned leaves here, if nothing took it out before. By then a completed one has its tunnel, or was
+// dropped.
+func (hm *HandshakeManager) settle(hh *HandshakeHostInfo) {
+	switch hh.machine.State() {
+	case handshake.StateStart, handshake.StateAwaitingPeer:
+		return
+	}
+	hm.DeleteHostInfo(hh.hostinfo)
+}
+
 func (hm *HandshakeManager) DeleteHostInfo(hostinfo *HostInfo) {
 	hm.Lock()
 	defer hm.Unlock()
@@ -690,7 +719,9 @@ func (hm *HandshakeManager) unlockedDeleteHostInfo(hostinfo *HostInfo) {
 		hm.vpnIps = map[netip.Addr]*HandshakeHostInfo{}
 	}
 
-	delete(hm.indexes, hostinfo.localIndexId)
+	if cur, ok := hm.indexes[hostinfo.localIndexId]; ok && cur.hostinfo == hostinfo {
+		delete(hm.indexes, hostinfo.localIndexId)
+	}
 	if len(hm.indexes) == 0 {
 		hm.indexes = map[uint32]*HandshakeHostInfo{}
 	}
@@ -701,6 +732,21 @@ func (hm *HandshakeManager) unlockedDeleteHostInfo(hostinfo *HostInfo) {
 				"vpnAddrs": hostinfo.vpnAddrs, "indexNumber": hostinfo.localIndexId, "remoteIndexNumber": hostinfo.remoteIndexId},
 		)
 	}
+}
+
+// copyPending returns a copy of the hostinfo of the handshake pending with vpnAddr, or nil. The handshake changes
+// that hostinfo as it goes, so the copy is made while it can not.
+func (hm *HandshakeManager) copyPending(vpnAddr netip.Addr) *ControlHostInfo {
+	hh := hm.queryVpnIp(vpnAddr)
+	if hh == nil {
+		return nil
+	}
+	hh.Lock()
+	defer hh.Unlock()
+	hm.RLock()
+	defer hm.RUnlock()
+	ch := copyHostInfo(hh.hostinfo, hm.mainHostMap.GetPreferredRanges())
+	return &ch
 }
 
 func (hm *HandshakeManager) QueryVpnAddr(vpnIp netip.Addr) *HostInfo {
@@ -794,6 +840,12 @@ func hsTimeout(tries int64, interval time.Duration) time.Duration {
 
 // buildStage0Packet creates the initial handshake packet for the initiator.
 func (hm *HandshakeManager) buildStage0Packet(hh *HandshakeHostInfo) bool {
+	if hh.machine != nil {
+		// An earlier try failed after its Machine was attached. That Machine is spent and is not replaced, see
+		// HandshakeHostInfo.machine, so this handshake times out and the next packet starts another.
+		return false
+	}
+
 	cs := hm.f.pki.getCertState()
 	v := cs.DefaultVersion()
 	if hh.initiatingVersionOverride != cert.VersionPre1 {
@@ -817,7 +869,7 @@ func (hm *HandshakeManager) buildStage0Packet(hh *HandshakeHostInfo) bool {
 	machine, err := handshake.NewMachine(
 		v, cs.GetCredential,
 		hm.certVerifier(), func() (uint32, error) { return hm.allocateIndex(hh) },
-		true, header.HandshakeIXPSK0,
+		true, patternFor(cred.Cert.Curve()),
 	)
 	if err != nil {
 		hm.f.l.Error("Failed to create handshake machine",
@@ -825,6 +877,8 @@ func (hm *HandshakeManager) buildStage0Packet(hh *HandshakeHostInfo) bool {
 		return false
 	}
 
+	// Initiate allocates the index, which puts hh in hm.indexes, so the Machine is attached first.
+	hh.machine = machine
 	msg, err := machine.Initiate(nil)
 	if err != nil {
 		hm.f.l.Error("Failed to initiate handshake",
@@ -842,7 +896,6 @@ func (hm *HandshakeManager) buildStage0Packet(hh *HandshakeHostInfo) bool {
 	// continueHandshake. Pre-completion control surfaces guard with nil
 	// checks; the data plane never observes a pending hostinfo.
 	hh.hostinfo.HandshakePacket[handshakePacketStage0] = msg
-	hh.machine = machine
 	hh.ready = true
 	return true
 }
@@ -861,18 +914,69 @@ func (hm *HandshakeManager) beginHandshake(via ViaSender, packet []byte, h *head
 		return
 	}
 
+	// h may be a fragment's header, packet is always the message reassembled.
+	subtype := patternOf(h.Subtype)
+
+	// The Machine takes its index when it builds msg2. That reserves the index and makes hh findable under it, as it
+	// does for an initiator, so a pattern that goes on to a msg3 is already pending when msg2 leaves. hh is held
+	// until then, and stays pending after only if its Machine is waiting for the peer.
+	hostinfo := &HostInfo{
+		relayState: RelayState{
+			relays:         nil,
+			relayForByAddr: map[netip.Addr]*Relay{},
+			relayForByIdx:  map[uint32]*Relay{},
+		},
+	}
+	hh := &HandshakeHostInfo{hostinfo: hostinfo, startTime: time.Now()}
+	hh.Lock()
+	defer hh.Unlock()
+
+	// What the Machine asks once it has read msg1, before it builds msg2 or takes an index: is the peer's
+	// certificate good, will we talk to this peer, and is this a msg1 we answered before. A no fails the Machine.
+	var (
+		vpnAddrs            []netip.Addr
+		anyVpnAddrsInCommon bool
+		repeatOf            *HostInfo
+	)
+	verifyCert := hm.certVerifier()
+	accept := func(c cert.Certificate) (*cert.CachedCertificate, error) {
+		verified, err := verifyCert(c)
+		if err != nil {
+			return nil, err
+		}
+		var ok bool
+		if vpnAddrs, anyVpnAddrsInCommon, ok = hm.validatePeerCert(via, verified); !ok {
+			return nil, errPeerRefused
+		}
+		if repeatOf = hm.alreadyAnswered(vpnAddrs[0], packet[header.Len:]); repeatOf != nil {
+			return nil, ErrAlreadySeen
+		}
+		return verified, nil
+	}
+
 	machine, err := handshake.NewMachine(
 		v, cs.GetCredential,
-		hm.certVerifier(), func() (uint32, error) { return generateIndex(f.l) },
-		false, header.HandshakeIXPSK0,
+		accept, func() (uint32, error) { return hm.allocateIndex(hh) },
+		false, subtype,
 	)
 	if err != nil {
 		f.l.Error("Failed to create handshake machine", "from", via, "error", err)
 		return
 	}
+	hh.machine = machine
+	defer hm.settle(hh)
 
 	response, result, err := machine.ProcessPacket(nil, packet)
-	if err != nil {
+	switch {
+	case err == nil:
+	case errors.Is(err, ErrAlreadySeen):
+		// An initiator repeats msg1 until msg2 reaches it. A repeat gets the msg2 the first copy got.
+		hm.answerAlreadySeen(via, repeatOf, in)
+		return
+	case errors.Is(err, errPeerRefused):
+		// validatePeerCert said why.
+		return
+	default:
 		level := slog.LevelError
 		if errors.Is(err, cert.ErrBlockListed) {
 			level = slog.LevelDebug
@@ -882,48 +986,45 @@ func (hm *HandshakeManager) beginHandshake(via ViaSender, packet []byte, h *head
 		return
 	}
 
-	if result == nil {
-		// Multi-message pattern: the responder Machine would need to be
-		// registered in hm.indexes so a future inbound packet finds it via
-		// continueHandshake. The current manager doesn't do that yet, so
-		// fail loudly rather than silently dropping the in-flight handshake.
-		// TODO: support multi-message responder flows (XX, pqIX, etc.).
-		// See also the IX-shaped cipher key assignment in handshake.Machine.
+	if machine.State() == handshake.StateAwaitingPeer && !handshake.IsHybrid(subtype) {
+		// Only a hybrid pattern keeps a responder waiting for another message. Any other pattern that does not
+		// finish with msg1 has no pending responder for the next message to find, so fail loudly rather than
+		// silently dropping the in-flight handshake.
 		f.l.Error("multi-message handshake responder is not supported",
 			"from", via, "error", handshake.ErrMultiMessageUnsupported)
+		machine.Abandon()
 		return
 	}
 
-	remoteCert := result.RemoteCert
+	remoteCert := machine.PeerCert()
 	if remoteCert == nil {
 		f.l.Error("Handshake did not produce a peer certificate", "from", via)
+		machine.Abandon()
 		return
 	}
 
-	// Validate peer identity
-	vpnAddrs, anyVpnAddrsInCommon, ok := hm.validatePeerCert(via, remoteCert)
-	if !ok {
-		return
+	// A msg1 the fragment table reassembled is held by nothing else. One that came whole aliases the listener's
+	// incoming buffer, so that copy must stay.
+	msg1 := packet[header.Len:]
+	if !in.fragmented {
+		msg1 = bytes.Clone(msg1)
 	}
 
-	connState, err := newConnectionStateFromResult(result)
-	if err != nil {
-		f.l.Error("Discarding handshake with an invalid message index", "error", err, "vpnAddrs", vpnAddrs)
-		return
+	// hh can be found by its index already, so the rest of its hostinfo is filled in under the lock those who look
+	// through the indexes hold. Its msg1 goes in here and not before, so the check for a repeat never finds hh itself.
+	remotes := f.lightHouse.QueryCache(vpnAddrs)
+	hm.Lock()
+	hostinfo.remoteIndexId = machine.RemoteIndex()
+	hostinfo.vpnAddrs = vpnAddrs
+	hostinfo.remotes = remotes
+	// response was freshly allocated by ProcessPacket; safe to retain directly.
+	hostinfo.HandshakePacket = map[uint8][]byte{
+		handshakePacketStage0: msg1,
+		handshakePacketStage2: response,
 	}
-
-	hostinfo := &HostInfo{
-		ConnectionState:   connState,
-		localIndexId:      result.LocalIndex,
-		remoteIndexId:     result.RemoteIndex,
-		vpnAddrs:          vpnAddrs,
-		HandshakePacket:   make(map[uint8][]byte, 0),
-		lastHandshakeTime: result.HandshakeTime,
-		relayState: RelayState{
-			relays:         nil,
-			relayForByAddr: map[netip.Addr]*Relay{},
-			relayForByIdx:  map[uint32]*Relay{},
-		},
+	hm.Unlock()
+	if !via.IsRelayed {
+		hostinfo.SetRemote(via.UdpAddr)
 	}
 
 	msg := "Handshake message received"
@@ -937,43 +1038,63 @@ func (hm *HandshakeManager) beginHandshake(via ViaSender, packet []byte, h *head
 		"certVersion", remoteCert.Certificate.Version(),
 		"fingerprint", remoteCert.Fingerprint,
 		"issuer", remoteCert.Certificate.Issuer(),
-		"initiatorIndex", result.RemoteIndex,
-		"responderIndex", result.LocalIndex,
+		"initiatorIndex", hostinfo.remoteIndexId,
+		"responderIndex", hostinfo.localIndexId,
 		"handshake", m{"stage": uint64(machine.MessageIndex()), "style": header.SubTypeName(header.Handshake, machine.Subtype())},
 	)
 
-	// packet aliases the listener's incoming buffer, so this copy must stay.
-	hostinfo.HandshakePacket[handshakePacketStage0] = make([]byte, len(packet[header.Len:]))
-	copy(hostinfo.HandshakePacket[handshakePacketStage0], packet[header.Len:])
-
-	// response was freshly allocated by ProcessPacket; safe to retain directly.
-	if response != nil {
-		hostinfo.HandshakePacket[handshakePacketStage2] = response
-	}
-
-	hostinfo.remotes = f.lightHouse.QueryCache(vpnAddrs)
-	if !via.IsRelayed {
-		hostinfo.SetRemote(via.UdpAddr)
-	}
-	hostinfo.buildNetworks(f.myVpnNetworksTable, remoteCert.Certificate)
-
-	existing, err := hm.CheckAndComplete(hostinfo, f)
-	if err != nil {
-		hm.handleCheckAndCompleteError(err, existing, hostinfo, via, in)
+	if machine.State() == handshake.StateAwaitingPeer {
+		// The pattern has another message for us to read before the tunnel can come up.
+		hm.sendHandshakeResponse(via, response, hostinfo, false, in)
 		return
 	}
-
-	hm.sendHandshakeResponse(via, response, hostinfo, false, in)
-	hostinfo.remotes.RefreshFromHandshake(vpnAddrs)
-
-	// Don't wait for UpdateWorker
-	if f.lightHouse.IsAnyLighthouseAddr(vpnAddrs) {
-		f.lightHouse.TriggerUpdate()
+	if hm.finishResponder(via, hostinfo, result, subtype, in) {
+		hm.sendHandshakeResponse(via, response, hostinfo, false, in)
 	}
 }
 
-// continueHandshake feeds an incoming packet to an existing pending handshake Machine.
-func (hm *HandshakeManager) continueHandshake(via ViaSender, hh *HandshakeHostInfo, packet []byte) {
+// finishResponder brings up the tunnel of a handshake we answered, once its Machine is done: after msg1 for a pattern
+// that ends there, after the last message for one that goes on. It reports whether the tunnel is up; when it is not,
+// a conflict with a tunnel we already have, that has been dealt with. in says how the message that finished the
+// handshake arrived.
+func (hm *HandshakeManager) finishResponder(via ViaSender, hostinfo *HostInfo, result *handshake.Result, subtype header.MessageSubType, in msg1Info) bool {
+	f := hm.f
+	connState, err := newConnectionStateFromResult(result)
+	if err != nil {
+		f.l.Error("Discarding handshake with an invalid message index", "error", err, "vpnAddrs", hostinfo.vpnAddrs)
+		return false
+	}
+	hostinfo.ConnectionState = connState
+	hostinfo.lastHandshakeTime = result.HandshakeTime
+	hostinfo.buildNetworks(f.myVpnNetworksTable, result.RemoteCert.Certificate)
+
+	existing, err := hm.CheckAndComplete(hostinfo, f)
+	if err != nil {
+		hm.handleCheckAndCompleteError(err, existing, hostinfo, via, subtype, in)
+		return false
+	}
+
+	hostinfo.remotes.RefreshFromHandshake(hostinfo.vpnAddrs)
+	// Don't wait for UpdateWorker
+	if f.lightHouse.IsAnyLighthouseAddr(hostinfo.vpnAddrs) {
+		f.lightHouse.TriggerUpdate()
+	}
+	return true
+}
+
+// continueHandshake feeds a whole handshake message to the handshake pending under its index.
+// That handshake's role says which message it reads next: an initiator msg2, a hybrid responder msg3.
+func (hm *HandshakeManager) continueHandshake(via ViaSender, hh *HandshakeHostInfo, packet []byte, fragmented bool) {
+	if !hh.machine.Initiator() {
+		hm.continueAsResponder(via, hh, packet, fragmented)
+	} else {
+		hm.continueAsInitiator(via, hh, packet, fragmented)
+	}
+}
+
+// continueAsInitiator feeds an incoming packet to an initiator's pending handshake Machine. fragmented says the packet
+// came as fragments, so its sender reads them too.
+func (hm *HandshakeManager) continueAsInitiator(via ViaSender, hh *HandshakeHostInfo, packet []byte, fragmented bool) {
 	f := hm.f
 
 	hh.Lock()
@@ -1008,16 +1129,19 @@ func (hm *HandshakeManager) continueHandshake(via ViaSender, hh *HandshakeHostIn
 		return
 	}
 
+	// From here the handshake stays pending only if its Machine still waits for the peer: every return below that
+	// leaves the Machine complete or failed drops it, unless its tunnel came up first.
+	defer hm.settle(hh)
+
 	response, result, err := machine.ProcessPacket(nil, packet)
 	if err != nil {
 		if errors.Is(err, cert.ErrBlockListed) {
 			hm.metricRejectedBlocklisted.Inc(1)
 		}
 		// Recoverable errors are routine noise, log at Debug. Fatal errors get a Warn.
-		if machine.Failed() {
+		if machine.State() == handshake.StateFailed {
 			f.l.Warn("Failed to process handshake packet, abandoning",
 				"vpnAddrs", hostinfo.vpnAddrs, "from", via, "error", err)
-			hm.DeleteHostInfo(hostinfo)
 		} else {
 			f.l.Debug("Failed to process handshake packet",
 				"vpnAddrs", hostinfo.vpnAddrs, "from", via, "error", err)
@@ -1025,11 +1149,10 @@ func (hm *HandshakeManager) continueHandshake(via ViaSender, hh *HandshakeHostIn
 		return
 	}
 
-	if response != nil {
-		hm.sendHandshakeResponse(via, response, hostinfo, false, msg1Info{validated: true})
-	}
-
-	if result == nil {
+	if machine.State() == handshake.StateAwaitingPeer {
+		if response != nil {
+			hm.sendHandshakeResponse(via, response, hostinfo, false, msg1Info{validated: true})
+		}
 		return
 	}
 
@@ -1037,7 +1160,6 @@ func (hm *HandshakeManager) continueHandshake(via ViaSender, hh *HandshakeHostIn
 	cs, err := newConnectionStateFromResult(result)
 	if err != nil {
 		f.l.Error("Discarding handshake with an invalid message index", "error", err, "vpnAddrs", hostinfo.vpnAddrs)
-		hm.DeleteHostInfo(hostinfo)
 		return
 	}
 	hostinfo.ConnectionState = cs
@@ -1046,7 +1168,6 @@ func (hm *HandshakeManager) continueHandshake(via ViaSender, hh *HandshakeHostIn
 	if remoteCert == nil {
 		f.l.Error("Handshake completed without peer certificate",
 			"vpnAddrs", hostinfo.vpnAddrs, "from", via)
-		hm.DeleteHostInfo(hostinfo)
 		return
 	}
 
@@ -1080,7 +1201,6 @@ func (hm *HandshakeManager) continueHandshake(via ViaSender, hh *HandshakeHostIn
 				"issuer", remoteCert.Certificate.Issuer(),
 				"handshake", m{"stage": uint64(machine.MessageIndex()), "style": header.SubTypeName(header.Handshake, machine.Subtype())},
 			)
-			hm.DeleteHostInfo(hostinfo)
 			return
 		}
 		vpnAddrs[i] = network.Addr()
@@ -1104,6 +1224,7 @@ func (hm *HandshakeManager) continueHandshake(via ViaSender, hh *HandshakeHostIn
 			"handshake", m{"stage": uint64(machine.MessageIndex()), "style": header.SubTypeName(header.Handshake, machine.Subtype())},
 		)
 
+		// This one has to be gone before the next can start, so it does not wait for settle.
 		hm.DeleteHostInfo(hostinfo)
 		hm.StartHandshake(hostinfo.vpnAddrs[0], func(newHH *HandshakeHostInfo) {
 			newHH.hostinfo.remotes.BlockRemote(via)
@@ -1117,6 +1238,12 @@ func (hm *HandshakeManager) continueHandshake(via ViaSender, hh *HandshakeHostIn
 		return
 	}
 
+	hostinfo.vpnAddrs = vpnAddrs
+	hostinfo.buildNetworks(f.myVpnNetworksTable, remoteCert.Certificate)
+
+	hm.Complete(hostinfo, f)
+
+	// Complete took the handshake out of the pending hostmap, so nothing is added to its stored packets any more.
 	duration := time.Since(hh.startTime).Nanoseconds()
 	msg := "Handshake message received"
 	if !anyVpnAddrsInCommon {
@@ -1136,10 +1263,11 @@ func (hm *HandshakeManager) continueHandshake(via ViaSender, hh *HandshakeHostIn
 		"sentCachedPackets", len(hh.packetStore),
 	)
 
-	hostinfo.vpnAddrs = vpnAddrs
-	hostinfo.buildNetworks(f.myVpnNetworksTable, remoteCert.Certificate)
-
-	hm.Complete(hostinfo, f)
+	// A three message pattern finishes with our msg3, which goes out before any
+	// cached packets do and keeps going until the responder is heard from.
+	if response != nil && !hm.startHybridConfirm(via, hostinfo, response, result.MessageIndex, fragmented) {
+		return
+	}
 
 	if len(hh.packetStore) > 0 {
 		if f.l.Enabled(context.Background(), slog.LevelDebug) {
@@ -1239,7 +1367,8 @@ func (hm *HandshakeManager) sendHandshakeResponse(via ViaSender, msg []byte, hos
 		"initiatorIndex", hostinfo.remoteIndexId,
 		"responderIndex", hostinfo.localIndexId,
 	}
-	if peerCert := hostinfo.ConnectionState.peerCert; peerCert != nil {
+	if cs := hostinfo.ConnectionState; cs != nil && cs.peerCert != nil {
+		peerCert := cs.peerCert
 		logFields = append(logFields,
 			"certName", peerCert.Certificate.Name(),
 			"certVersion", peerCert.Certificate.Version(),
@@ -1284,14 +1413,23 @@ func (hm *HandshakeManager) sendHandshakeResponse(via ViaSender, msg []byte, hos
 		hostinfo.relayState.InsertRelayTo(via.relayHI.vpnAddrs[0])
 		via.relayHI.relayState.UpdateRelayForByIdxState(via.relay.LocalIndex, Established)
 	}
-	if err := hm.sendFragmented(now, later, send, repairOwner{hostinfo: hostinfo}); err != nil {
+	if err := hm.sendFragmented(now, later, send, responseRepairOwner(hostinfo)); err != nil {
 		f.l.Error("Failed to send handshake message", append(logFields, "error", err)...)
 		return
 	}
 	f.l.Info("Handshake message sent", logFields...)
 }
 
-// answerAlreadySeen answers a repeat of the msg1 that made existing, arriving by
+// responseRepairOwner is the owner of the delayed repair for a responder's msg2. Where msg2 ends the handshake, as in
+// IX, the responder has its tunnel before it sends msg2 and nothing later says the initiator got it, so the repair is
+// wanted for as long as the tunnel lives. A responder still waiting for msg3 has no keys yet, and msg3 proves msg2
+// arrived, so its repair is wanted only while the handshake is pending.
+func responseRepairOwner(hostinfo *HostInfo) repairOwner {
+	return repairOwner{hostinfo: hostinfo, pendingOnly: hostinfo.ConnectionState == nil}
+}
+
+// answerAlreadySeen answers a repeat of the msg1 existing answered, existing being
+// the tunnel it made or a hybrid responder still waiting for msg3, arriving by
 // via: the initiator retried before the response reached it. A repeat arriving
 // unfragmented is checked as a new msg1 is before it gets here, a fragmented one
 // recognised by answerRepeat is not, so both are held to the remote allow list
@@ -1303,7 +1441,8 @@ func (hm *HandshakeManager) answerAlreadySeen(via ViaSender, existing *HostInfo,
 			"vpnAddrs", existing.vpnAddrs, "from", via)
 		return
 	}
-	if existing.SetRemoteIfPreferred(hm.mainHostMap, via) {
+	// A hybrid responder still waiting for msg3 has no tunnel to move or test yet; msg3 sets its remote.
+	if existing.ConnectionState != nil && existing.SetRemoteIfPreferred(hm.mainHostMap, via) {
 		f.SendMessageToVpnAddr(header.Test, header.TestRequest, existing.vpnAddrs[0], []byte(""), make([]byte, 12, 12), make([]byte, mtu))
 	}
 	// Resend the original response. The peer is committed to that response's
@@ -1315,13 +1454,13 @@ func (hm *HandshakeManager) answerAlreadySeen(via ViaSender, existing *HostInfo,
 }
 
 // handleCheckAndCompleteError handles errors from CheckAndComplete.
-// This only fires from the responder-side beginHandshake path, after the
-// peer cert has been validated and ConnectionState populated, so peerCert
-// is always non-nil for the cases that log it.
-func (hm *HandshakeManager) handleCheckAndCompleteError(err error, existing, hostinfo *HostInfo, via ViaSender, in msg1Info) {
+// This only fires from finishResponder, after the peer cert has been
+// validated and ConnectionState populated, so peerCert is always non-nil
+// for the cases that log it.
+func (hm *HandshakeManager) handleCheckAndCompleteError(err error, existing, hostinfo *HostInfo, via ViaSender, subtype header.MessageSubType, in msg1Info) {
 	f := hm.f
 	peerCert := hostinfo.ConnectionState.peerCert
-	hsFields := m{"stage": uint64(1), "style": header.SubTypeName(header.Handshake, header.HandshakeIXPSK0)}
+	hsFields := m{"stage": uint64(1), "style": header.SubTypeName(header.Handshake, subtype)}
 
 	switch err {
 	case ErrAlreadySeen:
