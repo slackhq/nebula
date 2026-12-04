@@ -54,7 +54,7 @@ type curveInfo struct {
 	signingPublicKey func(sk []byte) ([]byte, error)
 	// publicKey derives a host's public key from its private key.
 	publicKey func(sk []byte) ([]byte, error)
-	// checkPublicKey, if set, reports whether a CA's (isCA) or host's public key is well formed.
+	// checkPublicKey reports whether a CA's (isCA) or host's public key is well formed.
 	checkPublicKey func(isCA bool, pk []byte) bool
 	// generateKeypair makes a host keypair, generateSigningKeypair a CA keypair.
 	generateKeypair        func() (pub, priv []byte, err error)

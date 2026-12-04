@@ -5,7 +5,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
-	"errors"
 	"fmt"
 	"net/netip"
 	"slices"
@@ -349,14 +348,8 @@ func (c *certificateV2) fromTBSCertificate(t *TBSCertificate) error {
 }
 
 func (c *certificateV2) validate() error {
-	ci := curves[c.curve]
-	if ci == nil {
-		return ErrUnknownCurve
-	}
-	if ci.checkPublicKey == nil {
-		return errors.New("missing checkPublicKey")
-	}
-	if !ci.checkPublicKey(c.details.isCA, c.publicKey) {
+	// A certificate on a curve this version does not know still parses, see CheckKnownCurve, with its key unchecked.
+	if ci := curves[c.curve]; ci != nil && !ci.checkPublicKey(c.details.isCA, c.publicKey) {
 		return ErrInvalidPublicKey
 	}
 
