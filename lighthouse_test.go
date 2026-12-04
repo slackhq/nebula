@@ -923,12 +923,12 @@ func TestLighthouse_PunchNotificationDoesNotCloseLockCycle(t *testing.T) {
 	go loop(func() {
 		idx++
 		hi := &HostInfo{
-			vpnAddrs:        []netip.Addr{inbound},
-			localIndexId:    idx,
-			remoteIndexId:   idx,
-			remotes:         lh.QueryCache([]netip.Addr{inbound}),
-			HandshakePacket: map[uint8][]byte{handshakePacketStage0: {byte(idx)}},
+			vpnAddrs:      []netip.Addr{inbound},
+			localIndexId:  idx,
+			remoteIndexId: idx,
+			remotes:       lh.QueryCache([]netip.Addr{inbound}),
 		}
+		hi.setHandshakePackets([]byte{byte(idx)}, nil)
 		if _, err := hm.CheckAndComplete(hi, f); err == nil {
 			mainHM.DeleteHostInfo(hi)
 		}
