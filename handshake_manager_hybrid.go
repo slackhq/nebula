@@ -3,7 +3,6 @@ package nebula
 import (
 	"bytes"
 	"context"
-	"errors"
 	"log/slog"
 	"net/netip"
 	"time"
@@ -32,18 +31,13 @@ import (
 //     symbols until something from the responder decrypts, and if nothing does
 //     within the handshake timeout the tunnel is closed.
 
-const (
-	// hybridMsg3MaxLen bounds the msg3 a pending responder reassembles. msg3 is
-	// a ciphertext and two tags, about 1.6KB.
-	hybridMsg3MaxLen = 4096
-)
-
 // hybridConfirm is an initiator's completed hybrid handshake that has not yet
 // heard from the responder. It is held by its own timer between checks, see
 // checkHybridConfirm, and by nothing once it is settled.
 type hybridConfirm struct {
 	hostinfo     *HostInfo
-	sender       *fragment.Sender
+	msg3         []byte           // msg3 as one packet
+	sender       *fragment.Sender // msg3 as fragments, when it travels so
 	send         func([]byte) error
 	handshakeLen uint64 // messages the handshake took, which the replay window was seeded with
 	attempts     int64  // times msg3 was sent
@@ -66,16 +60,6 @@ func patternFor(curve cert.Curve) header.MessageSubType {
 		return header.HandshakeIXHybrid
 	}
 	return header.HandshakeIXPSK0
-}
-
-// ownPattern is the handshake pattern this node makes, by the curve of its certificate, and 0 when it has none.
-func (hm *HandshakeManager) ownPattern() header.MessageSubType {
-	cs := hm.f.pki.getCertState()
-	cred := cs.GetCredential(cs.DefaultVersion())
-	if cred == nil {
-		return 0
-	}
-	return patternFor(cred.Cert.Curve())
 }
 
 // answersPattern reports whether this node can answer a msg1 of subtype: a hybrid one only on a hybrid curve, a
@@ -161,14 +145,17 @@ func (hm *HandshakeManager) awaitMsg3(via ViaSender, machine *handshake.Machine,
 		return
 	}
 
+	// A msg1 the fragment table reassembled is held by nothing else. One that came whole is in the listener's buffer.
+	msg1 := packet[header.Len:]
+	if !in.fragmented {
+		msg1 = bytes.Clone(msg1)
+	}
 	hostinfo := &HostInfo{
 		localIndexId:  machine.LocalIndex(),
 		remoteIndexId: rh.RemoteIndex,
 		vpnAddrs:      vpnAddrs,
-		// A hybrid msg1 is always fragmented, so packet is the one the fragment
-		// table reassembled, not the listener's buffer, and nothing else holds it.
 		HandshakePacket: map[uint8][]byte{
-			handshakePacketStage0: packet[header.Len:],
+			handshakePacketStage0: msg1,
 			handshakePacketStage2: response,
 		},
 		relayState: RelayState{
@@ -218,42 +205,16 @@ func (hm *HandshakeManager) awaitMsg3(via ViaSender, machine *handshake.Machine,
 	hm.sendHandshakeResponse(via, response, hostinfo, false, in)
 }
 
-// continueHybridResponder collects msg3 fragments for hh, a pending responder, and
-// completes the tunnel once they decode and verify.
-func (hm *HandshakeManager) continueHybridResponder(via ViaSender, hh *HandshakeHostInfo, h *header.H, fh fragment.Header, sym []byte) {
-	if fh.MsgLen > hybridMsg3MaxLen {
-		return
-	}
-
+// continueAsResponder reads msg3 for hh, a pending responder, and completes
+// the tunnel once it verifies. fragmented says msg3 came as fragments.
+func (hm *HandshakeManager) continueAsResponder(via ViaSender, hh *HandshakeHostInfo, packet []byte, fragmented bool) {
 	hh.Lock()
 	defer hh.Unlock()
-	if !hm.stillPending(hh, h.RemoteIndex) || fh.FragID != hh.hostinfo.remoteIndexId {
+	if !hm.stillPending(hh, hh.hostinfo.localIndexId) {
 		return
 	}
 
-	if hh.msg3 == nil {
-		a, err := fragment.NewAssembly(fh)
-		if err != nil {
-			return
-		}
-		hh.msg3 = a
-	}
-	ready, err := hh.msg3.Add(fh, sym)
-	if errors.Is(err, fragment.ErrMismatch) {
-		hh.msg3 = nil
-		return
-	}
-	if err != nil || !ready {
-		return
-	}
-	pkt, err := hh.msg3.Decode(make([]byte, header.Len))
-	hh.msg3 = nil
-	if err != nil {
-		hm.l.Debug("failed to decode handshake fragments", "from", via, "error", err)
-		return
-	}
-
-	_, result, err := hh.machine.ProcessPacket(nil, reassembled(h, pkt))
+	_, result, err := hh.machine.ProcessPacket(nil, packet)
 	if err != nil {
 		if hh.machine.Failed() {
 			hm.l.Warn("Failed to process handshake packet, abandoning",
@@ -268,12 +229,12 @@ func (hm *HandshakeManager) continueHybridResponder(via ViaSender, hh *Handshake
 	if result == nil {
 		return
 	}
-	hm.completeHybridResponder(via, hh, result)
+	hm.completeHybridResponder(via, hh, result, fragmented)
 }
 
 // completeHybridResponder brings up the tunnel of a responder whose msg3 verified.
 // The caller must hold hh.Lock.
-func (hm *HandshakeManager) completeHybridResponder(via ViaSender, hh *HandshakeHostInfo, result *handshake.Result) {
+func (hm *HandshakeManager) completeHybridResponder(via ViaSender, hh *HandshakeHostInfo, result *handshake.Result, fragmented bool) {
 	f := hm.f
 	hostinfo := hh.hostinfo
 	machine := hh.machine
@@ -301,7 +262,7 @@ func (hm *HandshakeManager) completeHybridResponder(via ViaSender, hh *Handshake
 
 	existing, err := hm.CheckAndComplete(hostinfo, handshakePacketStage0, f)
 	if err != nil {
-		hm.handleCheckAndCompleteError(err, existing, hostinfo, via, machine.Subtype(), msg1Info{fragmented: true, validated: true})
+		hm.handleCheckAndCompleteError(err, existing, hostinfo, via, machine.Subtype(), msg1Info{fragmented: fragmented, validated: true})
 		return
 	}
 
@@ -386,8 +347,8 @@ func (hm *HandshakeManager) expireHybridResponders(now time.Time) {
 
 // startHybridConfirm sends an initiator's msg3 and keeps resending it until the
 // responder is heard from on the new tunnel. It returns false, having closed the
-// tunnel, when msg3 can not be sent at all.
-func (hm *HandshakeManager) startHybridConfirm(via ViaSender, hostinfo *HostInfo, msg3 []byte, handshakeLen uint64) bool {
+// tunnel, when msg3 can not be sent at all. answeringFragments says msg2 came as fragments.
+func (hm *HandshakeManager) startHybridConfirm(via ViaSender, hostinfo *HostInfo, msg3 []byte, handshakeLen uint64, answeringFragments bool) bool {
 	// The tunnel is already up. If msg3 can not go out at all, the responder can never complete it and nothing would
 	// ever close it, so close it now and let the next packet start over.
 	fail := func(msg string, err error) bool {
@@ -395,31 +356,39 @@ func (hm *HandshakeManager) startHybridConfirm(via ViaSender, hostinfo *HostInfo
 		hm.f.closeTunnel(hostinfo)
 		return false
 	}
-	s, err := fragment.NewSender(msg3, hostinfo.localIndexId)
-	if err != nil {
-		return fail("Failed to fragment handshake", err)
+	c := &hybridConfirm{hostinfo: hostinfo, msg3: msg3, handshakeLen: handshakeLen}
+	var err error
+	if hm.shouldFragment(len(msg3), answeringFragments) {
+		if c.sender, err = fragment.NewSender(msg3, hostinfo.localIndexId); err != nil {
+			return fail("Failed to fragment handshake", err)
+		}
 	}
-	send, err := hm.sendTo(via)
-	if err != nil {
+	if c.send, err = hm.sendTo(via); err != nil {
 		return fail("Failed to send handshake message", err)
 	}
 
-	hm.sendHybridMsg3(&hybridConfirm{hostinfo: hostinfo, sender: s, send: send, handshakeLen: handshakeLen})
+	hm.sendHybridMsg3(c)
 	return true
 }
 
-// sendHybridMsg3 sends msg3, fresh symbols each time, and has checkHybridConfirm look in on it after a wait that grows
-// with every send, as an initiator's wait between msg1s does.
+// sendHybridMsg3 sends msg3, as fragments fresh symbols each time, and has checkHybridConfirm look in on it after a
+// wait that grows with every send, as an initiator's wait between msg1s does.
 func (hm *HandshakeManager) sendHybridMsg3(c *hybridConfirm) {
 	c.attempts++
-	pkts, later, err := c.sender.Attempt(fragment.DefaultRepair(c.sender.Layout().K))
-	if err == nil {
+	pkts := [][]byte{c.msg3}
+	var err error
+	if c.sender != nil {
 		// The repair goes out with the data rather than after the repair delay: the
 		// packets cached during the handshake go out right behind msg3, and the
 		// responder drops whatever arrives before msg3 completes. With the repair
 		// trailing, losing either data fragment would cost them. msg3 is a few
 		// packets, too short for the tail drop the delay guards against.
-		err = hm.sendFragmented(append(pkts, later...), nil, c.send, repairOwner{})
+		var later [][]byte
+		pkts, later, err = c.sender.Attempt(fragment.DefaultRepair(c.sender.Layout().K))
+		pkts = append(pkts, later...)
+	}
+	if err == nil {
+		err = hm.sendFragmented(pkts, nil, c.send, repairOwner{})
 	}
 	if err != nil {
 		c.hostinfo.logger(hm.l).Debug("Failed to send handshake message", "error", err)

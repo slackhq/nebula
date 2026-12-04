@@ -119,8 +119,7 @@ type HandshakeHostInfo struct {
 	msg2           [fragMsg2Slots]msg2Slot // msg2 fragments being reassembled, per responder; an array, one slot is used nearly always
 	cookieResendAt time.Time               // last resend prompted by a cookie reply
 
-	responder bool               // A responder's hybrid handshake waiting for msg3; set before it is registered, never after
-	msg3      *fragment.Assembly // msg3 fragments being reassembled, for such a responder
+	responder bool // A responder's hybrid handshake waiting for msg3; set before it is registered, never after
 }
 
 func (hh *HandshakeHostInfo) cachePacket(l *slog.Logger, t header.MessageType, st header.MessageSubType, packet []byte, f packetCallback, m *cachedPacketMetrics) {
@@ -281,11 +280,8 @@ func (hm *HandshakeManager) HandleIncoming(via ViaSender, packet []byte, h *head
 	// don't yet support) are dropped here rather than silently routed through
 	// the IX path. Add a case when introducing a new pattern.
 	switch h.Subtype {
-	case header.HandshakeIXPSK0, header.HandshakeIXPSK0Fragmented, header.HandshakeIXHybridFragmented:
+	case header.HandshakeIXPSK0, header.HandshakeIXPSK0Fragmented, header.HandshakeIXHybrid, header.HandshakeIXHybridFragmented:
 		// supported
-	case header.HandshakeIXHybrid:
-		hm.l.Debug("dropping hybrid handshake that is not fragmented", "from", via)
-		return
 	default:
 		hm.l.Debug("dropping handshake with unsupported subtype",
 			"from", via, "subtype", h.Subtype)
@@ -300,18 +296,18 @@ func (hm *HandshakeManager) HandleIncoming(via ViaSender, packet []byte, h *head
 		}
 	}
 
-	if pattern, fragmented := header.FragmentedPattern(h.Subtype); fragmented {
-		// never leaves out fragments of this node's own classical pattern. A hybrid node's pattern has no other form,
-		// so it takes them anyway; fragments of a pattern this node does not make are dropped by answersPattern or
-		// match nothing pending.
-		if hm.fragConfig().mode == fragmentNever && !(handshake.IsHybrid(pattern) && pattern == hm.ownPattern()) {
+	if _, fragmented := header.FragmentedPattern(h.Subtype); fragmented {
+		if hm.fragConfig().mode == fragmentNever {
 			hm.l.Debug("dropping fragmented handshake, handshakes.fragment is never", "from", via)
 			return
 		}
 		hm.handleFragment(via, packet, h)
-		return
+	} else {
+		hm.handleNotAFragment(via, packet, h)
 	}
+}
 
+func (hm *HandshakeManager) handleNotAFragment(via ViaSender, packet []byte, h *header.H) {
 	// First message of a new handshake. The wire format requires RemoteIndex
 	// to be zero here (the initiator has no responder index to fill in yet),
 	// and generateIndex never allocates 0, so any non-zero RemoteIndex on a
@@ -332,9 +328,9 @@ func (hm *HandshakeManager) HandleIncoming(via ViaSender, packet []byte, h *head
 
 	// Continuation message must match a pending handshake by index.
 	// Anything else is an orphaned packet (e.g., late retransmit after
-	// timeout) and is dropped. A hybrid responder reads only fragments.
-	if hh := hm.queryIndex(h.RemoteIndex); hh != nil && !hh.responder {
-		hm.continueHandshake(via, hh, packet)
+	// timeout) and is dropped.
+	if hh := hm.queryIndex(h.RemoteIndex); hh != nil {
+		hm.continueHandshake(via, hh, packet, false)
 		return
 	}
 }
@@ -1013,8 +1009,19 @@ func (hm *HandshakeManager) stillPending(hh *HandshakeHostInfo, index uint32) bo
 	return ok && cur == hh
 }
 
-// continueHandshake feeds an incoming packet to an existing pending handshake Machine.
-func (hm *HandshakeManager) continueHandshake(via ViaSender, hh *HandshakeHostInfo, packet []byte) {
+// continueHandshake feeds a whole handshake message to the handshake pending under its index.
+// That handshake's role says which message it reads next: an initiator msg2, a hybrid responder msg3.
+func (hm *HandshakeManager) continueHandshake(via ViaSender, hh *HandshakeHostInfo, packet []byte, fragmented bool) {
+	if hh.responder {
+		hm.continueAsResponder(via, hh, packet, fragmented)
+	} else {
+		hm.continueAsInitiator(via, hh, packet, fragmented)
+	}
+}
+
+// continueAsInitiator feeds an incoming packet to an initiator's pending handshake Machine. fragmented says the packet
+// came as fragments, so its sender reads them too.
+func (hm *HandshakeManager) continueAsInitiator(via ViaSender, hh *HandshakeHostInfo, packet []byte, fragmented bool) {
 	f := hm.f
 
 	hh.Lock()
@@ -1183,7 +1190,7 @@ func (hm *HandshakeManager) continueHandshake(via ViaSender, hh *HandshakeHostIn
 
 	// A three message pattern finishes with our msg3, which goes out before any
 	// cached packets do and keeps going until the responder is heard from.
-	if response != nil && !hm.startHybridConfirm(via, hostinfo, response, result.MessageIndex) {
+	if response != nil && !hm.startHybridConfirm(via, hostinfo, response, result.MessageIndex, fragmented) {
 		return
 	}
 
@@ -1308,7 +1315,7 @@ func (hm *HandshakeManager) sendHandshakeResponse(via ViaSender, msg []byte, hos
 	}
 
 	now, later := [][]byte{msg}, [][]byte(nil)
-	if hm.shouldFragment(subtype, len(msg), in.fragmented) {
+	if hm.shouldFragment(len(msg), in.fragmented) {
 		now, later, err = fragmentResponse(msg, hostinfo, in.budget())
 		// Fragments, or a budget to fit them in, are only reached for a subtype with a fragmented form.
 		fragmented, _ := header.FragmentedSubtype(subtype)
