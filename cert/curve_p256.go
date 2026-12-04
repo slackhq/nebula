@@ -56,7 +56,9 @@ func init() {
 		alternateSignature: p256.Swap,
 		signingPublicKey:   p256PublicKey,
 		publicKey:          p256PublicKey,
-		generateKeypair:    p256Keypair,
+		// A host's and a CA's key are both an uncompressed point; whether it is on the curve is left to its first use.
+		checkPublicKey:  func(_ bool, pk []byte) bool { return len(pk) == 65 },
+		generateKeypair: p256Keypair,
 		generateSigningKeypair: func() (pub, priv []byte, err error) {
 			// ecdh.PrivateKey lets us get at the encoded bytes, even though we aren't using ECDH here.
 			key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)

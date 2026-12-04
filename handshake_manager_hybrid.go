@@ -106,40 +106,11 @@ func (hm *HandshakeManager) alreadyAnswered(addr netip.Addr, msg1 []byte) *HostI
 	hm.RLock()
 	defer hm.RUnlock()
 	for _, hh := range hm.indexes {
-		if hh.awaitingMsg3 && bytes.Equal(hh.hostinfo.HandshakePacket[handshakePacketStage0], msg1) {
+		if !hh.machine.Initiator() && bytes.Equal(hh.hostinfo.HandshakePacket[handshakePacketStage0], msg1) {
 			return hh.hostinfo
 		}
 	}
 	return nil
-}
-
-// awaitMsg3 keeps a responder's hybrid handshake pending after msg1, under the
-// local index the Machine put in msg2, and sends msg2.
-func (hm *HandshakeManager) awaitMsg3(via ViaSender, hostinfo *HostInfo, machine *handshake.Machine, in msg1Info) {
-	// A repeat of a msg1 we already answered, the initiator having retried before msg2 reached it, is answered with
-	// the msg2 it already has, as a classical repeat is, rather than starting a second handshake for it.
-	if existing := hm.alreadyAnswered(hostinfo.vpnAddrs[0], hostinfo.HandshakePacket[handshakePacketStage0]); existing != nil {
-		hm.answerAlreadySeen(via, existing, in)
-		return
-	}
-	hh := &HandshakeHostInfo{
-		hostinfo:     hostinfo,
-		startTime:    time.Now(),
-		machine:      machine,
-		awaitingMsg3: true,
-	}
-
-	// msg3 finds hh as soon as it is registered, so hold it until msg2 is on its way.
-	hh.Lock()
-	defer hh.Unlock()
-	if !hm.registerHybridResponder(hh) {
-		// The index is in msg2 already, so drop the handshake as a classical responder does; the initiator's retry
-		// gets another.
-		hm.l.Error("Failed to add HostInfo due to localIndex collision",
-			"vpnAddrs", hostinfo.vpnAddrs, "from", via, "responderIndex", hostinfo.localIndexId)
-		return
-	}
-	hm.sendHandshakeResponse(via, hostinfo.HandshakePacket[handshakePacketStage2], hostinfo, false, in)
 }
 
 // continueAsResponder reads msg3 for hh, a pending responder, and brings the
@@ -152,22 +123,22 @@ func (hm *HandshakeManager) continueAsResponder(via ViaSender, hh *HandshakeHost
 		return
 	}
 
+	defer hm.settle(hh)
+
 	_, result, err := hh.machine.ProcessPacket(nil, packet)
 	if err != nil {
-		if hh.machine.Failed() {
+		if hh.machine.State() == handshake.StateFailed {
 			hm.l.Warn("Failed to process handshake packet, abandoning",
 				"vpnAddrs", hh.hostinfo.vpnAddrs, "from", via, "error", err)
-			hm.forgetHybridResponder(hh)
 		} else {
 			hm.l.Debug("Failed to process handshake packet",
 				"vpnAddrs", hh.hostinfo.vpnAddrs, "from", via, "error", err)
 		}
 		return
 	}
-	if result == nil {
+	if hh.machine.State() == handshake.StateAwaitingPeer {
 		return
 	}
-	defer hm.forgetHybridResponder(hh)
 
 	// The initiator sends msg3 by the path its msg2 got through, so that path
 	// works both ways: send by it. A relayed msg3 also means the direct address
@@ -211,49 +182,13 @@ func (hm *HandshakeManager) sendHybridTest(hostinfo *HostInfo, st header.Message
 	hm.f.send(header.Test, st, cs, hostinfo, []byte{}, make([]byte, 12, 12), out)
 }
 
-// registerHybridResponder makes hh findable by its local index, for msg3. It reports false when the index is taken.
-func (hm *HandshakeManager) registerHybridResponder(hh *HandshakeHostInfo) bool {
-	hm.mainHostMap.RLock()
-	defer hm.mainHostMap.RUnlock()
-	hm.Lock()
-	defer hm.Unlock()
-
-	index := hh.hostinfo.localIndexId
-	_, inPending := hm.indexes[index]
-	_, inMain := hm.mainHostMap.Indexes[index]
-	if inPending || inMain {
-		return false
-	}
-	hm.indexes[index] = hh
-	return true
-}
-
-// forgetHybridResponder releases a pending responder's index.
-func (hm *HandshakeManager) forgetHybridResponder(hh *HandshakeHostInfo) {
-	hm.Lock()
-	defer hm.Unlock()
-	idx := hh.hostinfo.localIndexId
-	if hm.indexes[idx] == hh {
-		delete(hm.indexes, idx)
-	}
-}
-
-// isHybridResponder reports whether index belongs to a responder still waiting
-// for msg3, whose initiator may already be sending data.
-func (hm *HandshakeManager) isHybridResponder(index uint32) bool {
-	hm.RLock()
-	defer hm.RUnlock()
-	hh := hm.indexes[index]
-	return hh != nil && hh.awaitingMsg3
-}
-
 // expireHybridResponders drops responders that never got their msg3.
 func (hm *HandshakeManager) expireHybridResponders(now time.Time) {
 	hm.Lock()
 	defer hm.Unlock()
 	timeout := hsTimeout(hm.config.retries, hm.config.tryInterval)
 	for idx, hh := range hm.indexes {
-		if hh.awaitingMsg3 && now.After(hh.startTime.Add(timeout)) {
+		if !hh.machine.Initiator() && now.After(hh.startTime.Add(timeout)) {
 			delete(hm.indexes, idx)
 		}
 	}

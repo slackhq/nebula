@@ -101,9 +101,9 @@ func (f *Interface) readOutsidePackets(via ViaSender, packet []byte, rxc *rxCont
 	// At this point we should have a valid existing tunnel, verify and send
 	// recvError if necessary
 	if hostinfo == nil || hostinfo.ConnectionState == nil {
-		// A hybrid responder waiting for msg3 already gets data from an initiator
-		// that has its keys. A RecvError would tear that new tunnel down.
-		if !via.IsRelayed && !f.handshakeManager.isHybridResponder(h.RemoteIndex) {
+		// An index a handshake is pending under is one we gave out, and the peer may finish its side and send
+		// before we finish ours. A RecvError would tear its new tunnel down.
+		if !via.IsRelayed && f.handshakeManager.queryIndex(h.RemoteIndex) == nil {
 			f.maybeSendRecvError(via.UdpAddr, h.RemoteIndex)
 		}
 		return

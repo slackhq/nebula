@@ -125,7 +125,7 @@ func pendingResponders(hm *HandshakeManager) int {
 	defer hm.RUnlock()
 	n := 0
 	for _, hh := range hm.indexes {
-		if hh.awaitingMsg3 {
+		if !hh.machine.Initiator() {
 			n++
 		}
 	}
