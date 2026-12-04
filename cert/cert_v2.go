@@ -348,7 +348,8 @@ func (c *certificateV2) fromTBSCertificate(t *TBSCertificate) error {
 }
 
 func (c *certificateV2) validate() error {
-	// A certificate on a curve this version does not know still parses, see CheckKnownCurve, with its key unchecked.
+	// Only check the public key if we know the curve. A certificate with an unknown curve must still parse, callers
+	// reject it later with CheckKnownCurve.
 	if ci := curves[c.curve]; ci != nil && !ci.checkPublicKey(c.details.isCA, c.publicKey) {
 		return ErrInvalidPublicKey
 	}
