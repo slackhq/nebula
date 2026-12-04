@@ -332,7 +332,8 @@ func (pr *trackingPasswordReader) ReadPassword() ([]byte, error) {
 	return []byte(""), nil
 }
 
-// -curve's help lists the curves this build has, in order.
+// -curve's help lists the curves this build has, the classical ones first; hybrid ones follow only in builds that have
+// them.
 func Test_curveFlags(t *testing.T) {
-	assert.Equal(t, "25519, P256", curveFlags())
+	assert.True(t, strings.HasPrefix(curveFlags(), "25519, P256"), curveFlags())
 }

@@ -332,6 +332,12 @@ func (c *certificateV1) fromTBSCertificate(t *TBSCertificate) error {
 func (c *certificateV1) validate() error {
 	// Empty names are allowed
 
+	if c.details.curve.Known() && !c.details.curve.SupportsVersion(Version1) {
+		// Hybrid curves are defined for v2 only. A curve this version does not know still parses, so tools can show
+		// it, and is refused by CheckKnownCurve where it would be used.
+		return fmt.Errorf("invalid curve for a v1 certificate: %s", c.details.curve)
+	}
+
 	if len(c.details.publicKey) == 0 {
 		return ErrInvalidPublicKey
 	}

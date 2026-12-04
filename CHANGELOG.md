@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Certificates and keys on a new post-quantum hybrid curve, `Ed25519_MLKEM768_MLDSA65`, in the `cert` package and
+  `nebula-cert`: X25519 and ML-KEM-768 for host keys (X25519MLKEM768), the composite of ML-DSA-65 and Ed25519
+  (`id-MLDSA65-Ed25519-SHA512`, RFC 10073) for CA signatures, and SHA-512 for the certificates' fingerprints. Version 2
+  certificates only. `nebula-cert ca`, `keygen` and `sign -curve Ed25519-MLKEM768-MLDSA65` make the CAs, keys and
+  certificates, and `print` and `verify` read them. Nodes do not run on the curve yet: there is no handshake for it,
+  and `nebula` refuses to start, or to reload, with a certificate on it. The curve enum also reserves values for
+  future classical curves and defines `P384_MLKEM1024_MLDSA87`, which this version does not support yet.
+
 ### Removed
 
 - Removed the deprecated boringcrypto builds (`make bin-boringcrypto`, `make release-boringcrypto`). Use the native
