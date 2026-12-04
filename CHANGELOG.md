@@ -14,8 +14,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   RFC 10073) for CA signatures, and SHA-512 for the handshake hash and the certificates' fingerprints. Version 2
   certificates only. Like any curve it is the node's only one: a node on it makes hybrid handshakes and nothing else,
   and can not reach classical nodes. `nebula-cert ca`, `keygen` and `sign -curve Ed25519-MLKEM768-MLDSA65` make the
-  CAs, keys and certificates. The curve enum also reserves values for future classical curves and defines
-  `P384_MLKEM1024_MLDSA87`, which this version does not support yet. See `docs/pq-handshake.md`.
+  CAs, keys and certificates. The curve enum also reserves values for future classical curves. See
+  `docs/pq-handshake.md`.
+- A second hybrid curve, `P384_MLKEM1024_MLDSA87`, whose algorithms are all in CNSA 1.0 or 2.0: P-384 ECDH and
+  ML-KEM-1024 for host keys (SecP384r1MLKEM1024), the composite of ML-DSA-87 and ECDSA P-384
+  (`id-MLDSA87-ECDSA-P384-SHA512`, RFC 10073, low-s only) for CA signatures, and SHA-512 throughout. FIPS 140-only mode
+  allows it. `nebula-cert ca`, `keygen` and `sign -curve P384-MLKEM1024-MLDSA87` make the CAs, keys and certificates.
 
 ### Changed
 
