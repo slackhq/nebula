@@ -264,10 +264,11 @@ func TestResponseOverBudgetAsksForCookie(t *testing.T) {
 	hm, conn := newFragTestManager(t)
 	via := ViaSender{UdpAddr: netip.MustParseAddrPort("192.0.2.1:4242")}
 	msg1 := []byte("a small msg1")
-	hostinfo := &HostInfo{localIndexId: 77, remoteIndexId: 1234, HandshakePacket: map[uint8][]byte{handshakePacketStage0: msg1}, ConnectionState: &ConnectionState{}}
+	hostinfo := &HostInfo{localIndexId: 77, remoteIndexId: 1234, ConnectionState: &ConnectionState{}}
+	hostinfo.setHandshakePackets(msg1, nil)
 	msg2 := testMsg2(4000, 2)
 
-	hm.sendHandshakeResponse(via, msg2, hostinfo, false, inboundInfo{received: 300})
+	hm.sendHandshakeResponse(via, msg2, hostinfo, false, false, inboundInfo{received: 300})
 	sent := conn.take()
 	require.Len(t, sent, 1)
 	var h header.H
@@ -278,12 +279,12 @@ func TestResponseOverBudgetAsksForCookie(t *testing.T) {
 	assert.Equal(t, uint32(1234), h.RemoteIndex, "the reply names the initiator by its index")
 
 	// The cookie validates the address, so the retry gets the whole response.
-	hm.sendHandshakeResponse(via, msg2, hostinfo, true, inboundInfo{fragmented: true, validated: true, received: 300})
+	hm.sendHandshakeResponse(via, msg2, hostinfo, true, false, inboundInfo{fragmented: true, validated: true, received: 300})
 	assert.NotEmpty(t, fragmentIndexes(t, conn.take(), 77, 5))
 
 	// A response that fits one packet goes as one, whatever the budget.
 	small := testMsg2(500, 3)
-	hm.sendHandshakeResponse(via, small, hostinfo, false, inboundInfo{received: 10})
+	hm.sendHandshakeResponse(via, small, hostinfo, false, false, inboundInfo{received: 10})
 	sent = conn.take()
 	require.Len(t, sent, 1)
 	assert.Equal(t, small, sent[0])
@@ -306,10 +307,10 @@ func TestAnswerRepeat(t *testing.T) {
 		localIndexId:    77,
 		remoteIndexId:   initiator,
 		vpnAddrs:        []netip.Addr{netip.MustParseAddr("10.0.0.2")},
-		HandshakePacket: map[uint8][]byte{handshakePacketStage0: msg1, handshakePacketStage2: msg2},
 		ConnectionState: &ConnectionState{},
 		remotes:         NewRemoteList([]netip.Addr{netip.MustParseAddr("10.0.0.2")}, nil),
 	}
+	hostinfo.setHandshakePackets(msg1, msg2)
 	hm.mainHostMap.unlockedAddHostInfo(hostinfo, hm.f)
 
 	s, err := fragment.NewSender(testMsg1(msg1), initiator)
@@ -384,10 +385,10 @@ func TestAnswerRepeatChecksPeer(t *testing.T) {
 		localIndexId:    77,
 		remoteIndexId:   initiator,
 		vpnAddrs:        []netip.Addr{netip.MustParseAddr("10.0.0.2")},
-		HandshakePacket: map[uint8][]byte{handshakePacketStage0: msg1, handshakePacketStage2: testMsg2(500, 4)},
 		ConnectionState: &ConnectionState{},
 		remotes:         NewRemoteList([]netip.Addr{netip.MustParseAddr("10.0.0.2")}, nil),
 	}
+	hostinfo.setHandshakePackets(msg1, testMsg2(500, 4))
 	hostinfo.SetRemote(public.UdpAddr)
 	hm.mainHostMap.unlockedAddHostInfo(hostinfo, hm.f)
 
@@ -924,10 +925,10 @@ func TestResponseRepairOwner(t *testing.T) {
 	hm.mainHostMap.Lock()
 	hm.mainHostMap.Indexes[ix.localIndexId] = ix
 	hm.mainHostMap.Unlock()
-	assert.True(t, hm.repairWanted(responseRepairOwner(ix)), "IX responder, tunnel up")
+	assert.True(t, hm.repairWanted(responseRepairOwner(ix, false)), "IX responder, tunnel up")
 
 	waiting := &HostInfo{localIndexId: 2}
-	owner := responseRepairOwner(waiting)
+	owner := responseRepairOwner(waiting, true)
 	hm.Lock()
 	hm.indexes[waiting.localIndexId] = &HandshakeHostInfo{hostinfo: waiting, machine: testMachine(t, false)}
 	hm.Unlock()
