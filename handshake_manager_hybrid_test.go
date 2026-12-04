@@ -4,6 +4,7 @@ package nebula
 
 import (
 	"encoding/binary"
+	"log/slog"
 	"net/netip"
 	"testing"
 	"time"
@@ -68,11 +69,11 @@ func hybridMsg1(t *testing.T, ca cert.Certificate, initiator hybridPeer) ([]byte
 	t.Helper()
 	pool := cert.NewCAPool()
 	require.NoError(t, pool.AddCA(ca))
-	m, err := handshake.NewMachine(cert.Version2, initiator.cs.GetCredential,
+	m, err := handshake.NewMachine(nil, cert.Version2, initiator.cs.GetCredential,
 		func(c cert.Certificate) (*cert.CachedCertificate, error) {
 			return pool.VerifyCertificate(time.Now(), c)
 		},
-		func() (uint32, error) { return 777, nil }, true, header.HandshakeIXHybrid)
+		func(*slog.Logger) (uint32, error) { return 777, nil }, true, header.HandshakeIXHybrid)
 	require.NoError(t, err)
 	msg1, err := m.Initiate(nil)
 	require.NoError(t, err)
@@ -129,7 +130,13 @@ func decodeMsg2(t *testing.T, pkts [][]byte) []byte {
 func pendingResponders(hm *HandshakeManager) int {
 	hm.RLock()
 	defer hm.RUnlock()
-	return len(hm.hybrid.responders)
+	n := 0
+	for _, hh := range hm.indexes {
+		if hh.responder {
+			n++
+		}
+	}
+	return n
 }
 
 func pendingIndexes(hm *HandshakeManager) int {
@@ -264,7 +271,7 @@ func TestHybridRepeatChecksPeer(t *testing.T) {
 	require.Equal(t, 1, pendingResponders(hm))
 	require.NotEmpty(t, conn.take())
 	var pending *HostInfo
-	for _, hh := range hm.hybrid.responders {
+	for _, hh := range hm.indexes {
 		pending = hh.hostinfo
 	}
 
