@@ -1018,7 +1018,7 @@ func generateIndex(l *slog.Logger) (uint32, error) {
 }
 
 func hsTimeout(tries int64, interval time.Duration) time.Duration {
-	return time.Duration(tries / 2 * ((2 * int64(interval)) + (tries-1)*int64(interval)))
+	return time.Duration(tries*(tries+1)/2) * interval
 }
 
 // buildInitialPacket creates the initiator's first handshake message.
