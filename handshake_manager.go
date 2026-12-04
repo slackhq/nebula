@@ -833,8 +833,8 @@ func (hm *HandshakeManager) buildStage0Packet(hh *HandshakeHostInfo) bool {
 	}
 
 	machine, err := handshake.NewMachine(
-		hm.l, v, cs.GetCredential,
-		hm.certVerifier(), func(*slog.Logger) (uint32, error) { return hm.allocateIndex(hh) },
+		v, cs.GetCredential,
+		hm.certVerifier(), func() (uint32, error) { return hm.allocateIndex(hh) },
 		true, patternFor(cred.Cert.Curve()),
 	)
 	if err != nil {
@@ -883,8 +883,8 @@ func (hm *HandshakeManager) beginHandshake(via ViaSender, packet []byte, h *head
 	subtype := patternOf(h.Subtype)
 
 	machine, err := handshake.NewMachine(
-		f.l, v, cs.GetCredential,
-		hm.certVerifier(), generateIndex,
+		v, cs.GetCredential,
+		hm.certVerifier(), func() (uint32, error) { return generateIndex(f.l) },
 		false, subtype,
 	)
 	if err != nil {
@@ -1003,16 +1003,6 @@ func (hm *HandshakeManager) finishResponder(via ViaSender, hostinfo *HostInfo, r
 		f.lightHouse.TriggerUpdate()
 	}
 	return true
-}
-
-// stillPending re-verifies hh is still tracked under index. Between queryIndex
-// returning and the caller taking hh.Lock, the handshake may have timed out and
-// been deleted. The caller must hold hh.Lock.
-func (hm *HandshakeManager) stillPending(hh *HandshakeHostInfo, index uint32) bool {
-	hm.RLock()
-	defer hm.RUnlock()
-	cur, ok := hm.indexes[index]
-	return ok && cur == hh
 }
 
 // continueHandshake feeds a whole handshake message to the handshake pending under its index.
@@ -1298,9 +1288,8 @@ func (hm *HandshakeManager) sendHandshakeResponse(via ViaSender, msg []byte, hos
 		"initiatorIndex", hostinfo.remoteIndexId,
 		"responderIndex", hostinfo.localIndexId,
 	}
-	if hostinfo.ConnectionState == nil {
-		// A hybrid responder answers msg1 before it has keys.
-	} else if peerCert := hostinfo.ConnectionState.peerCert; peerCert != nil {
+	if cs := hostinfo.ConnectionState; cs != nil && cs.peerCert != nil {
+		peerCert := cs.peerCert
 		logFields = append(logFields,
 			"certName", peerCert.Certificate.Name(),
 			"certVersion", peerCert.Certificate.Version(),
@@ -1386,9 +1375,9 @@ func (hm *HandshakeManager) answerAlreadySeen(via ViaSender, existing *HostInfo,
 }
 
 // handleCheckAndCompleteError handles errors from CheckAndComplete.
-// This only fires from the responder-side beginHandshake path, after the
-// peer cert has been validated and ConnectionState populated, so peerCert
-// is always non-nil for the cases that log it.
+// This only fires from finishResponder, after the peer cert has been
+// validated and ConnectionState populated, so peerCert is always non-nil
+// for the cases that log it.
 func (hm *HandshakeManager) handleCheckAndCompleteError(err error, existing, hostinfo *HostInfo, via ViaSender, subtype header.MessageSubType, in msg1Info) {
 	f := hm.f
 	peerCert := hostinfo.ConnectionState.peerCert

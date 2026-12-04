@@ -147,7 +147,8 @@ func (hm *HandshakeManager) awaitMsg3(via ViaSender, hostinfo *HostInfo, machine
 func (hm *HandshakeManager) continueAsResponder(via ViaSender, hh *HandshakeHostInfo, packet []byte, fragmented bool) {
 	hh.Lock()
 	defer hh.Unlock()
-	if !hm.stillPending(hh, hh.hostinfo.localIndexId) {
+	if hm.queryIndex(hh.hostinfo.localIndexId) != hh {
+		// Timed out and deleted before we took the lock.
 		return
 	}
 
