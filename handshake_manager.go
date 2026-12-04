@@ -571,7 +571,7 @@ var (
 //
 // ErrLocalIndexCollision if we already have an entry in the main or pending
 // hostmap for the hostinfo.localIndexId.
-func (hm *HandshakeManager) CheckAndComplete(hostinfo *HostInfo, handshakePacket uint8, f *Interface) (*HostInfo, error) {
+func (hm *HandshakeManager) CheckAndComplete(hostinfo *HostInfo, f *Interface) (*HostInfo, error) {
 	hm.mainHostMap.Lock()
 	defer hm.mainHostMap.Unlock()
 	hm.Lock()
@@ -582,7 +582,7 @@ func (hm *HandshakeManager) CheckAndComplete(hostinfo *HostInfo, handshakePacket
 	if found && existingHostInfo != nil {
 		// Is it just a delayed handshake packet? Check every hostinfo we hold for this address.
 		for _, testHostInfo := range hm.mainHostMap.unlockedGetHostList(hostinfo.vpnAddrs[0]) {
-			if bytes.Equal(hostinfo.HandshakePacket[handshakePacket], testHostInfo.HandshakePacket[handshakePacket]) {
+			if bytes.Equal(hostinfo.HandshakePacket[handshakePacketStage0], testHostInfo.HandshakePacket[handshakePacketStage0]) {
 				return testHostInfo, ErrAlreadySeen
 			}
 		}
@@ -957,7 +957,7 @@ func (hm *HandshakeManager) beginHandshake(via ViaSender, packet []byte, h *head
 	}
 	hostinfo.buildNetworks(f.myVpnNetworksTable, remoteCert.Certificate)
 
-	existing, err := hm.CheckAndComplete(hostinfo, handshakePacketStage0, f)
+	existing, err := hm.CheckAndComplete(hostinfo, f)
 	if err != nil {
 		hm.handleCheckAndCompleteError(err, existing, hostinfo, via, in)
 		return
