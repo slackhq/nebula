@@ -119,8 +119,9 @@ type HandshakeHostInfo struct {
 	msg2           [fragMsg2Slots]msg2Slot // msg2 fragments being reassembled, per responder; an array, one slot is used nearly always
 	cookieResendAt time.Time               // last resend prompted by a cookie reply
 
-	responder bool               // A responder's hybrid handshake waiting for msg3; set before it is registered, never after
-	msg3      *fragment.Assembly // msg3 fragments being reassembled, for such a responder
+	// awaitingMsg3 marks a handshake we are the responder of, pending until the initiator's msg3; every other entry
+	// is one we initiated. It is fixed when the entry is made.
+	awaitingMsg3 bool
 }
 
 func (hh *HandshakeHostInfo) cachePacket(l *slog.Logger, t header.MessageType, st header.MessageSubType, packet []byte, f packetCallback, m *cachedPacketMetrics) {
@@ -130,20 +131,14 @@ func (hh *HandshakeHostInfo) cachePacket(l *slog.Logger, t header.MessageType, s
 
 		hh.packetStore = append(hh.packetStore, &cachedPacket{t, st, f, tempPacket})
 		if l.Enabled(context.Background(), slog.LevelDebug) {
-			hh.hostinfo.logger(l).Debug("Packet store",
-				"length", len(hh.packetStore),
-				"stored", true,
-			)
+			hh.hostinfo.logger(l).Debug("Packet store", "length", len(hh.packetStore), "stored", true)
 		}
 
 	} else {
 		m.dropped.Inc(1)
 
 		if l.Enabled(context.Background(), slog.LevelDebug) {
-			hh.hostinfo.logger(l).Debug("Packet store",
-				"length", len(hh.packetStore),
-				"stored", false,
-			)
+			hh.hostinfo.logger(l).Debug("Packet store", "length", len(hh.packetStore), "stored", false)
 		}
 	}
 }
@@ -281,14 +276,10 @@ func (hm *HandshakeManager) HandleIncoming(via ViaSender, packet []byte, h *head
 	// don't yet support) are dropped here rather than silently routed through
 	// the IX path. Add a case when introducing a new pattern.
 	switch h.Subtype {
-	case header.HandshakeIXPSK0, header.HandshakeIXPSK0Fragmented, header.HandshakeIXHybridFragmented:
+	case header.HandshakeIXPSK0, header.HandshakeIXPSK0Fragmented, header.HandshakeIXHybrid, header.HandshakeIXHybridFragmented:
 		// supported
-	case header.HandshakeIXHybrid:
-		hm.l.Debug("dropping hybrid handshake that is not fragmented", "from", via)
-		return
 	default:
-		hm.l.Debug("dropping handshake with unsupported subtype",
-			"from", via, "subtype", h.Subtype)
+		hm.l.Debug("dropping handshake with unsupported subtype", "from", via, "subtype", h.Subtype)
 		return
 	}
 
@@ -300,42 +291,45 @@ func (hm *HandshakeManager) HandleIncoming(via ViaSender, packet []byte, h *head
 		}
 	}
 
-	if pattern, fragmented := header.FragmentedPattern(h.Subtype); fragmented {
-		// never leaves out fragments of this node's own classical pattern. A hybrid node's pattern has no other form,
-		// so it takes them anyway; fragments of a pattern this node does not make are dropped by answersPattern or
-		// match nothing pending.
-		if hm.fragConfig().mode == fragmentNever && !(handshake.IsHybrid(pattern) && pattern == hm.ownPattern()) {
+	if h.MessageCounter == 1 && !hm.acceptsMsg1(via, h) {
+		return
+	}
+
+	if _, fragmented := header.FragmentedPattern(h.Subtype); fragmented {
+		if hm.fragConfig().mode == fragmentNever {
 			hm.l.Debug("dropping fragmented handshake, handshakes.fragment is never", "from", via)
 			return
 		}
 		hm.handleFragment(via, packet, h)
-		return
+	} else {
+		hm.handleMessage(via, packet, h, msg1Info{validated: via.IsRelayed, received: len(packet)})
 	}
+}
 
-	// First message of a new handshake. The wire format requires RemoteIndex
-	// to be zero here (the initiator has no responder index to fill in yet),
-	// and generateIndex never allocates 0, so any non-zero RemoteIndex on a
-	// stage-1 packet is malformed or someone probing for an index collision.
-	// Drop without paying the cost of running noise on a pending Machine.
+// acceptsMsg1 reports whether the first message of a new handshake, or a fragment of one, is worth any work.
+func (hm *HandshakeManager) acceptsMsg1(via ViaSender, h *header.H) bool {
+	// The wire format requires RemoteIndex to be zero here (the initiator has no responder index to fill in yet),
+	// and generateIndex never allocates 0, so any non-zero RemoteIndex on a stage-1 packet is malformed or someone
+	// probing for an index collision. Drop without paying the cost of running noise on a pending Machine.
+	if h.RemoteIndex != 0 {
+		hm.l.Debug("dropping stage-1 handshake with non-zero RemoteIndex", "from", via, "remoteIndex", h.RemoteIndex)
+		return false
+	}
+	return hm.answersPattern(via, h.Subtype)
+}
+
+// handleMessage takes a whole handshake message, as it arrived or reassembled from fragments. in says how it arrived.
+func (hm *HandshakeManager) handleMessage(via ViaSender, packet []byte, h *header.H, in msg1Info) {
+	// First message of a new handshake.
 	if h.MessageCounter == 1 {
-		if h.RemoteIndex != 0 {
-			hm.l.Debug("dropping stage-1 handshake with non-zero RemoteIndex",
-				"from", via, "remoteIndex", h.RemoteIndex)
-			return
-		}
-		if !hm.answersPattern(via, h.Subtype) {
-			return
-		}
-		hm.beginHandshake(via, packet, h, msg1Info{validated: via.IsRelayed, received: len(packet)})
+		hm.beginHandshake(via, packet, h, in)
 		return
 	}
 
-	// Continuation message must match a pending handshake by index.
-	// Anything else is an orphaned packet (e.g., late retransmit after
-	// timeout) and is dropped. A hybrid responder reads only fragments.
-	if hh := hm.queryIndex(h.RemoteIndex); hh != nil && !hh.responder {
-		hm.continueHandshake(via, hh, packet)
-		return
+	// Continuation messages must match a pending handshake by index.
+	// Anything else is an orphaned packet (e.g., late retransmit after timeout) and is dropped.
+	if hh := hm.queryIndex(h.RemoteIndex); hh != nil {
+		hm.continueHandshake(via, hh, packet, in.fragmented)
 	}
 }
 
@@ -887,9 +881,6 @@ func (hm *HandshakeManager) beginHandshake(via ViaSender, packet []byte, h *head
 
 	// h may be a fragment's header, packet is always the message reassembled.
 	subtype := patternOf(h.Subtype)
-	if handshake.IsHybrid(subtype) && hm.resendPendingHybrid(via, packet, in) {
-		return
-	}
 
 	machine, err := handshake.NewMachine(
 		f.l, v, cs.GetCredential,
@@ -912,20 +903,16 @@ func (hm *HandshakeManager) beginHandshake(via ViaSender, packet []byte, h *head
 		return
 	}
 
-	if result == nil {
-		if !handshake.IsHybrid(subtype) {
-			// Only a hybrid pattern keeps a responder waiting for another message. Any other pattern that does not
-			// finish with msg1 has no pending responder for the next message to find, so fail loudly rather than
-			// silently dropping the in-flight handshake.
-			f.l.Error("multi-message handshake responder is not supported",
-				"from", via, "error", handshake.ErrMultiMessageUnsupported)
-			return
-		}
-		hm.awaitMsg3(via, machine, packet, response, in)
+	if result == nil && !handshake.IsHybrid(subtype) {
+		// Only a hybrid pattern keeps a responder waiting for another message. Any other pattern that does not
+		// finish with msg1 has no pending responder for the next message to find, so fail loudly rather than
+		// silently dropping the in-flight handshake.
+		f.l.Error("multi-message handshake responder is not supported",
+			"from", via, "error", handshake.ErrMultiMessageUnsupported)
 		return
 	}
 
-	remoteCert := result.RemoteCert
+	remoteCert := machine.PeerCert()
 	if remoteCert == nil {
 		f.l.Error("Handshake did not produce a peer certificate", "from", via)
 		return
@@ -937,24 +924,30 @@ func (hm *HandshakeManager) beginHandshake(via ViaSender, packet []byte, h *head
 		return
 	}
 
-	connState, err := newConnectionStateFromResult(result)
-	if err != nil {
-		f.l.Error("Discarding handshake with an invalid message index", "error", err, "vpnAddrs", vpnAddrs)
-		return
+	// A msg1 the fragment table reassembled is held by nothing else. One that came whole aliases the listener's
+	// incoming buffer, so that copy must stay.
+	msg1 := packet[header.Len:]
+	if !in.fragmented {
+		msg1 = bytes.Clone(msg1)
 	}
-
 	hostinfo := &HostInfo{
-		ConnectionState:   connState,
-		localIndexId:      result.LocalIndex,
-		remoteIndexId:     result.RemoteIndex,
-		vpnAddrs:          vpnAddrs,
-		HandshakePacket:   make(map[uint8][]byte, 0),
-		lastHandshakeTime: result.HandshakeTime,
+		localIndexId:  machine.LocalIndex(),
+		remoteIndexId: machine.RemoteIndex(),
+		vpnAddrs:      vpnAddrs,
+		// response was freshly allocated by ProcessPacket; safe to retain directly.
+		HandshakePacket: map[uint8][]byte{
+			handshakePacketStage0: msg1,
+			handshakePacketStage2: response,
+		},
 		relayState: RelayState{
 			relays:         nil,
 			relayForByAddr: map[netip.Addr]*Relay{},
 			relayForByIdx:  map[uint32]*Relay{},
 		},
+	}
+	hostinfo.remotes = f.lightHouse.QueryCache(vpnAddrs)
+	if !via.IsRelayed {
+		hostinfo.SetRemote(via.UdpAddr)
 	}
 
 	msg := "Handshake message received"
@@ -968,39 +961,48 @@ func (hm *HandshakeManager) beginHandshake(via ViaSender, packet []byte, h *head
 		"certVersion", remoteCert.Certificate.Version(),
 		"fingerprint", remoteCert.Fingerprint,
 		"issuer", remoteCert.Certificate.Issuer(),
-		"initiatorIndex", result.RemoteIndex,
-		"responderIndex", result.LocalIndex,
+		"initiatorIndex", hostinfo.remoteIndexId,
+		"responderIndex", hostinfo.localIndexId,
 		"handshake", m{"stage": uint64(machine.MessageIndex()), "style": header.SubTypeName(header.Handshake, machine.Subtype())},
 	)
 
-	// packet aliases the listener's incoming buffer, so this copy must stay.
-	hostinfo.HandshakePacket[handshakePacketStage0] = make([]byte, len(packet[header.Len:]))
-	copy(hostinfo.HandshakePacket[handshakePacketStage0], packet[header.Len:])
-
-	// response was freshly allocated by ProcessPacket; safe to retain directly.
-	if response != nil {
-		hostinfo.HandshakePacket[handshakePacketStage2] = response
+	if result == nil {
+		// The pattern has another message for us to read before the tunnel can come up.
+		hm.awaitMsg3(via, hostinfo, machine, in)
+		return
 	}
-
-	hostinfo.remotes = f.lightHouse.QueryCache(vpnAddrs)
-	if !via.IsRelayed {
-		hostinfo.SetRemote(via.UdpAddr)
+	if hm.finishResponder(via, hostinfo, result, subtype, in) {
+		hm.sendHandshakeResponse(via, response, hostinfo, false, in)
 	}
-	hostinfo.buildNetworks(f.myVpnNetworksTable, remoteCert.Certificate)
+}
+
+// finishResponder brings up the tunnel of a handshake we answered, once its Machine is done: after msg1 for a pattern
+// that ends there, after the last message for one that goes on. It reports whether the tunnel is up; when it is not,
+// a conflict with a tunnel we already have, that has been dealt with. in says how the message that finished the
+// handshake arrived.
+func (hm *HandshakeManager) finishResponder(via ViaSender, hostinfo *HostInfo, result *handshake.Result, subtype header.MessageSubType, in msg1Info) bool {
+	f := hm.f
+	connState, err := newConnectionStateFromResult(result)
+	if err != nil {
+		f.l.Error("Discarding handshake with an invalid message index", "error", err, "vpnAddrs", hostinfo.vpnAddrs)
+		return false
+	}
+	hostinfo.ConnectionState = connState
+	hostinfo.lastHandshakeTime = result.HandshakeTime
+	hostinfo.buildNetworks(f.myVpnNetworksTable, result.RemoteCert.Certificate)
 
 	existing, err := hm.CheckAndComplete(hostinfo, handshakePacketStage0, f)
 	if err != nil {
 		hm.handleCheckAndCompleteError(err, existing, hostinfo, via, subtype, in)
-		return
+		return false
 	}
 
-	hm.sendHandshakeResponse(via, response, hostinfo, false, in)
-	hostinfo.remotes.RefreshFromHandshake(vpnAddrs)
-
+	hostinfo.remotes.RefreshFromHandshake(hostinfo.vpnAddrs)
 	// Don't wait for UpdateWorker
-	if f.lightHouse.IsAnyLighthouseAddr(vpnAddrs) {
+	if f.lightHouse.IsAnyLighthouseAddr(hostinfo.vpnAddrs) {
 		f.lightHouse.TriggerUpdate()
 	}
+	return true
 }
 
 // stillPending re-verifies hh is still tracked under index. Between queryIndex
@@ -1013,8 +1015,19 @@ func (hm *HandshakeManager) stillPending(hh *HandshakeHostInfo, index uint32) bo
 	return ok && cur == hh
 }
 
-// continueHandshake feeds an incoming packet to an existing pending handshake Machine.
-func (hm *HandshakeManager) continueHandshake(via ViaSender, hh *HandshakeHostInfo, packet []byte) {
+// continueHandshake feeds a whole handshake message to the handshake pending under its index.
+// That handshake's role says which message it reads next: an initiator msg2, a hybrid responder msg3.
+func (hm *HandshakeManager) continueHandshake(via ViaSender, hh *HandshakeHostInfo, packet []byte, fragmented bool) {
+	if hh.awaitingMsg3 {
+		hm.continueAsResponder(via, hh, packet, fragmented)
+	} else {
+		hm.continueAsInitiator(via, hh, packet, fragmented)
+	}
+}
+
+// continueAsInitiator feeds an incoming packet to an initiator's pending handshake Machine. fragmented says the packet
+// came as fragments, so its sender reads them too.
+func (hm *HandshakeManager) continueAsInitiator(via ViaSender, hh *HandshakeHostInfo, packet []byte, fragmented bool) {
 	f := hm.f
 
 	hh.Lock()
@@ -1183,7 +1196,7 @@ func (hm *HandshakeManager) continueHandshake(via ViaSender, hh *HandshakeHostIn
 
 	// A three message pattern finishes with our msg3, which goes out before any
 	// cached packets do and keeps going until the responder is heard from.
-	if response != nil && !hm.startHybridConfirm(via, hostinfo, response, result.MessageIndex) {
+	if response != nil && !hm.startHybridConfirm(via, hostinfo, response, result.MessageIndex, fragmented) {
 		return
 	}
 
@@ -1308,7 +1321,7 @@ func (hm *HandshakeManager) sendHandshakeResponse(via ViaSender, msg []byte, hos
 	}
 
 	now, later := [][]byte{msg}, [][]byte(nil)
-	if hm.shouldFragment(subtype, len(msg), in.fragmented) {
+	if hm.shouldFragment(len(msg), in.fragmented) {
 		now, later, err = fragmentResponse(msg, hostinfo, in.budget())
 		// Fragments, or a budget to fit them in, are only reached for a subtype with a fragmented form.
 		fragmented, _ := header.FragmentedSubtype(subtype)

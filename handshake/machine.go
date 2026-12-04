@@ -144,6 +144,11 @@ func (m *Machine) LocalIndex() uint32 {
 	return m.result.LocalIndex
 }
 
+// RemoteIndex returns the peer's index, and 0 before a message carrying its payload has been read.
+func (m *Machine) RemoteIndex() uint32 {
+	return m.result.RemoteIndex
+}
+
 // MessageIndex returns the noise handshake message index, which equals the
 // wire counter of the most recently sent or received message.
 func (m *Machine) MessageIndex() int {
