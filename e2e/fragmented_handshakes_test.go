@@ -15,6 +15,7 @@ import (
 	"github.com/slackhq/nebula/cert"
 	"github.com/slackhq/nebula/cert_test"
 	"github.com/slackhq/nebula/e2e/router"
+	"github.com/slackhq/nebula/handshake/fec"
 	"github.com/slackhq/nebula/handshake/fragment"
 	"github.com/slackhq/nebula/header"
 	"github.com/slackhq/nebula/udp"
@@ -24,35 +25,37 @@ import (
 
 // handshakeOf parses a handshake packet, looking inside a relayed one, and its fragment header when it travels as
 // fragments. It returns nils for anything else.
-func handshakeOf(p *udp.Packet) (*header.H, *fragment.Header) {
+func handshakeOf(p *udp.Packet) (*header.H, *fragment.Header, fec.Layout) {
 	b := p.Data
 	h := &header.H{}
 	if h.Parse(b) != nil {
-		return nil, nil
+		return nil, nil, fec.Layout{}
 	}
 	if h.Type == header.Message && h.Subtype == header.MessageRelay {
-		// Relays authenticate but do not encrypt the inner packet.
-		b = b[header.Len:]
+		// Relays authenticate but do not encrypt the inner packet, which still has the relay's AEAD tag on the end.
+		if len(b) < 2*header.Len+16 {
+			return nil, nil, fec.Layout{}
+		}
+		b = b[header.Len : len(b)-16]
 		if h.Parse(b) != nil {
-			return nil, nil
+			return nil, nil, fec.Layout{}
 		}
 	}
 	if h.Type != header.Handshake {
-		return nil, nil
+		return nil, nil, fec.Layout{}
 	}
 	if _, fragmented := header.FragmentedPattern(h.Subtype); !fragmented || h.MessageCounter == 0 {
-		return h, nil
+		return h, nil, fec.Layout{}
 	}
-	// A relayed packet still has the relay's AEAD tag on the end.
-	for _, tag := range []int{0, 16} {
-		if len(b) < header.Len+tag {
-			break
-		}
-		if fh, _, err := fragment.Parse(b[header.Len : len(b)-tag]); err == nil {
-			return h, &fh
-		}
+	fh, sym, err := fragment.Parse(b[header.Len:])
+	if err != nil {
+		return h, nil, fec.Layout{}
 	}
-	return h, nil
+	l, err := fh.Layout(len(sym))
+	if err != nil {
+		return h, nil, fec.Layout{}
+	}
+	return h, &fh, l
 }
 
 // fragmentTally counts the handshake packets a test routes.
@@ -63,7 +66,7 @@ type fragmentTally struct {
 }
 
 func (ft *fragmentTally) observe(p *udp.Packet) {
-	h, fh := handshakeOf(p)
+	h, fh, _ := handshakeOf(p)
 	if h == nil {
 		return
 	}
@@ -262,13 +265,11 @@ func TestFragmentedHandshake_CookieResendAnsweredAtOnce(t *testing.T) {
 	answeredAfter := -1
 	myControl.InjectTunPacket(BuildTunUDPPacket(theirVpn[0].Addr(), 80, myVpn[0].Addr(), 80, []byte("Hi from me")))
 	require.True(t, routeUntilData(t, r, theirControl, 5*time.Second, func(p *udp.Packet) {
-		h, fh := handshakeOf(p)
+		h, fh, l := handshakeOf(p)
 		switch {
 		case fh == nil:
 		case h.MessageCounter == 1 && fh.HasCookie():
 			cookieFragments++
-			l, err := fh.Layout()
-			require.NoError(t, err)
 			attempt = l.K + fragment.DefaultRepair(l.K)
 		case h.MessageCounter == 2 && answeredAfter < 0:
 			answeredAfter = cookieFragments
@@ -327,13 +328,11 @@ func TestFragmentedHandshake_LostResponse(t *testing.T) {
 		if isTunnelData(p, receiver, theirControl) {
 			return router.RouteAndExit
 		}
-		h, fh := handshakeOf(p)
+		h, fh, l := handshakeOf(p)
 		if h == nil || fh == nil || h.MessageCounter != 2 {
 			return router.KeepRouting
 		}
 		fragIDs[fh.FragID] = true
-		l, err := fh.Layout()
-		require.NoError(t, err)
 		if int(fh.Index) < l.K+fragment.DefaultRepair(l.K) {
 			// The whole first send of msg2.
 			dropped++
@@ -378,7 +377,7 @@ func TestFragmentedHandshake_Relayed(t *testing.T) {
 	require.True(t, routeUntilData(t, r, theirControl, 10*time.Second, func(p *udp.Packet) {
 		outer := &header.H{}
 		if outer.Parse(p.Data) == nil && outer.Type == header.Message && outer.Subtype == header.MessageRelay {
-			if _, fh := handshakeOf(p); fh != nil {
+			if _, fh, _ := handshakeOf(p); fh != nil {
 				assert.LessOrEqual(t, len(p.Data), fragment.MaxPacketLen+32, "a relayed fragment fits the IPv6 minimum MTU")
 				relayedFragments++
 			}

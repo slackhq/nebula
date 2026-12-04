@@ -138,21 +138,20 @@ var fragTableConfig = fragment.TableConfig{
 // msg2Slot reassembles one responder's msg2.
 type msg2Slot struct {
 	fragID uint32
-	msgLen uint16
 	a      *fragment.Assembly
 }
 
 // slotFor returns the assembly collecting msg2 fragments with fh's FragID, starting one if there is none. A responder
-// never changes its FragID or MsgLen, so a fragment whose MsgLen disagrees with its slot is a stray or a forgery and
-// starts that slot over. When every slot is taken the one holding the least is replaced: a third responder is
-// vanishingly rare, and a forged FragID could already spoil an attempt. It returns nil if no assembly can be made for
-// fh.
-func (hh *HandshakeHostInfo) slotFor(fh fragment.Header) *fragment.Assembly {
+// never changes its FragID, MsgLen or symbol size, so a fragment whose MsgLen or symbol size disagrees with its slot is
+// a stray or a forgery and starts that slot over. When every slot is taken the one holding the least is replaced: a
+// third responder is vanishingly rare, and a forged FragID could already spoil an attempt. It returns nil if no
+// assembly can be made for fh.
+func (hh *HandshakeHostInfo) slotFor(fh fragment.Header, sym []byte) *fragment.Assembly {
 	victim := -1
 	for i := range hh.msg2 {
 		s := &hh.msg2[i]
 		if s.a != nil && s.fragID == fh.FragID {
-			if s.msgLen == fh.MsgLen {
+			if s.a.Belongs(fh, sym) {
 				return s.a
 			}
 			victim = i
@@ -176,11 +175,11 @@ func (hh *HandshakeHostInfo) slotFor(fh fragment.Header) *fragment.Assembly {
 		}
 	}
 
-	a, err := fragment.NewAssembly(fh)
+	a, err := fragment.NewAssembly(fh, sym)
 	if err != nil {
 		return nil
 	}
-	hh.msg2[victim] = msg2Slot{fragID: fh.FragID, msgLen: fh.MsgLen, a: a}
+	hh.msg2[victim] = msg2Slot{fragID: fh.FragID, a: a}
 	return a
 }
 
@@ -362,7 +361,7 @@ func (hm *HandshakeManager) answerRepeat(via ViaSender, key fragKey, fh fragment
 	if msg2 == nil || !fragment.Matches(msg1, fh, sym) {
 		return false
 	}
-	l, err := fh.Layout()
+	l, err := fh.Layout(len(sym))
 	if err != nil {
 		return false
 	}
@@ -383,7 +382,7 @@ func (hm *HandshakeManager) continueFragmented(via ViaSender, hh *HandshakeHostI
 		hh.Unlock()
 		return
 	}
-	a := hh.slotFor(fh)
+	a := hh.slotFor(fh, sym)
 	if a == nil {
 		hh.Unlock()
 		return
