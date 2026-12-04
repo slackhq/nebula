@@ -203,7 +203,9 @@ byte name, three groups (`prod`, `web`, `ssh-admins`) and an IPv4 and an IPv6 ne
 Hybrid messages follow `handshakes.fragment` as classical ones do. Under `auto`, msg1 and msg2 are
 too big for one packet and travel as fragments, and msg3 goes as fragments too because it answers
 a fragmented msg2. Under `never` each message goes as one packet, as big as it is, relying on IP
-fragmentation, and fragments from others are dropped.
+fragmentation, and fragments from others are dropped. That works for `Ed25519_MLKEM768_MLDSA65`,
+whose messages are 6 to 7 KB. `P384_MLKEM1024_MLDSA87` has a msg2 of about 9.8 KB, more than the
+largest packet nebula reads, so a node on that curve refuses to start with `never`.
 
 ### Three messages in the manager
 

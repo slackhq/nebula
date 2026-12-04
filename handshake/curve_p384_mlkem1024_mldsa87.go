@@ -19,6 +19,8 @@ func init() {
 	curveSuites[cert.Curve_P384_MLKEM1024_MLDSA87] = curveSuite{
 		dh:     noiseutil.DHP384,
 		newKEM: newMLKEM1024,
+		// msg2 is about 9.8 KB with the smallest certificate, over the 9001 bytes of udp.MTU.
+		fragmentationRequired: true,
 	}
 }
 

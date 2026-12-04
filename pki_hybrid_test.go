@@ -74,3 +74,15 @@ func TestNewCipherSuite_HybridP384(t *testing.T) {
 	_, err = newCipherSuite(cert.Curve_P384_MLKEM1024_MLDSA87, true, "aesgcm", false)
 	require.Error(t, err, "no PKCS#11 keys on a hybrid curve")
 }
+
+// handshakes.fragment never is refused on a curve with a handshake message that no one packet can carry, and only
+// there.
+func TestFragmentNeverRefusedByCurve(t *testing.T) {
+	never := fragmentConfig{mode: fragmentNever}
+	require.ErrorContains(t, never.checkCurve(cert.Curve_P384_MLKEM1024_MLDSA87), "handshakes.fragment can not be never")
+	require.NoError(t, never.checkCurve(cert.Curve_Ed25519_MLKEM768_MLDSA65))
+	require.NoError(t, never.checkCurve(cert.Curve_P256))
+	for _, mode := range []fragmentMode{fragmentAuto, fragmentAlways} {
+		require.NoError(t, fragmentConfig{mode: mode}.checkCurve(cert.Curve_P384_MLKEM1024_MLDSA87), mode.String())
+	}
+}
