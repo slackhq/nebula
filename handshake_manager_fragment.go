@@ -387,7 +387,7 @@ func (hm *HandshakeManager) answeredMsg1(fh fragment.Header, sym []byte) *HostIn
 	hm.RLock()
 	defer hm.RUnlock()
 	for _, hh := range hm.indexes {
-		if hh.responder && hh.hostinfo.remoteIndexId == fh.FragID && answered(hh.hostinfo) {
+		if hh.awaitingMsg3 && hh.hostinfo.remoteIndexId == fh.FragID && answered(hh.hostinfo) {
 			return hh.hostinfo
 		}
 	}
@@ -403,7 +403,7 @@ func (hm *HandshakeManager) continueFragmented(via ViaSender, hh *HandshakeHostI
 		hh.Unlock()
 		return
 	}
-	if hh.responder && fh.FragID != hh.hostinfo.remoteIndexId {
+	if hh.awaitingMsg3 && fh.FragID != hh.hostinfo.remoteIndexId {
 		hh.Unlock()
 		return
 	}
@@ -468,6 +468,7 @@ func (hm *HandshakeManager) sendFragmented(now, later [][]byte, send func([]byte
 	}
 	switch delay := hm.fragConfig().repairDelay; {
 	case len(later) == 0:
+		// do nothing
 	case delay <= 0:
 		hm.sendRepair(later, send)
 	default:

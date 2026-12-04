@@ -95,7 +95,7 @@ func (hm *HandshakeManager) resendPendingHybrid(via ViaSender, packet []byte, in
 	var hostinfo *HostInfo
 	hm.RLock()
 	for _, hh := range hm.indexes {
-		if hh.responder && bytes.Equal(hh.hostinfo.HandshakePacket[handshakePacketStage0], packet[header.Len:]) {
+		if hh.awaitingMsg3 && bytes.Equal(hh.hostinfo.HandshakePacket[handshakePacketStage0], packet[header.Len:]) {
 			hostinfo = hh.hostinfo
 			break
 		}
@@ -169,10 +169,10 @@ func (hm *HandshakeManager) awaitMsg3(via ViaSender, machine *handshake.Machine,
 		hostinfo.SetRemote(via.UdpAddr)
 	}
 	hh := &HandshakeHostInfo{
-		hostinfo:  hostinfo,
-		startTime: time.Now(),
-		machine:   machine,
-		responder: true,
+		hostinfo:     hostinfo,
+		startTime:    time.Now(),
+		machine:      machine,
+		awaitingMsg3: true,
 	}
 
 	// msg3 finds hh as soon as it is registered, so hold it until msg2 is on its way.
@@ -330,7 +330,7 @@ func (hm *HandshakeManager) isHybridResponder(index uint32) bool {
 	hm.RLock()
 	defer hm.RUnlock()
 	hh := hm.indexes[index]
-	return hh != nil && hh.responder
+	return hh != nil && hh.awaitingMsg3
 }
 
 // expireHybridResponders drops responders that never got their msg3.
@@ -339,7 +339,7 @@ func (hm *HandshakeManager) expireHybridResponders(now time.Time) {
 	defer hm.Unlock()
 	timeout := hsTimeout(hm.config.retries, hm.config.tryInterval)
 	for idx, hh := range hm.indexes {
-		if hh.responder && now.After(hh.startTime.Add(timeout)) {
+		if hh.awaitingMsg3 && now.After(hh.startTime.Add(timeout)) {
 			delete(hm.indexes, idx)
 		}
 	}

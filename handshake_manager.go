@@ -119,7 +119,9 @@ type HandshakeHostInfo struct {
 	msg2           [fragMsg2Slots]msg2Slot // msg2 fragments being reassembled, per responder; an array, one slot is used nearly always
 	cookieResendAt time.Time               // last resend prompted by a cookie reply
 
-	responder bool // A responder's hybrid handshake waiting for msg3; set before it is registered, never after
+	// awaitingMsg3 marks a handshake we are the responder of, pending until the initiator's msg3; every other entry
+	// is one we initiated. It is fixed when the entry is made.
+	awaitingMsg3 bool
 }
 
 func (hh *HandshakeHostInfo) cachePacket(l *slog.Logger, t header.MessageType, st header.MessageSubType, packet []byte, f packetCallback, m *cachedPacketMetrics) {
@@ -129,20 +131,14 @@ func (hh *HandshakeHostInfo) cachePacket(l *slog.Logger, t header.MessageType, s
 
 		hh.packetStore = append(hh.packetStore, &cachedPacket{t, st, f, tempPacket})
 		if l.Enabled(context.Background(), slog.LevelDebug) {
-			hh.hostinfo.logger(l).Debug("Packet store",
-				"length", len(hh.packetStore),
-				"stored", true,
-			)
+			hh.hostinfo.logger(l).Debug("Packet store", "length", len(hh.packetStore), "stored", true)
 		}
 
 	} else {
 		m.dropped.Inc(1)
 
 		if l.Enabled(context.Background(), slog.LevelDebug) {
-			hh.hostinfo.logger(l).Debug("Packet store",
-				"length", len(hh.packetStore),
-				"stored", false,
-			)
+			hh.hostinfo.logger(l).Debug("Packet store", "length", len(hh.packetStore), "stored", false)
 		}
 	}
 }
@@ -302,12 +298,12 @@ func (hm *HandshakeManager) HandleIncoming(via ViaSender, packet []byte, h *head
 			return
 		}
 		hm.handleFragment(via, packet, h)
-	} else {
-		hm.handleNotAFragment(via, packet, h)
+		return
 	}
+	hm.handleIncomingUnfragmented(via, packet, h)
 }
 
-func (hm *HandshakeManager) handleNotAFragment(via ViaSender, packet []byte, h *header.H) {
+func (hm *HandshakeManager) handleIncomingUnfragmented(via ViaSender, packet []byte, h *header.H) {
 	// First message of a new handshake. The wire format requires RemoteIndex
 	// to be zero here (the initiator has no responder index to fill in yet),
 	// and generateIndex never allocates 0, so any non-zero RemoteIndex on a
@@ -326,9 +322,8 @@ func (hm *HandshakeManager) handleNotAFragment(via ViaSender, packet []byte, h *
 		return
 	}
 
-	// Continuation message must match a pending handshake by index.
-	// Anything else is an orphaned packet (e.g., late retransmit after
-	// timeout) and is dropped.
+	// Continuation messages must match a pending handshake by index.
+	// Anything else is an orphaned packet (e.g., late retransmit after timeout) and is dropped.
 	if hh := hm.queryIndex(h.RemoteIndex); hh != nil {
 		hm.continueHandshake(via, hh, packet, false)
 		return
@@ -1012,7 +1007,7 @@ func (hm *HandshakeManager) stillPending(hh *HandshakeHostInfo, index uint32) bo
 // continueHandshake feeds a whole handshake message to the handshake pending under its index.
 // That handshake's role says which message it reads next: an initiator msg2, a hybrid responder msg3.
 func (hm *HandshakeManager) continueHandshake(via ViaSender, hh *HandshakeHostInfo, packet []byte, fragmented bool) {
-	if hh.responder {
+	if hh.awaitingMsg3 {
 		hm.continueAsResponder(via, hh, packet, fragmented)
 	} else {
 		hm.continueAsInitiator(via, hh, packet, fragmented)
