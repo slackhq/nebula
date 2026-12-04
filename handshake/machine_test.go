@@ -1,6 +1,7 @@
 package handshake
 
 import (
+	"log/slog"
 	"net/netip"
 	"testing"
 	"time"
@@ -440,17 +441,17 @@ func TestMachineThreeMessagePattern(t *testing.T) {
 	respCS := newTestCertState(t, ca, caKey, "resp", []netip.Prefix{netip.MustParsePrefix("10.0.0.2/24")})
 
 	initM, err := NewMachine(
-		cert.Version2,
+		nil, cert.Version2,
 		initCS.getCredential, v,
-		func() (uint32, error) { return 1000, nil },
+		func(*slog.Logger) (uint32, error) { return 1000, nil },
 		true, header.HandshakeXXPSK0,
 	)
 	require.NoError(t, err)
 
 	respM, err := NewMachine(
-		cert.Version2,
+		nil, cert.Version2,
 		respCS.getCredential, v,
-		func() (uint32, error) { return 2000, nil },
+		func(*slog.Logger) (uint32, error) { return 2000, nil },
 		false, header.HandshakeXXPSK0,
 	)
 	require.NoError(t, err)

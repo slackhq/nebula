@@ -1,6 +1,7 @@
 package nebula
 
 import (
+	"log/slog"
 	"net/netip"
 	"strconv"
 	"sync"
@@ -59,15 +60,15 @@ func runTestHandshake(t *testing.T) (initR, respR *handshake.Result) {
 	respCreds := makeCreds("responder", []netip.Prefix{netip.MustParsePrefix("10.0.0.2/24")})
 
 	initM, err := handshake.NewMachine(
-		cert.Version2, initCreds, verifier,
-		func() (uint32, error) { return 1000, nil },
+		nil, cert.Version2, initCreds, verifier,
+		func(*slog.Logger) (uint32, error) { return 1000, nil },
 		true, header.HandshakeIXPSK0,
 	)
 	require.NoError(t, err)
 
 	respM, err := handshake.NewMachine(
-		cert.Version2, respCreds, verifier,
-		func() (uint32, error) { return 2000, nil },
+		nil, cert.Version2, respCreds, verifier,
+		func(*slog.Logger) (uint32, error) { return 2000, nil },
 		false, header.HandshakeIXPSK0,
 	)
 	require.NoError(t, err)

@@ -352,10 +352,7 @@ func (hm *HandshakeManager) handleFragment(via ViaSender, packet []byte, h *head
 		hh := hm.queryIndex(h.RemoteIndex)
 		switch {
 		case hh == nil:
-			if handshake.IsHybrid(patternOf(h.Subtype)) {
-				hm.reconfirmHybrid(h.RemoteIndex)
-			}
-		case hh.responder != nil:
+		case hh.responder:
 			hm.continueHybridResponder(via, hh, h, fh, sym)
 		default:
 			hm.continueFragmented(via, hh, h, fh, sym)
@@ -400,8 +397,8 @@ func (hm *HandshakeManager) answeredMsg1(fh fragment.Header, sym []byte) *HostIn
 	}
 	hm.RLock()
 	defer hm.RUnlock()
-	for _, hh := range hm.hybrid.responders {
-		if hh.responder.initiator == fh.FragID && answered(hh.hostinfo) {
+	for _, hh := range hm.indexes {
+		if hh.responder && hh.hostinfo.remoteIndexId == fh.FragID && answered(hh.hostinfo) {
 			return hh.hostinfo
 		}
 	}
