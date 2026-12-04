@@ -10,13 +10,11 @@ import (
 	"net/netip"
 	"slices"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/rcrowley/go-metrics"
 	"github.com/slackhq/nebula/cert"
 	"github.com/slackhq/nebula/handshake"
-	"github.com/slackhq/nebula/handshake/fragment"
 	"github.com/slackhq/nebula/header"
 	"github.com/slackhq/nebula/logging"
 	"github.com/slackhq/nebula/ratelimit"
@@ -85,14 +83,7 @@ type HandshakeManager struct {
 	// can be used to trigger outbound handshake for the given vpnIp
 	trigger chan netip.Addr
 
-	// frag holds the fragment settings, swapped on reload.
-	frag atomic.Pointer[fragmentConfig]
-	// stopped is set when Run returns; repairWanted sends nothing once it is.
-	stopped atomic.Bool
-	// fragTable reassembles msg1 fragments from senders not yet authenticated, and cookies ask senders to validate
-	// their address under load or before a big answer.
-	fragTable *fragment.Table[fragKey, fragSource]
-	cookies   *fragCookies
+	fragTransport
 
 	// curveLimiter rate limits the log of msg1s for the curve this node does not have.
 	curveLimiter *ratelimit.Limiter
@@ -134,39 +125,7 @@ type HandshakeHostInfo struct {
 	phase    handshakePhase
 	outbound *outboundMessage // Last message an initiator built, resent on each retry
 
-	fragSlots      [maxFragSlots]fragSlot // Incoming continuation fragments being reassembled, keyed by FragID
-	cookieResendAt time.Time              // Last immediate resend prompted by a cookie reply
-}
-
-// outboundMessage is the initiator's current handshake message, kept for retries.
-// A first message has sendOnReturnPath == nil and is broadcast to all known remotes
-// and relays. Any later message is bound to the path the peer answered on.
-type outboundMessage struct {
-	msg              []byte           // Whole message as one packet
-	sender           *fragment.Sender // Fragment sender, when traveling as fragments
-	sendOnReturnPath func([]byte) error
-	replaced         atomic.Bool // Set when superseded by a later message, cancelling delayed repairs
-}
-
-// packets returns the packets for one attempt: now to send immediately, and later after the repair delay.
-func (o *outboundMessage) packets() (now, later [][]byte, err error) {
-	if o.sender == nil {
-		return [][]byte{o.msg}, nil, nil
-	}
-	return o.sender.Attempt(fragment.DefaultRepair(o.sender.Layout().K))
-}
-
-// firstMessage returns hh's outbound message if it is still broadcasting msg1.
-func (hh *HandshakeHostInfo) firstMessage() *outboundMessage {
-	if hh.phase != phaseBroadcasting {
-		return nil
-	}
-	return hh.outbound
-}
-
-// repairOwner is the owner of the delayed repair for a send of hh's outbound message.
-func (hh *HandshakeHostInfo) repairOwner() repairOwner {
-	return repairOwner{hostinfo: hh.hostinfo, pendingOnly: true, message: hh.outbound}
+	fragPeerState
 }
 
 func (hh *HandshakeHostInfo) cachePacket(l *slog.Logger, t header.MessageType, st header.MessageSubType, packet []byte, f packetCallback, m *cachedPacketMetrics) {
@@ -285,16 +244,13 @@ func NewHandshakeManager(l *slog.Logger, mainHostMap *HostMap, lightHouse *Light
 		ecmpGateways:              newECMPGateways(),
 		l:                         l,
 	}
-	frag := config.fragment
-	hm.frag.Store(&frag)
-	hm.fragTable = fragment.NewTable[fragKey, fragSource](fragTableConfig)
-	hm.cookies = newFragCookies(time.Now())
+	hm.initFragmentTransport(config.fragment)
 	hm.curveLimiter, _ = ratelimit.New(1, time.Second)
 	return hm
 }
 
 func (hm *HandshakeManager) Run(ctx context.Context) {
-	defer hm.stopped.Store(true)
+	defer hm.stopFragmentTransport()
 	clockSource := time.NewTicker(hm.config.tryInterval)
 	defer clockSource.Stop()
 
@@ -306,8 +262,7 @@ func (hm *HandshakeManager) Run(ctx context.Context) {
 			hm.handleOutbound(outboundRetry{vpnAddr: vpnIP}, true)
 		case now := <-clockSource.C:
 			hm.NextOutboundHandshakeTimerTick(now)
-			hm.fragTable.Expire(now)
-			hm.cookies.tick(now)
+			hm.tickFragmentTransport(now)
 			hm.expirePendingResponders(now)
 		}
 	}
@@ -337,15 +292,7 @@ func (hm *HandshakeManager) HandleIncoming(via ViaSender, packet []byte, h *head
 		return
 	}
 
-	if _, fragmented := header.FragmentedPattern(h.Subtype); fragmented {
-		if hm.fragConfig().mode == fragmentNever {
-			hm.l.Debug("dropping fragmented handshake, handshakes.fragment is never", "from", via)
-			return
-		}
-		hm.handleFragment(via, packet, h)
-	} else {
-		hm.handleMessage(via, packet, h, inboundInfo{validated: via.IsRelayed, received: len(packet)})
-	}
+	hm.receivePacket(via, packet, h)
 }
 
 // acceptsMsg1 reports whether the first message of a new handshake, or a fragment of one, is worth any work.
@@ -517,19 +464,9 @@ func (hm *HandshakeManager) retryBroadcast(hh *HandshakeHostInfo, retryAttempt o
 		return
 	}
 
-	now, later, err := hh.outbound.packets()
-	if err != nil {
-		hostinfo.logger(hm.l).Error("Failed to fragment handshake", "error", err)
-		hm.OutboundHandshakeTimer.Add(retryAttempt, hm.config.tryInterval*time.Duration(hh.counter))
-		return
-	}
-	subtype := hh.machine.Subtype()
-	if hh.outbound.sender != nil {
-		subtype, _ = header.FragmentedSubtype(subtype)
-	}
 	hsFields := m{
 		"stage": uint64(hh.machine.MessageIndex()),
-		"style": header.SubTypeName(header.Handshake, subtype),
+		"style": header.SubTypeName(header.Handshake, hh.outbound.wireSubtype(hh.machine.Subtype())),
 	}
 
 	hh.lastRemotes = remotes
@@ -541,10 +478,7 @@ func (hm *HandshakeManager) retryBroadcast(hh *HandshakeHostInfo, retryAttempt o
 	}
 
 	var sentTo []netip.AddrPort
-	hostinfo.remotes.ForEach(hm.mainHostMap.GetPreferredRanges(), func(addr netip.AddrPort, _ bool) {
-		err := hm.sendFragmented(now, later, func(p []byte) error {
-			return hm.outside.WriteTo(p, addr)
-		}, hh.repairOwner())
+	if err := hm.sendOutboundBroadcast(hh, vpnIp, func(addr netip.AddrPort, err error) {
 		if err != nil {
 			level := slog.LevelDebug
 			if remotesHaveChanged {
@@ -559,7 +493,11 @@ func (hm *HandshakeManager) retryBroadcast(hh *HandshakeHostInfo, retryAttempt o
 		} else {
 			sentTo = append(sentTo, addr)
 		}
-	})
+	}); err != nil {
+		hostinfo.logger(hm.l).Error("Failed to fragment handshake", "error", err)
+		hm.OutboundHandshakeTimer.Add(retryAttempt, hm.config.tryInterval*time.Duration(hh.counter))
+		return
+	}
 
 	if remotesHaveChanged {
 		hostinfo.logger(hm.l).Info("Handshake message sent",
@@ -575,8 +513,6 @@ func (hm *HandshakeManager) retryBroadcast(hh *HandshakeHostInfo, retryAttempt o
 		)
 	}
 
-	hm.f.relayManager.StartRelays(hm.f, vpnIp, hh, now, later)
-
 	// A lighthouse trigger doesn't remove the existing timer entry, so don't double-add.
 	if !lighthouseTriggered {
 		hm.OutboundHandshakeTimer.Add(retryAttempt, hm.config.tryInterval*time.Duration(hh.counter))
@@ -587,15 +523,13 @@ func (hm *HandshakeManager) retryBroadcast(hh *HandshakeHostInfo, retryAttempt o
 // answeringFragments is true if that received message arrived as fragments.
 // If msg can not be sent at all, an error is returned and the outbound message is left unchanged.
 func (hm *HandshakeManager) setOutbound(hh *HandshakeHostInfo, msg []byte, via ViaSender, answeringFragments bool) error {
-	outbound := &outboundMessage{msg: msg}
-	var err error
-	if outbound.sendOnReturnPath, err = hm.sendTo(via); err != nil {
+	send, err := hm.sendTo(via)
+	if err != nil {
 		return err
 	}
-	if hm.shouldFragment(len(msg), answeringFragments) {
-		if outbound.sender, err = fragment.NewSender(msg, hh.hostinfo.localIndexId); err != nil {
-			return err
-		}
+	outbound, err := hm.newOutbound(msg, hh.hostinfo.localIndexId, send, answeringFragments)
+	if err != nil {
+		return err
 	}
 	if hh.outbound != nil {
 		hh.outbound.replaced.Store(true)
@@ -614,16 +548,9 @@ func (hm *HandshakeManager) sendOutbound(hh *HandshakeHostInfo) {
 	if hh.outbound == nil || hh.outbound.sendOnReturnPath == nil {
 		return
 	}
-	now, later, err := hh.outbound.packets()
-	if err == nil {
-		if hh.phase == phaseConfirming {
-			// Send repair fragments immediately alongside data fragments so a single lost
-			// fragment doesn't delay reassembly behind the cached data packets sent right after.
-			now, later = append(now, later...), nil
-		}
-		err = hm.sendFragmented(now, later, hh.outbound.sendOnReturnPath, hh.repairOwner())
-	}
-	if err != nil {
+	// When confirming, send repair fragments immediately alongside data fragments so a lost
+	// fragment doesn't delay reassembly behind cached data packets sent right after.
+	if err := hm.sendOutboundTo(hh, hh.outbound.sendOnReturnPath, hh.phase == phaseConfirming); err != nil {
 		hh.hostinfo.logger(hm.l).Debug("Failed to send handshake message", "error", err)
 	}
 }
@@ -1068,13 +995,11 @@ func (hm *HandshakeManager) buildInitialPacket(hh *HandshakeHostInfo) bool {
 		return false
 	}
 
-	outbound := &outboundMessage{msg: msg}
-	if hm.shouldFragment(len(msg), false) {
-		if err := outbound.useFragments(hh.hostinfo.localIndexId); err != nil {
-			hm.f.l.Error("Failed to fragment handshake",
-				"vpnAddrs", hh.hostinfo.vpnAddrs, "error", err)
-			return false
-		}
+	outbound, err := hm.newOutbound(msg, hh.hostinfo.localIndexId, nil, false)
+	if err != nil {
+		hm.f.l.Error("Failed to fragment handshake",
+			"vpnAddrs", hh.hostinfo.vpnAddrs, "error", err)
+		return false
 	}
 
 	// hostinfo.ConnectionState stays nil until the handshake completes in
@@ -1664,44 +1589,22 @@ func (hm *HandshakeManager) sendHandshakeResponse(via ViaSender, msg []byte, hos
 		logFields = append(logFields, "from", via)
 	}
 
-	now, later := [][]byte{msg}, [][]byte(nil)
-	if hm.shouldFragment(len(msg), in.fragmented) {
-		now, later, err = fragmentResponse(msg, hostinfo, in.budget())
-		// Fragments, or a budget to fit them in, are only reached for a subtype with a fragmented form.
-		fragmented, _ := header.FragmentedSubtype(subtype)
-		if errors.Is(err, errOverBudget) {
-			// The initiator resends msg1 with the cookie as soon as it has it, and that copy is answered with this
-			// response, cached.
-			key, _ := fragKeyFor(via, hostinfo.remoteIndexId)
-			hm.sendCookie(via, fragmented, hostinfo.remoteIndexId, key, in.received, time.Now())
-			f.l.Debug("Handshake response exceeds the amplification budget, asking the initiator to show its address", logFields...)
-			return
-		}
-		if err != nil {
-			f.l.Error("Failed to send handshake message", append(logFields, "error", err)...)
-			return
-		}
-	}
-
 	if via.IsRelayed {
 		// We received a valid handshake on this relay, so make sure the relay
 		// state reflects that, in case it had been marked Disestablished.
 		hostinfo.relayState.InsertRelayTo(via.relayHI.vpnAddrs[0])
 		via.relayHI.relayState.UpdateRelayForByIdxState(via.relay.LocalIndex, Established)
 	}
-	if err := hm.sendFragmented(now, later, send, responseRepairOwner(hostinfo)); err != nil {
+	cookieSent, err := hm.transmitResponse(via, msg, hostinfo, send, in)
+	if err != nil {
 		f.l.Error("Failed to send handshake message", append(logFields, "error", err)...)
 		return
 	}
+	if cookieSent {
+		f.l.Debug("Handshake response exceeds the amplification budget, asking the initiator to show its address", logFields...)
+		return
+	}
 	f.l.Info("Handshake message sent", logFields...)
-}
-
-// responseRepairOwner is the owner of the delayed repair for a responder's msg2. Where msg2 ends the handshake, as in
-// IX, the responder has its tunnel before it sends msg2 and nothing later says the initiator got it, so the repair is
-// wanted for as long as the tunnel lives. A responder still waiting for msg3 has no keys yet, and msg3 proves msg2
-// arrived, so its repair is wanted only while the handshake is pending.
-func responseRepairOwner(hostinfo *HostInfo) repairOwner {
-	return repairOwner{hostinfo: hostinfo, pendingOnly: hostinfo.ConnectionState == nil}
 }
 
 // answerAlreadySeen answers a repeat of the msg1 existing answered (either a live
