@@ -39,14 +39,6 @@ const (
 	hybridMsg3MaxLen = 4096
 )
 
-// hybridResponder is the responder half of a pending hybrid handshake, waiting
-// for msg3.
-type hybridResponder struct {
-	msg3      *fragment.Assembly
-	expires   time.Time
-	initiator uint32 // the initiator's index, its msg1's FragID; set before the responder is registered, never after
-}
-
 // hybridConfirm is an initiator's completed hybrid handshake that has not yet
 // heard from the responder.
 type hybridConfirm struct {
@@ -59,21 +51,15 @@ type hybridConfirm struct {
 	attempts     int
 }
 
-// hybridState holds the hybrid handshakes waiting on their last step.
+// hybridState holds the initiators' hybrid handshakes waiting on their last step. A responder waiting on its own, msg3,
+// is in the HandshakeManager's indexes like any pending handshake, marked responder.
 type hybridState struct {
-	// responders maps local indexes to pending responders. Guarded by the
-	// HandshakeManager lock; the entries are also in its indexes.
-	responders map[uint32]*HandshakeHostInfo
-
 	confirmsMu sync.Mutex
 	confirms   map[*HostInfo]*hybridConfirm
 }
 
 func newHybridState() hybridState {
-	return hybridState{
-		responders: map[uint32]*HandshakeHostInfo{},
-		confirms:   map[*HostInfo]*hybridConfirm{},
-	}
+	return hybridState{confirms: map[*HostInfo]*hybridConfirm{}}
 }
 
 // patternOf is the handshake pattern a handshake subtype names, fragmented or not.
@@ -134,8 +120,8 @@ func (hm *HandshakeManager) answersPattern(via ViaSender, subtype header.Message
 func (hm *HandshakeManager) resendPendingHybrid(via ViaSender, packet []byte, in msg1Info) bool {
 	var hostinfo *HostInfo
 	hm.RLock()
-	for _, hh := range hm.hybrid.responders {
-		if bytes.Equal(hh.hostinfo.HandshakePacket[handshakePacketStage0], packet[header.Len:]) {
+	for _, hh := range hm.indexes {
+		if hh.responder && bytes.Equal(hh.hostinfo.HandshakePacket[handshakePacketStage0], packet[header.Len:]) {
 			hostinfo = hh.hostinfo
 			break
 		}
@@ -160,55 +146,68 @@ func (hm *HandshakeManager) completedBy(addr netip.Addr, packet []byte) *HostInf
 	return nil
 }
 
-// awaitMsg3 keeps a responder's hybrid handshake pending after msg1, and sends
-// msg2. hh is already in the indexes under the local index the Machine
-// allocated.
-func (hm *HandshakeManager) awaitMsg3(via ViaSender, hh *HandshakeHostInfo, machine *handshake.Machine, packet, response []byte, in msg1Info) {
+// awaitMsg3 keeps a responder's hybrid handshake pending after msg1, under the
+// local index the Machine put in msg2, and sends msg2.
+func (hm *HandshakeManager) awaitMsg3(via ViaSender, machine *handshake.Machine, packet, response []byte, in msg1Info) {
 	f := hm.f
-	hostinfo := hh.hostinfo
 
 	remoteCert := machine.PeerCert()
 	if remoteCert == nil {
 		f.l.Error("Handshake did not produce a peer certificate", "from", via)
-		hm.DeleteHostInfo(hostinfo)
 		return
 	}
 	vpnAddrs, anyVpnAddrsInCommon, ok := hm.validatePeerCert(via, remoteCert)
 	if !ok {
-		hm.DeleteHostInfo(hostinfo)
 		return
 	}
 	// A repeat of a msg1 whose tunnel is already up, the initiator having retried before msg2 reached it, is answered
 	// with the msg2 it already has, as a classical repeat is.
 	if existing := hm.completedBy(vpnAddrs[0], packet); existing != nil {
-		hm.DeleteHostInfo(hostinfo)
 		hm.answerAlreadySeen(via, existing, in)
 		return
 	}
 	var rh header.H
 	if err := rh.Parse(response); err != nil {
-		hm.DeleteHostInfo(hostinfo)
 		return
 	}
 
-	now := time.Now()
-	hostinfo.vpnAddrs = vpnAddrs
-	hostinfo.remoteIndexId = rh.RemoteIndex
-	// A hybrid msg1 is always fragmented, so packet is the one the fragment
-	// table reassembled, not the listener's buffer, and nothing else holds it.
-	hostinfo.HandshakePacket[handshakePacketStage0] = packet[header.Len:]
-	hostinfo.HandshakePacket[handshakePacketStage2] = response
+	hostinfo := &HostInfo{
+		localIndexId:  machine.LocalIndex(),
+		remoteIndexId: rh.RemoteIndex,
+		vpnAddrs:      vpnAddrs,
+		// A hybrid msg1 is always fragmented, so packet is the one the fragment
+		// table reassembled, not the listener's buffer, and nothing else holds it.
+		HandshakePacket: map[uint8][]byte{
+			handshakePacketStage0: packet[header.Len:],
+			handshakePacketStage2: response,
+		},
+		relayState: RelayState{
+			relays:         nil,
+			relayForByAddr: map[netip.Addr]*Relay{},
+			relayForByIdx:  map[uint32]*Relay{},
+		},
+	}
 	hostinfo.remotes = f.lightHouse.QueryCache(vpnAddrs)
 	if !via.IsRelayed {
 		hostinfo.SetRemote(via.UdpAddr)
 	}
-	hh.machine = machine
-	hh.responder.expires = now.Add(hsTimeout(hm.config.retries, hm.config.tryInterval))
-	hh.responder.initiator = rh.RemoteIndex
+	hh := &HandshakeHostInfo{
+		hostinfo:  hostinfo,
+		startTime: time.Now(),
+		machine:   machine,
+		responder: true,
+	}
 
-	hm.Lock()
-	hm.hybrid.responders[hostinfo.localIndexId] = hh
-	hm.Unlock()
+	// msg3 finds hh as soon as it is registered, so hold it until msg2 is on its way.
+	hh.Lock()
+	defer hh.Unlock()
+	if !hm.registerHybridResponder(hh) {
+		// The index is in msg2 already, so drop the handshake as a classical responder does; the initiator's retry
+		// gets another.
+		f.l.Error("Failed to add HostInfo due to localIndex collision",
+			"vpnAddrs", vpnAddrs, "from", via, "responderIndex", hostinfo.localIndexId)
+		return
+	}
 
 	msg := "Handshake message received"
 	if !anyVpnAddrsInCommon {
@@ -242,24 +241,23 @@ func (hm *HandshakeManager) continueHybridResponder(via ViaSender, hh *Handshake
 		return
 	}
 
-	r := hh.responder
-	if r.msg3 == nil {
+	if hh.msg3 == nil {
 		a, err := fragment.NewAssembly(fh)
 		if err != nil {
 			return
 		}
-		r.msg3 = a
+		hh.msg3 = a
 	}
-	ready, err := r.msg3.Add(fh, sym)
+	ready, err := hh.msg3.Add(fh, sym)
 	if errors.Is(err, fragment.ErrMismatch) {
-		r.msg3 = nil
+		hh.msg3 = nil
 		return
 	}
 	if err != nil || !ready {
 		return
 	}
-	pkt, err := r.msg3.Decode(make([]byte, header.Len))
-	r.msg3 = nil
+	pkt, err := hh.msg3.Decode(make([]byte, header.Len))
+	hh.msg3 = nil
 	if err != nil {
 		hm.l.Debug("failed to decode handshake fragments", "from", via, "error", err)
 		return
@@ -297,7 +295,6 @@ func (hm *HandshakeManager) completeHybridResponder(via ViaSender, hh *Handshake
 		return
 	}
 	hostinfo.ConnectionState = cs
-	hostinfo.remoteIndexId = result.RemoteIndex
 	hostinfo.lastHandshakeTime = result.HandshakeTime
 	// The initiator sends msg3 by the path its msg2 got through, so that path
 	// works both ways: send by it. A relayed msg3 also means the direct address
@@ -312,10 +309,7 @@ func (hm *HandshakeManager) completeHybridResponder(via ViaSender, hh *Handshake
 	remoteCert := result.RemoteCert
 	hostinfo.buildNetworks(f.myVpnNetworksTable, remoteCert.Certificate)
 
-	// The initiator only sends msg3 once it settled on this handshake, so this
-	// tunnel wins even over a newer one: a classical attempt that crossed it, say,
-	// which the initiator has already given up on.
-	existing, err := hm.checkAndComplete(hostinfo, handshakePacketStage0, f, true)
+	existing, err := hm.CheckAndComplete(hostinfo, handshakePacketStage0, f)
 	if err != nil {
 		hm.handleCheckAndCompleteError(err, existing, hostinfo, via, machine.Subtype(), msg1Info{fragmented: true, validated: true})
 		return
@@ -334,9 +328,8 @@ func (hm *HandshakeManager) completeHybridResponder(via ViaSender, hh *Handshake
 		"durationNs", time.Since(hh.startTime).Nanoseconds(),
 	)
 
-	// Let the initiator know, even if there is no traffic to do it.
-	hostinfo.handshakeResendAt.Store(time.Now().UnixNano())
-	hm.sendHybridConfirmation(hostinfo)
+	// Let the initiator know, even if there is no traffic to do it. Should this be lost, the initiator asks.
+	hm.sendHybridTest(hostinfo, header.TestReply)
 
 	hostinfo.remotes.RefreshFromHandshake(hostinfo.vpnAddrs)
 	if f.lightHouse.IsAnyLighthouseAddr(hostinfo.vpnAddrs) {
@@ -344,31 +337,30 @@ func (hm *HandshakeManager) completeHybridResponder(via ViaSender, hh *Handshake
 	}
 }
 
-func (hm *HandshakeManager) sendHybridConfirmation(hostinfo *HostInfo) {
-	// The reply is empty, so even relayed it is just two headers and two tags.
+// sendHybridTest sends an empty test packet over a new hybrid tunnel: a responder's TestReply confirms the handshake to
+// the initiator, and an initiator's TestRequest asks a responder that already has the tunnel to confirm it again.
+func (hm *HandshakeManager) sendHybridTest(hostinfo *HostInfo, st header.MessageSubType) {
+	// The packet is empty, so even relayed it is just two headers and two tags.
 	cs := hostinfo.ConnectionState
 	out := make([]byte, 2*(header.Len+cs.eKey.Overhead()))
-	hm.f.send(header.Test, header.TestReply, cs, hostinfo, []byte{}, make([]byte, 12, 12), out)
+	hm.f.send(header.Test, st, cs, hostinfo, []byte{}, make([]byte, 12, 12), out)
 }
 
-// reconfirmHybrid answers a msg3 for a hybrid tunnel this responder already
-// completed: the initiator is still resending it, so the confirmation was lost.
-// Replies are rate limited to one per retry interval and go to the tunnel's
-// remote, never to wherever the fragment claims to come from.
-func (hm *HandshakeManager) reconfirmHybrid(index uint32) {
-	hostinfo := hm.mainHostMap.QueryIndex(index)
-	if hostinfo == nil || hostinfo.ConnectionState == nil || hostinfo.ConnectionState.initiator {
-		return
+// registerHybridResponder makes hh findable by its local index, for msg3. It reports false when the index is taken.
+func (hm *HandshakeManager) registerHybridResponder(hh *HandshakeHostInfo) bool {
+	hm.mainHostMap.RLock()
+	defer hm.mainHostMap.RUnlock()
+	hm.Lock()
+	defer hm.Unlock()
+
+	index := hh.hostinfo.localIndexId
+	_, inPending := hm.indexes[index]
+	_, inMain := hm.mainHostMap.Indexes[index]
+	if inPending || inMain {
+		return false
 	}
-	if pc := hostinfo.ConnectionState.peerCert; pc == nil || !pc.Certificate.Curve().Hybrid() {
-		return
-	}
-	now := time.Now().UnixNano()
-	last := hostinfo.handshakeResendAt.Load()
-	if now-last < int64(hm.config.tryInterval) || !hostinfo.handshakeResendAt.CompareAndSwap(last, now) {
-		return
-	}
-	hm.sendHybridConfirmation(hostinfo)
+	hm.indexes[index] = hh
+	return true
 }
 
 // forgetHybridResponder releases a pending responder's index.
@@ -379,9 +371,6 @@ func (hm *HandshakeManager) forgetHybridResponder(hh *HandshakeHostInfo) {
 	if hm.indexes[idx] == hh {
 		delete(hm.indexes, idx)
 	}
-	if hm.hybrid.responders[idx] == hh {
-		delete(hm.hybrid.responders, idx)
-	}
 }
 
 // isHybridResponder reports whether index belongs to a responder still waiting
@@ -389,20 +378,18 @@ func (hm *HandshakeManager) forgetHybridResponder(hh *HandshakeHostInfo) {
 func (hm *HandshakeManager) isHybridResponder(index uint32) bool {
 	hm.RLock()
 	defer hm.RUnlock()
-	_, ok := hm.hybrid.responders[index]
-	return ok
+	hh := hm.indexes[index]
+	return hh != nil && hh.responder
 }
 
 // expireHybridResponders drops responders that never got their msg3.
 func (hm *HandshakeManager) expireHybridResponders(now time.Time) {
 	hm.Lock()
 	defer hm.Unlock()
-	for idx, hh := range hm.hybrid.responders {
-		if now.After(hh.responder.expires) {
-			if hm.indexes[idx] == hh {
-				delete(hm.indexes, idx)
-			}
-			delete(hm.hybrid.responders, idx)
+	timeout := hsTimeout(hm.config.retries, hm.config.tryInterval)
+	for idx, hh := range hm.indexes {
+		if hh.responder && now.After(hh.startTime.Add(timeout)) {
+			delete(hm.indexes, idx)
 		}
 	}
 }
@@ -486,6 +473,9 @@ func (hm *HandshakeManager) tickHybridConfirms(now time.Time) {
 			c.hostinfo.logger(hm.l).Debug("Resending handshake message, responder not heard from yet", "attempts", c.attempts)
 		}
 		hm.sendHybridMsg3(c)
+		// A responder that has the tunnel already takes no more msg3s: its confirmation was lost, so ask for another
+		// over the tunnel, which it answers as it does any test.
+		hm.sendHybridTest(c.hostinfo, header.TestRequest)
 	}
 	for _, c := range closing {
 		c.hostinfo.logger(hm.l).Info("Responder never confirmed the handshake, closing tunnel",

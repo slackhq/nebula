@@ -1,6 +1,7 @@
 package handshake
 
 import (
+	"log/slog"
 	"net/netip"
 	"testing"
 	"time"
@@ -68,8 +69,8 @@ func newTestMachine(
 ) *Machine {
 	t.Helper()
 	m, err := NewMachine(
-		cs.version, cs.getCredential,
-		verifier, func() (uint32, error) { return localIndex, nil },
+		nil, cs.version, cs.getCredential,
+		verifier, func(*slog.Logger) (uint32, error) { return localIndex, nil },
 		initiator, header.HandshakeIXPSK0,
 	)
 	require.NoError(t, err)
