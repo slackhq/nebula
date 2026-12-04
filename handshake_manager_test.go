@@ -1,8 +1,10 @@
 package nebula
 
 import (
+	"crypto/sha256"
 	"log/slog"
 	"net/netip"
+	"sync"
 	"testing"
 	"time"
 
@@ -13,6 +15,7 @@ import (
 	ct "github.com/slackhq/nebula/cert_test"
 	"github.com/slackhq/nebula/config"
 	"github.com/slackhq/nebula/handshake"
+	"github.com/slackhq/nebula/handshake/fragment"
 	"github.com/slackhq/nebula/header"
 	"github.com/slackhq/nebula/test"
 	"github.com/slackhq/nebula/udp"
@@ -374,11 +377,10 @@ func newRemotesRaceFixture(t *testing.T, vpnAddr netip.Addr) (*HandshakeManager,
 	hm.f = f
 
 	established := &HostInfo{
-		vpnAddrs:        []netip.Addr{vpnAddr},
-		localIndexId:    1,
-		remoteIndexId:   101,
-		remotes:         lh.QueryCache([]netip.Addr{vpnAddr}),
-		HandshakePacket: map[uint8][]byte{},
+		vpnAddrs:      []netip.Addr{vpnAddr},
+		localIndexId:  1,
+		remoteIndexId: 101,
+		remotes:       lh.QueryCache([]netip.Addr{vpnAddr}),
 	}
 	mainHM.Lock()
 	mainHM.unlockedAddHostInfo(established, f)
@@ -579,12 +581,12 @@ func TestContinueAsResponderRemoteAllowList(t *testing.T) {
 	allowedVia := ViaSender{UdpAddr: netip.MustParseAddrPort("192.0.2.9:4242")}
 
 	hostinfo := &HostInfo{
-		localIndexId:    22,
-		remoteIndexId:   11,
-		vpnAddrs:        []netip.Addr{peer},
-		remotes:         hm.lightHouse.QueryCache([]netip.Addr{peer}),
-		HandshakePacket: map[uint8][]byte{handshakePacketStage0: msg1[header.Len:]},
+		localIndexId:  22,
+		remoteIndexId: 11,
+		vpnAddrs:      []netip.Addr{peer},
+		remotes:       hm.lightHouse.QueryCache([]netip.Addr{peer}),
 	}
+	hostinfo.setHandshakePackets(msg1[header.Len:], nil)
 	hostinfo.SetRemote(initialRemote)
 
 	hh := &HandshakeHostInfo{
@@ -609,4 +611,323 @@ func TestContinueAsResponderRemoteAllowList(t *testing.T) {
 	assert.Greater(t, respM.MessageIndex(), stageBefore)
 	assert.Same(t, hostinfo, hm.mainHostMap.QueryVpnAddr(peer))
 	assert.Equal(t, allowedVia.UdpAddr, hostinfo.GetRemote())
+}
+
+// newPendingResponderFixture builds a responder HandshakeManager with a pending responder registered
+// via registerPendingResponder (mirroring a 3-message pattern waiting for its completing message),
+// along with the initiator's msg1 that completes respM in continueAsResponder.
+func newPendingResponderFixture(t *testing.T) (
+	hm *HandshakeManager,
+	conn *fragRecordingConn,
+	hh *HandshakeHostInfo,
+	msg1 []byte,
+	msg2 []byte,
+	peer netip.Addr,
+) {
+	t.Helper()
+	ca, _, caKey, _ := ct.NewTestCaCert(cert.Version2, cert.Curve_CURVE25519, time.Time{}, time.Time{}, nil, nil, nil)
+	pool := ct.NewTestCAPool(ca)
+	certState := func(name, network string) *CertState {
+		c, _, keyPEM, _ := ct.NewTestCert(cert.Version2, cert.Curve_CURVE25519, ca, caKey, name, time.Time{}, time.Time{},
+			[]netip.Prefix{netip.MustParsePrefix(network)}, nil, nil)
+		key, _, parsedCurve, err := cert.UnmarshalPrivateKeyFromPEM(keyPEM)
+		require.NoError(t, err)
+		cs, err := newCertState(cert.Version2, nil, c, false, parsedCurve, key, "aes")
+		require.NoError(t, err)
+		return cs
+	}
+
+	responderCS := certState("responder", "10.0.0.1/24")
+	initiatorCS := certState("initiator", "10.0.0.2/24")
+	verifier := func(c cert.Certificate) (*cert.CachedCertificate, error) {
+		return pool.VerifyCertificate(time.Now(), c)
+	}
+
+	initM, err := handshake.NewMachine(cert.Version2, initiatorCS.GetCredential, verifier,
+		func() (uint32, error) { return 1111, nil }, true, header.HandshakeIXPSK0)
+	require.NoError(t, err)
+	msg1, err = initM.Initiate(nil)
+	require.NoError(t, err)
+
+	respM, err := handshake.NewMachine(cert.Version2, responderCS.GetCredential, verifier,
+		func() (uint32, error) { return 2222, nil }, false, header.HandshakeIXPSK0)
+	require.NoError(t, err)
+
+	hm, conn = newFragTestManager(t)
+	hm.f.pki.cs.Store(responderCS)
+	hm.f.pki.caPool.Store(pool)
+	hm.f.lightHouse = hm.lightHouse
+	hm.f.hostMap = hm.mainHostMap
+	hm.f.myVpnAddrsTable = responderCS.myVpnAddrsTable
+	hm.f.myVpnNetworksTable = responderCS.myVpnNetworksTable
+	hm.f.writers = []udp.Conn{conn}
+	cm, err := newConnectionManagerFromConfig(hm.l, config.NewC(hm.l), hm.mainHostMap, &Punchy{})
+	require.NoError(t, err)
+	cm.intf = hm.f
+	hm.f.connectionManager = cm
+
+	peer = netip.MustParseAddr("10.0.0.2")
+	msg1Body := append([]byte(nil), msg1[header.Len:]...)
+	msg2 = testMsg2(500, 7)
+
+	hostinfo := &HostInfo{
+		localIndexId:  2222,
+		remoteIndexId: 1111,
+		vpnAddrs:      []netip.Addr{peer},
+		remotes:       hm.lightHouse.QueryCache([]netip.Addr{peer}),
+		msg1Digest:    sha256.Sum256(msg1Body),
+	}
+	hostinfo.setHandshakePackets(msg1Body, msg2)
+	hh = &HandshakeHostInfo{
+		hostinfo:  hostinfo,
+		machine:   respM,
+		startTime: time.Now(),
+	}
+	_, err = hm.registerPendingResponder(hh)
+	require.NoError(t, err)
+	return hm, conn, hh, msg1, msg2, peer
+}
+
+// TestThreeMessageResponderDropsPacketsKeepsDigest verifies that a pending multi-message responder:
+//   - keeps msg1/msg2 only on the pending HandshakeHostInfo while waiting for completion
+//   - drops full msg1 and msg2 once completed
+//   - still recognizes late duplicate msg1s via the 32-byte msg1Digest without resending msg2
+func TestThreeMessageResponderDropsPacketsKeepsDigest(t *testing.T) {
+	hm, conn, hh, msg1, msg2, peer := newPendingResponderFixture(t)
+	via := ViaSender{UdpAddr: netip.MustParseAddrPort("192.0.2.1:4242")}
+	msg1Digest := sha256.Sum256(msg1[header.Len:])
+
+	var h1 header.H
+	require.NoError(t, h1.Parse(msg1))
+
+	// While waiting for completion, responder is indexed in hm.indexes and both secondary maps,
+	// and HostInfo holds handshakePackets alongside msg1Digest.
+	require.Len(t, hm.indexes, 1)
+	require.Len(t, hm.pendingRespondersByMsg1, 1)
+	require.Len(t, hm.pendingRespondersByRemote, 1)
+	require.NotNil(t, hh.hostinfo.handshakePackets.Load(), "pending 3-message HostInfo should hold handshakePackets")
+	assert.Equal(t, msg1Digest, hh.hostinfo.msg1Digest)
+	assert.Nil(t, hm.mainHostMap.QueryVpnAddr(peer))
+
+	// A duplicate msg1 while pending resends cached msg2 via O(1) lookup.
+	hm.HandleIncoming(via, msg1, &h1)
+	sent := conn.take()
+	require.Len(t, sent, 1, "duplicate msg1 while pending should resend cached msg2")
+	assert.Equal(t, msg2, sent[0])
+
+	// Completing the pending responder installs the tunnel and clears all pending maps.
+	hm.continueAsResponder(via, hh, msg1, false)
+	_ = conn.take() // TestReply
+
+	assert.Empty(t, hm.indexes)
+	assert.Empty(t, hm.pendingRespondersByMsg1)
+	assert.Empty(t, hm.pendingRespondersByRemote)
+
+	tunnel := hm.mainHostMap.QueryVpnAddr(peer)
+	require.NotNil(t, tunnel)
+	assert.Nil(t, tunnel.handshakePackets.Load(), "completed 3-message tunnel must clear handshakePackets")
+	assert.Equal(t, msg1Digest, tunnel.msg1Digest)
+
+	// Late duplicate msg1 (unfragmented) is recognized via digest and dropped without resending msg2.
+	ans, ok := hm.alreadyAnswered(peer, msg1[header.Len:], msg1Digest)
+	require.True(t, ok)
+	assert.Same(t, tunnel, ans.hostinfo)
+	assert.Nil(t, ans.msg2)
+	assert.False(t, ans.pending)
+
+	hm.HandleIncoming(via, msg1, &h1)
+	assert.Empty(t, conn.take(), "late duplicate msg1 after 3-message completion must not resend msg2")
+	assert.Empty(t, hm.indexes)
+	assert.Same(t, tunnel, hm.mainHostMap.QueryVpnAddr(peer))
+
+	// Late duplicate msg1 (fragmented) also does not resend msg2 or create a duplicate tunnel.
+	sender, err := fragment.NewSender(msg1, 1111)
+	require.NoError(t, err)
+	fragNow, fragLater, err := sender.Attempt(fragment.DefaultRepair(sender.Layout().K))
+	require.NoError(t, err)
+	for _, p := range append(fragNow, fragLater...) {
+		var fh header.H
+		require.NoError(t, fh.Parse(p))
+		hm.HandleIncoming(via, p, &fh)
+	}
+	assert.Empty(t, conn.take(), "late fragmented duplicate msg1 after 3-message completion must not resend msg2")
+	assert.Empty(t, hm.indexes)
+	assert.Same(t, tunnel, hm.mainHostMap.QueryVpnAddr(peer))
+
+	// CheckAndComplete also recognizes the duplicate via msg1Digest.
+	dup := &HostInfo{
+		localIndexId:  9999,
+		remoteIndexId: 1111,
+		vpnAddrs:      []netip.Addr{peer},
+		msg1Digest:    msg1Digest,
+	}
+	existing, err := hm.CheckAndComplete(dup, hm.f)
+	require.ErrorIs(t, err, ErrAlreadySeen)
+	assert.Same(t, tunnel, existing)
+}
+
+// TestPendingResponderSecondaryIndexLookup verifies O(1) lookup by msg1 digest and remoteIndexId
+// (including remoteIndexId collisions) and cleanup on DeleteHostInfo and expirePendingResponders.
+func TestPendingResponderSecondaryIndexLookup(t *testing.T) {
+	hm, _ := newFragTestManager(t)
+	peerA := netip.MustParseAddr("10.0.0.2")
+	peerB := netip.MustParseAddr("10.0.0.3")
+	const sharedRemoteIdx uint32 = 4242
+
+	msg1A := make([]byte, 2000)
+	msg1B := make([]byte, 2000)
+	for i := range msg1A {
+		msg1A[i] = byte(i + 1)
+		msg1B[i] = byte(i + 99)
+	}
+	digestA := sha256.Sum256(msg1A)
+	digestB := sha256.Sum256(msg1B)
+	msg2A := testMsg2(400, 11)
+	msg2B := testMsg2(400, 22)
+
+	makePending := func(localIdx uint32, peer netip.Addr, msg1, msg2 []byte, digest [32]byte) *HandshakeHostInfo {
+		hi := &HostInfo{
+			localIndexId:  localIdx,
+			remoteIndexId: sharedRemoteIdx,
+			vpnAddrs:      []netip.Addr{peer},
+			msg1Digest:    digest,
+		}
+		hi.setHandshakePackets(msg1, msg2)
+		return &HandshakeHostInfo{
+			hostinfo:  hi,
+			machine:   testMachine(t, false),
+			startTime: time.Now(),
+		}
+	}
+
+	hhA := makePending(101, peerA, msg1A, msg2A, digestA)
+	hhB := makePending(102, peerB, msg1B, msg2B, digestB)
+
+	_, err := hm.registerPendingResponder(hhA)
+	require.NoError(t, err)
+	_, err = hm.registerPendingResponder(hhB)
+	require.NoError(t, err)
+
+	assert.Len(t, hm.pendingRespondersByMsg1, 2)
+	assert.Len(t, hm.pendingRespondersByRemote[sharedRemoteIdx], 2)
+
+	// Duplicate registration returns ErrAlreadySeen with the existing pending responder.
+	dupA := makePending(103, peerA, msg1A, msg2A, digestA)
+	ans, err := hm.registerPendingResponder(dupA)
+	require.ErrorIs(t, err, ErrAlreadySeen)
+	assert.Same(t, hhA.hostinfo, ans.hostinfo)
+	assert.True(t, ans.pending)
+	assert.Equal(t, msg2A, ans.msg2)
+
+	// alreadyAnswered finds each by digest.
+	gotA, ok := hm.alreadyAnswered(peerA, msg1A, digestA)
+	require.True(t, ok)
+	assert.Same(t, hhA.hostinfo, gotA.hostinfo)
+	assert.True(t, gotA.pending)
+
+	gotB, ok := hm.alreadyAnswered(peerB, msg1B, digestB)
+	require.True(t, ok)
+	assert.Same(t, hhB.hostinfo, gotB.hostinfo)
+	assert.True(t, gotB.pending)
+
+	// answeredMsg1 matches fragments for both colliding remoteIndexIds outside hm.RLock.
+	checkFrag := func(msg1 []byte, want *HostInfo) {
+		t.Helper()
+		s, err := fragment.NewSender(testMsg1(msg1), sharedRemoteIdx)
+		require.NoError(t, err)
+		pkts, _, err := s.Attempt(0)
+		require.NoError(t, err)
+		fh, sym, err := fragment.Parse(pkts[0][header.Len:])
+		require.NoError(t, err)
+		ans, ok := hm.answeredMsg1(fh, sym)
+		require.True(t, ok)
+		assert.Same(t, want, ans.hostinfo)
+		assert.True(t, ans.pending)
+	}
+	checkFrag(msg1A, hhA.hostinfo)
+	checkFrag(msg1B, hhB.hostinfo)
+
+	// Deleting hhA removes only hhA; hhB remains indexed and findable.
+	hm.DeleteHostInfo(hhA.hostinfo)
+	assert.Len(t, hm.pendingRespondersByMsg1, 1)
+	assert.Len(t, hm.pendingRespondersByRemote[sharedRemoteIdx], 1)
+	_, ok = hm.alreadyAnswered(peerA, msg1A, digestA)
+	assert.False(t, ok)
+	checkFrag(msg1B, hhB.hostinfo)
+
+	// Expiring pending responders cleans up all maps.
+	hm.expirePendingResponders(time.Now().Add(time.Hour))
+	assert.Empty(t, hm.indexes)
+	assert.Empty(t, hm.pendingRespondersByMsg1)
+	assert.Empty(t, hm.pendingRespondersByRemote)
+}
+
+// TestConcurrentMsg1RepeatAndMsg3CompletionRace exercises concurrent msg1 repeats (both unfragmented
+// and fragmented), control-plane pending-hostmap iteration, and responder completion under -race.
+func TestConcurrentMsg1RepeatAndMsg3CompletionRace(t *testing.T) {
+	via := ViaSender{UdpAddr: netip.MustParseAddrPort("192.0.2.1:4242")}
+
+	for range 25 {
+		hm, _, hh, msg1, _, peer := newPendingResponderFixture(t)
+
+		// Pre-build a set of msg1 fragments for concurrent answerRepeat / answeredMsg1 calls.
+		sender, err := fragment.NewSender(msg1, 1111)
+		require.NoError(t, err)
+		fragNow, fragLater, err := sender.Attempt(fragment.DefaultRepair(sender.Layout().K))
+		require.NoError(t, err)
+		msg1Frags := append(fragNow, fragLater...)
+
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		wg.Add(4)
+
+		// Goroutine 1: complete the pending responder (writes hostinfo.ConnectionState under hh.Lock).
+		go func() {
+			defer wg.Done()
+			<-start
+			hm.continueAsResponder(via, hh, msg1, false)
+		}()
+
+		// Goroutine 2: hammer unfragmented msg1 repeats (alreadyAnswered -> answerAlreadySeen).
+		go func() {
+			defer wg.Done()
+			<-start
+			for range 10 {
+				var h header.H
+				_ = h.Parse(msg1)
+				hm.HandleIncoming(via, msg1, &h)
+			}
+		}()
+
+		// Goroutine 3: hammer fragmented msg1 repeats (answerRepeat -> answeredMsg1 -> answerAlreadySeen).
+		go func() {
+			defer wg.Done()
+			<-start
+			for range 5 {
+				for _, p := range msg1Frags {
+					var h header.H
+					_ = h.Parse(p)
+					hm.HandleIncoming(via, p, &h)
+				}
+			}
+		}()
+
+		// Goroutine 4: concurrently inspect pending hostmap via ForEachIndex / ForEachVpnAddr.
+		go func() {
+			defer wg.Done()
+			<-start
+			for range 10 {
+				_ = listHostMapIndexes(hm)
+				_ = listHostMapHosts(hm)
+			}
+		}()
+
+		close(start)
+		wg.Wait()
+
+		require.NotNil(t, hm.mainHostMap.QueryVpnAddr(peer))
+		assert.Empty(t, hm.indexes)
+		assert.Empty(t, hm.pendingRespondersByMsg1)
+		assert.Empty(t, hm.pendingRespondersByRemote)
+	}
 }

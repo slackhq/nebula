@@ -240,6 +240,15 @@ const (
 	NetworkTypeUnsafeVPNOverlap
 )
 
+// handshakePackets holds the immutable msg1 (without Nebula header) and msg2 of a
+// responder's handshake while repeats may still need to be recognised and answered.
+// Stored behind an atomic.Pointer on HostInfo so a 3-message responder can clear it
+// on completion without racing concurrent readers.
+type handshakePackets struct {
+	msg1 []byte
+	msg2 []byte
+}
+
 type HostInfo struct {
 	remote          atomic.Pointer[netip.AddrPort]
 	ConnectionState *ConnectionState
@@ -261,9 +270,12 @@ type HostInfo struct {
 	networks   *bart.Table[NetworkType]
 	relayState RelayState
 
-	// HandshakePacket records the packets used to create this hostinfo
-	// We need these to avoid replayed handshake packets creating new hostinfos which causes churn
-	HandshakePacket map[uint8][]byte
+	// handshakePackets holds the responder's msg1 (without Nebula header) and msg2 while repeats
+	// may need to be answered. For 2-message IX it lives for the tunnel's lifetime; for 3-message
+	// patterns it is cleared on completion so live tunnels retain only the 32-byte msg1Digest.
+	// An initiator's HostInfo leaves both zero.
+	handshakePackets atomic.Pointer[handshakePackets]
+	msg1Digest       [32]byte
 
 	// handshakeNextSymbol is the next fragment symbol index a responder offers when it resends a fragmented
 	// handshake response, so every resend carries symbols it has not sent before.
