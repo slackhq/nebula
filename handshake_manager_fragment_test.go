@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/DefinedNet/noise"
+	"github.com/gaissmai/bart"
 	"github.com/rcrowley/go-metrics"
 	"github.com/slackhq/nebula/cert"
 	"github.com/slackhq/nebula/cert_test"
@@ -26,13 +27,19 @@ import (
 type fragRecordingConn struct {
 	udp.NoopConn
 	sync.Mutex
-	sent [][]byte
+	sent       [][]byte
+	sentByAddr map[netip.AddrPort][][]byte
 }
 
-func (c *fragRecordingConn) WriteTo(b []byte, _ netip.AddrPort) error {
+func (c *fragRecordingConn) WriteTo(b []byte, addr netip.AddrPort) error {
 	c.Lock()
 	defer c.Unlock()
-	c.sent = append(c.sent, append([]byte(nil), b...))
+	cp := append([]byte(nil), b...)
+	c.sent = append(c.sent, cp)
+	if c.sentByAddr == nil {
+		c.sentByAddr = map[netip.AddrPort][][]byte{}
+	}
+	c.sentByAddr[addr] = append(c.sentByAddr[addr], cp)
 	return nil
 }
 
@@ -41,7 +48,17 @@ func (c *fragRecordingConn) take() [][]byte {
 	defer c.Unlock()
 	s := c.sent
 	c.sent = nil
+	c.sentByAddr = nil
 	return s
+}
+
+func (c *fragRecordingConn) takeByAddr() map[netip.AddrPort][][]byte {
+	c.Lock()
+	defer c.Unlock()
+	m := c.sentByAddr
+	c.sent = nil
+	c.sentByAddr = nil
+	return m
 }
 
 // testMachine returns a Machine that has done nothing yet, for a pending handshake a test makes by hand: every entry in
@@ -1062,4 +1079,243 @@ func TestRelayEstablished(t *testing.T) {
 	hh.outbound.sendOnReturnPath = send
 	hm.relayEstablished(target, relay, send)
 	assert.Empty(t, sent)
+}
+
+// Coalesced repair sends deliver later packets to every target and count each target in message metrics,
+// whether delayed or sent immediately, and drop everything if the handshake completes or the manager stops.
+func TestFragmentScheduleRepairCoalesced(t *testing.T) {
+	pkt := header.Encode(make([]byte, header.Len), header.Version, header.Handshake, header.HandshakeIXPSK0Fragmented, 0, 1)
+	later := [][]byte{pkt, pkt}
+	counter := metrics.GetOrRegisterCounter("messages.tx.handshake_ixpsk0_fragmented", nil)
+
+	newTarget := func() (func([]byte) error, func() int) {
+		var mu sync.Mutex
+		var n int
+		return func([]byte) error {
+				mu.Lock()
+				n++
+				mu.Unlock()
+				return nil
+			}, func() int {
+				mu.Lock()
+				defer mu.Unlock()
+				return n
+			}
+	}
+
+	t.Run("delayed repair reaches all targets and counts each", func(t *testing.T) {
+		hm, _ := newFragTestManager(t)
+		hm.frag.Store(&fragmentConfig{repairDelay: 5 * time.Millisecond})
+		hm.messageMetrics = newMessageMetrics()
+
+		pending := &HostInfo{localIndexId: 11}
+		hm.Lock()
+		hm.indexes[11] = &HandshakeHostInfo{hostinfo: pending}
+		hm.Unlock()
+
+		s1, n1 := newTarget()
+		s2, n2 := newTarget()
+		s3, n3 := newTarget()
+
+		before := counter.Count()
+		hm.scheduleRepair(later, repairOwner{hostinfo: pending, pendingOnly: true}, s1, s2, s3)
+		require.Eventually(t, func() bool {
+			return n1() == 2 && n2() == 2 && n3() == 2
+		}, time.Second, time.Millisecond)
+		assert.Equal(t, int64(6), counter.Count()-before)
+	})
+
+	t.Run("non-positive delay sends immediately to all targets", func(t *testing.T) {
+		hm, _ := newFragTestManager(t)
+		hm.frag.Store(&fragmentConfig{repairDelay: 0})
+		hm.messageMetrics = newMessageMetrics()
+
+		s1, n1 := newTarget()
+		s2, n2 := newTarget()
+
+		before := counter.Count()
+		hm.scheduleRepair(later, repairOwner{hostinfo: &HostInfo{localIndexId: 12}, pendingOnly: true}, s1, s2)
+		assert.Equal(t, 2, n1())
+		assert.Equal(t, 2, n2())
+		assert.Equal(t, int64(4), counter.Count()-before)
+	})
+
+	t.Run("suppressed when handshake completes before repair delay", func(t *testing.T) {
+		hm, _ := newFragTestManager(t)
+		hm.frag.Store(&fragmentConfig{repairDelay: 15 * time.Millisecond})
+		hm.messageMetrics = newMessageMetrics()
+
+		hi := &HostInfo{localIndexId: 13}
+		hm.Lock()
+		hm.indexes[13] = &HandshakeHostInfo{hostinfo: hi}
+		hm.Unlock()
+
+		s1, n1 := newTarget()
+		s2, n2 := newTarget()
+
+		before := counter.Count()
+		hm.scheduleRepair(later, repairOwner{hostinfo: hi, pendingOnly: true}, s1, s2)
+
+		// Move hostinfo from pending to the main hostmap to simulate handshake completion.
+		hm.Lock()
+		delete(hm.indexes, 13)
+		hm.Unlock()
+		hm.mainHostMap.Lock()
+		hm.mainHostMap.Indexes[13] = hi
+		hm.mainHostMap.Unlock()
+
+		time.Sleep(35 * time.Millisecond)
+		assert.Zero(t, n1())
+		assert.Zero(t, n2())
+		assert.Equal(t, int64(0), counter.Count()-before)
+	})
+
+	t.Run("suppressed when manager stops before repair delay", func(t *testing.T) {
+		hm, _ := newFragTestManager(t)
+		hm.frag.Store(&fragmentConfig{repairDelay: 15 * time.Millisecond})
+		hm.messageMetrics = newMessageMetrics()
+
+		hi := &HostInfo{localIndexId: 14}
+		hm.Lock()
+		hm.indexes[14] = &HandshakeHostInfo{hostinfo: hi}
+		hm.Unlock()
+
+		s1, n1 := newTarget()
+		s2, n2 := newTarget()
+
+		before := counter.Count()
+		hm.scheduleRepair(later, repairOwner{hostinfo: hi, pendingOnly: true}, s1, s2)
+		hm.stopped.Store(true)
+
+		time.Sleep(35 * time.Millisecond)
+		assert.Zero(t, n1())
+		assert.Zero(t, n2())
+		assert.Equal(t, int64(0), counter.Count()-before)
+	})
+}
+
+// handleOutbound coalesces delayed repair fragments for all direct remotes and established relays onto one timer,
+// and suppresses them if the handshake completes before the delay fires.
+func TestHandshakeOutboundCoalescedRepair(t *testing.T) {
+	setup := func(t *testing.T, delay time.Duration) (
+		*HandshakeManager, *fragRecordingConn, *HandshakeHostInfo,
+		netip.Addr, netip.AddrPort, netip.AddrPort, netip.AddrPort,
+	) {
+		t.Helper()
+		hm, conn := newFragTestManager(t)
+		hm.frag.Store(&fragmentConfig{mode: fragmentAlways, repairDelay: delay})
+		hm.messageMetrics = newMessageMetrics()
+
+		cfg := config.NewC(hm.l)
+		cm, err := newConnectionManagerFromConfig(hm.l, cfg, hm.mainHostMap, NewPunchyFromConfig(hm.l, cfg, nil))
+		require.NoError(t, err)
+		rm := &relayManager{l: hm.l, hostmap: hm.mainHostMap}
+		rm.useRelays.Store(true)
+		hm.f.relayManager = rm
+		hm.f.connectionManager = cm
+		hm.f.writers = []udp.Conn{conn}
+		hm.f.myVpnAddrsTable = new(bart.Lite)
+
+		targetVpn := netip.MustParseAddr("10.0.0.2")
+		relayVpn := netip.MustParseAddr("10.0.0.3")
+		remote1 := netip.MustParseAddrPort("192.0.2.1:4242")
+		remote2 := netip.MustParseAddrPort("192.0.2.2:4242")
+		relayRemote := netip.MustParseAddrPort("198.51.100.3:4242")
+
+		// Install an established relay tunnel to targetVpn via relayVpn.
+		relayHI := &HostInfo{
+			vpnAddrs:     []netip.Addr{relayVpn},
+			localIndexId: 50,
+			remotes:      NewRemoteList([]netip.Addr{relayVpn}, nil),
+			ConnectionState: &ConnectionState{
+				eKey: relayBatchKey(noise.CipherAESGCM, 1),
+			},
+			relayState: RelayState{
+				relayForByAddr: map[netip.Addr]*Relay{},
+				relayForByIdx:  map[uint32]*Relay{},
+			},
+		}
+		relayHI.SetRemote(relayRemote)
+		hm.mainHostMap.unlockedAddHostInfo(relayHI, hm.f)
+		remoteIdx := uint32(77)
+		_, err = AddRelay(hm.l, relayHI, hm.mainHostMap, targetVpn, &remoteIdx, TerminalType, Established)
+		require.NoError(t, err)
+
+		// Install a pending outbound handshake to targetVpn with two direct remotes and one relay.
+		rl := NewRemoteList([]netip.Addr{targetVpn}, nil)
+		rl.unlockedSetV4(targetVpn, targetVpn, []*V4AddrPort{
+			{Addr: 0xc0000201, Port: 4242},
+			{Addr: 0xc0000202, Port: 4242},
+		}, func(netip.Addr, *V4AddrPort) bool { return true })
+		rl.unlockedSetRelay(targetVpn, []netip.Addr{relayVpn})
+
+		hi := &HostInfo{
+			vpnAddrs:        []netip.Addr{targetVpn},
+			HandshakePacket: map[uint8][]byte{},
+			remotes:         rl,
+			relayState: RelayState{
+				relayForByAddr: map[netip.Addr]*Relay{},
+				relayForByIdx:  map[uint32]*Relay{},
+			},
+		}
+		hh := &HandshakeHostInfo{
+			hostinfo:  hi,
+			startTime: time.Now(),
+			attempt:   1,
+		}
+		hm.Lock()
+		hm.vpnIps[targetVpn] = hh
+		hm.Unlock()
+
+		return hm, conn, hh, targetVpn, remote1, remote2, relayRemote
+	}
+
+	counter := metrics.GetOrRegisterCounter("messages.tx.handshake_ixpsk0_fragmented", nil)
+
+	t.Run("reaches all direct remotes and established relays", func(t *testing.T) {
+		hm, conn, hh, targetVpn, remote1, remote2, relayRemote := setup(t, 5*time.Millisecond)
+		before := counter.Count()
+
+		hm.handleOutbound(outboundRetry{vpnAddr: targetVpn, attempt: 1}, false)
+		require.NotNil(t, hh.outbound)
+		require.NotNil(t, hh.outbound.sender)
+		k := hh.outbound.sender.Layout().K
+		repair := fragment.DefaultRepair(k)
+		require.Positive(t, repair)
+
+		totals := map[netip.AddrPort]int{}
+		require.Eventually(t, func() bool {
+			for addr, pkts := range conn.takeByAddr() {
+				totals[addr] += len(pkts)
+			}
+			return totals[remote1] == k+repair && totals[remote2] == k+repair && totals[relayRemote] == k+repair
+		}, time.Second, time.Millisecond)
+		assert.Equal(t, int64(3*(k+repair)), counter.Count()-before)
+	})
+
+	t.Run("suppressed when handshake completes before repair fires", func(t *testing.T) {
+		hm, conn, hh, targetVpn, remote1, remote2, relayRemote := setup(t, 20*time.Millisecond)
+		before := counter.Count()
+
+		hm.handleOutbound(outboundRetry{vpnAddr: targetVpn, attempt: 1}, false)
+		require.NotNil(t, hh.outbound)
+		require.NotNil(t, hh.outbound.sender)
+		k := hh.outbound.sender.Layout().K
+
+		// Complete the handshake before the repair delay elapses.
+		hm.Lock()
+		delete(hm.indexes, hh.hostinfo.localIndexId)
+		delete(hm.vpnIps, targetVpn)
+		hm.Unlock()
+		hm.mainHostMap.Lock()
+		hm.mainHostMap.Indexes[hh.hostinfo.localIndexId] = hh.hostinfo
+		hm.mainHostMap.Unlock()
+
+		time.Sleep(45 * time.Millisecond)
+		got := conn.takeByAddr()
+		assert.Len(t, got[remote1], k)
+		assert.Len(t, got[remote2], k)
+		assert.Len(t, got[relayRemote], k)
+		assert.Equal(t, int64(3*k), counter.Count()-before)
+	})
 }

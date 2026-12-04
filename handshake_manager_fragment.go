@@ -165,13 +165,22 @@ func (hm *HandshakeManager) sendOutboundBroadcast(hh *HandshakeHostInfo, vpnIp n
 	if err != nil {
 		return err
 	}
+	var repairTargets []func([]byte) error
 	hh.hostinfo.remotes.ForEach(hm.mainHostMap.GetPreferredRanges(), func(addr netip.AddrPort, _ bool) {
-		err := hm.sendFragmented(now, later, func(p []byte) error {
+		send := func(p []byte) error {
 			return hm.outside.WriteTo(p, addr)
-		}, hh.repairOwner())
+		}
+		err := hm.sendPackets(now, send)
 		onRemote(addr, err)
+		if len(later) > 0 {
+			repairTargets = append(repairTargets, send)
+		}
 	})
-	hm.f.relayManager.StartRelays(hm.f, vpnIp, hh, now, later)
+	relaySends := hm.f.relayManager.StartRelays(hm.f, vpnIp, hh, now)
+	if len(later) > 0 {
+		repairTargets = append(repairTargets, relaySends...)
+		hm.scheduleRepair(later, hh.repairOwner(), repairTargets...)
+	}
 	return nil
 }
 
@@ -622,26 +631,44 @@ func (hm *HandshakeManager) repairWanted(o repairOwner) bool {
 // then, and counts them in the message metrics as they go out. It returns the first error from the immediate sends;
 // errors from delayed sends are only logged.
 func (hm *HandshakeManager) sendFragmented(now, later [][]byte, send func([]byte) error, owner repairOwner) error {
-	hm.countSent(now)
+	first := hm.sendPackets(now, send)
+	hm.scheduleRepair(later, owner, send)
+	return first
+}
+
+// sendPackets sends and counts immediate handshake packets, returning the first send error.
+func (hm *HandshakeManager) sendPackets(pkts [][]byte, send func([]byte) error) error {
+	hm.countSent(pkts)
 	var first error
-	for _, p := range now {
+	for _, p := range pkts {
 		if err := send(p); err != nil && first == nil {
 			first = err
 		}
 	}
-	switch delay := hm.fragConfig().repairDelay; {
-	case len(later) == 0:
-		// do nothing
-	case delay <= 0:
-		hm.sendRepair(later, send)
-	default:
-		time.AfterFunc(delay, func() {
-			if hm.repairWanted(owner) {
-				hm.sendRepair(later, send)
-			}
-		})
-	}
 	return first
+}
+
+// scheduleRepair sends later to each target after the repair delay (or immediately when the delay is non-positive),
+// provided owner is still current when the single shared timer fires.
+func (hm *HandshakeManager) scheduleRepair(later [][]byte, owner repairOwner, sends ...func([]byte) error) {
+	if len(later) == 0 || len(sends) == 0 {
+		return
+	}
+	delay := hm.fragConfig().repairDelay
+	if delay <= 0 {
+		for _, send := range sends {
+			hm.sendRepair(later, send)
+		}
+		return
+	}
+	time.AfterFunc(delay, func() {
+		if !hm.repairWanted(owner) {
+			return
+		}
+		for _, send := range sends {
+			hm.sendRepair(later, send)
+		}
+	})
 }
 
 // sendRepair sends and counts repair fragments; errors are only logged.
