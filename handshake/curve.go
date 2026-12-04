@@ -20,6 +20,9 @@ type curveSuite struct {
 	// newKEM, on a hybrid curve, expands a static KEM seed once and returns a function that makes the KEM for one
 	// handshake.
 	newKEM func(staticSeed []byte) (func() noise.KEMFunc, error)
+	// fragmentationRequired marks a curve with a handshake message too big to travel as one packet at all: bigger
+	// than the largest datagram nebula reads, udp.MTU. A node on such a curve has to send and reassemble fragments.
+	fragmentationRequired bool
 }
 
 // curveSuites holds a suite for each curve this version supports. Each curve adds itself from its own file.
@@ -38,6 +41,12 @@ func CurveHash(curve cert.Curve) (noise.HashFunc, error) {
 		return nil, fmt.Errorf("unsupported hash for curve %s: %s", curve, curve.Hash())
 	}
 	return h, nil
+}
+
+// CurveRequiresFragmentation reports whether a node on curve can only handshake if it sends and reassembles
+// fragments, because one of the curve's handshake messages does not fit any one packet.
+func CurveRequiresFragmentation(curve cert.Curve) bool {
+	return curveSuites[curve].fragmentationRequired
 }
 
 // CurveDH returns the DH function of curve, the classical half on a hybrid curve, for a key in memory or, with
