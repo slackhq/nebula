@@ -122,10 +122,27 @@ type HandshakeHostInfo struct {
 	// so machine.Initiator() can be read without hh.Lock.
 	machine *handshake.Machine
 
-	phase    handshakePhase
-	outbound *outboundMessage // Last message an initiator built, resent on each retry
+	outbound   *outboundMessage // Last message an initiator built, resent on each retry
+	confirming bool             // Tunnel is up; resending final message + TestRequest until peer is heard
 
 	fragPeerState
+}
+
+// phase derives the handshake's current lifecycle phase from its underlying fields
+// so there is a single source of truth that cannot drift out of sync.
+func (hh *HandshakeHostInfo) phase() handshakePhase {
+	switch {
+	case hh.machine != nil && !hh.machine.Initiator():
+		return phaseResponderWaiting
+	case hh.confirming:
+		return phaseConfirming
+	case hh.outbound == nil:
+		return phaseInit
+	case hh.outbound.sendOnReturnPath == nil:
+		return phaseBroadcasting
+	default:
+		return phaseAwaitingPeer
+	}
 }
 
 func (hh *HandshakeHostInfo) cachePacket(l *slog.Logger, t header.MessageType, st header.MessageSubType, packet []byte, f packetCallback, m *cachedPacketMetrics) {
@@ -369,10 +386,10 @@ func (hm *HandshakeManager) handleOutbound(retryAttempt outboundRetry, lighthous
 	hh.Lock()
 	defer hh.Unlock()
 
-	if hh.phase == phaseConfirming && hm.endIfConfirmed(hh) {
+	if hh.phase() == phaseConfirming && hm.endIfConfirmed(hh) {
 		return
 	}
-	if lighthouseTriggered && (hh.phase == phaseAwaitingPeer || hh.phase == phaseConfirming) {
+	if lighthouseTriggered && (hh.phase() == phaseAwaitingPeer || hh.phase() == phaseConfirming) {
 		// Lighthouse triggers carry new addresses for the peer, which aren't used once bound to a return path.
 		return
 	}
@@ -384,7 +401,7 @@ func (hm *HandshakeManager) handleOutbound(retryAttempt outboundRetry, lighthous
 
 	hh.counter++
 
-	if hh.phase == phaseInit {
+	if hh.phase() == phaseInit {
 		if !hm.buildInitialPacket(hh) {
 			if hh.machine != nil {
 				// Failed after attaching the Machine (which cannot be replaced);
@@ -395,10 +412,9 @@ func (hm *HandshakeManager) handleOutbound(retryAttempt outboundRetry, lighthous
 			hm.OutboundHandshakeTimer.Add(retryAttempt, hm.config.tryInterval*time.Duration(hh.counter))
 			return
 		}
-		hh.phase = phaseBroadcasting
 	}
 
-	switch hh.phase {
+	switch hh.phase() {
 	case phaseBroadcasting:
 		hm.retryBroadcast(hh, retryAttempt, lighthouseTriggered)
 	case phaseAwaitingPeer, phaseConfirming:
@@ -418,7 +434,7 @@ func (hm *HandshakeManager) timeoutHandshake(hh *HandshakeHostInfo, vpnIp netip.
 			"style": header.SubTypeName(header.Handshake, hh.machine.Subtype()),
 		})
 	}
-	if hh.phase == phaseConfirming {
+	if hh.confirming {
 		hh.hostinfo.logger(hm.l).Info("Handshake timed out, the peer never confirmed it; closing tunnel", fields...)
 		hm.f.closeTunnel(hh.hostinfo)
 	} else {
@@ -443,7 +459,7 @@ func (hm *HandshakeManager) retryReturnPath(hh *HandshakeHostInfo, retryAttempt 
 		)
 	}
 	hm.sendOutbound(hh)
-	if hh.phase == phaseConfirming {
+	if hh.confirming {
 		// If the peer already brought its tunnel up and only its first packet was lost,
 		// a TestRequest prompts a TestReply.
 		hm.sendTest(hh.hostinfo, header.TestRequest)
@@ -535,7 +551,6 @@ func (hm *HandshakeManager) setOutbound(hh *HandshakeHostInfo, msg []byte, via V
 		hh.outbound.replaced.Store(true)
 	}
 	hh.outbound = outbound
-	hh.phase = phaseAwaitingPeer
 	// The previous message was answered, so the retry count and the wait between retries start over.
 	hh.counter = 1
 	return nil
@@ -550,7 +565,7 @@ func (hm *HandshakeManager) sendOutbound(hh *HandshakeHostInfo) {
 	}
 	// When confirming, send repair fragments immediately alongside data fragments so a lost
 	// fragment doesn't delay reassembly behind cached data packets sent right after.
-	if err := hm.sendOutboundTo(hh, hh.outbound.sendOnReturnPath, hh.phase == phaseConfirming); err != nil {
+	if err := hm.sendOutboundTo(hh, hh.outbound.sendOnReturnPath, hh.confirming); err != nil {
 		hh.hostinfo.logger(hm.l).Debug("Failed to send handshake message", "error", err)
 	}
 }
@@ -558,7 +573,7 @@ func (hm *HandshakeManager) sendOutbound(hh *HandshakeHostInfo) {
 // endIfConfirmed deletes hh if it is confirming and either a packet from the peer
 // has decrypted on its tunnel or the tunnel was already closed.
 func (hm *HandshakeManager) endIfConfirmed(hh *HandshakeHostInfo) bool {
-	if hh.phase != phaseConfirming {
+	if !hh.confirming {
 		return false
 	}
 	hostinfo := hh.hostinfo
@@ -770,7 +785,7 @@ func (hm *HandshakeManager) Complete(hh *HandshakeHostInfo, f *Interface) {
 
 	// Remove from the pending hostmap first. A confirming handshake stays in hm.indexes
 	// until the peer is heard on the tunnel, but leaves hm.vpnIps so a new handshake can start.
-	if hh.phase == phaseConfirming {
+	if hh.confirming {
 		hm.unlockedDeleteVpnAddrs(hostinfo)
 	} else {
 		hm.unlockedDeleteHostInfo(hostinfo)
@@ -1108,7 +1123,6 @@ func (hm *HandshakeManager) beginHandshake(via ViaSender, packet []byte, h *head
 		hh := &HandshakeHostInfo{
 			hostinfo:  hostinfo,
 			machine:   machine,
-			phase:     phaseResponderWaiting,
 			startTime: time.Now(),
 		}
 		if existing, err := hm.registerPendingResponder(hh); err != nil {
@@ -1311,7 +1325,7 @@ func (hm *HandshakeManager) continueAsInitiator(via ViaSender, hh *HandshakeHost
 		return
 	}
 
-	if hh.phase == phaseConfirming {
+	if hh.confirming {
 		// Machine is already complete; ignore late copies of earlier messages.
 		return
 	}
@@ -1341,7 +1355,6 @@ func (hm *HandshakeManager) continueAsInitiator(via ViaSender, hh *HandshakeHost
 				hm.DeleteHostInfo(hostinfo)
 				return
 			}
-			hh.phase = phaseAwaitingPeer
 			hm.sendOutbound(hh)
 		}
 		return
@@ -1437,7 +1450,7 @@ func (hm *HandshakeManager) continueAsInitiator(via ViaSender, hh *HandshakeHost
 			hm.DeleteHostInfo(hostinfo)
 			return
 		}
-		hh.phase = phaseConfirming
+		hh.confirming = true
 	}
 
 	hostinfo.vpnAddrs = vpnAddrs
@@ -1464,7 +1477,7 @@ func (hm *HandshakeManager) continueAsInitiator(via ViaSender, hh *HandshakeHost
 		"sentCachedPackets", len(hh.packetStore),
 	)
 
-	if hh.phase == phaseConfirming {
+	if hh.confirming {
 		// Send the final handshake message before cached data packets so the peer can decrypt them.
 		hm.sendOutbound(hh)
 		hm.OutboundHandshakeTimer.Add(outboundRetry{vpnAddr: requestedVpnAddr, attempt: hh.attempt, confirmingIndex: hostinfo.localIndexId}, hm.config.tryInterval)

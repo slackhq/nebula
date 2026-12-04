@@ -643,7 +643,6 @@ func TestNeverDropsFragments(t *testing.T) {
 	hm, conn := newFragTestManager(t)
 	via := ViaSender{UdpAddr: netip.MustParseAddrPort("192.0.2.1:4242")}
 	hh := &HandshakeHostInfo{
-		phase:    phaseBroadcasting,
 		outbound: &outboundMessage{msg: make([]byte, header.Len+600)},
 		machine:  testMachine(t, true),
 		hostinfo: &HostInfo{localIndexId: 99},
@@ -684,7 +683,6 @@ func TestHandleCookie(t *testing.T) {
 	header.Encode(stage0, header.Version, header.Handshake, header.HandshakeIXPSK0, 0, 1)
 	stage0 = append(stage0, make([]byte, 600)...)
 	hh := &HandshakeHostInfo{
-		phase:       phaseBroadcasting,
 		outbound:    &outboundMessage{msg: stage0},
 		machine:     testMachine(t, true),
 		hostinfo:    &HostInfo{localIndexId: 99},
@@ -985,7 +983,7 @@ func TestSendFragmentedDelayedRepair(t *testing.T) {
 func TestSetOutboundUnsendable(t *testing.T) {
 	hm, conn := newFragTestManager(t)
 	msg1 := &outboundMessage{msg: make([]byte, header.Len+100)}
-	hh := &HandshakeHostInfo{phase: phaseBroadcasting, outbound: msg1, counter: 4, hostinfo: &HostInfo{localIndexId: 42}}
+	hh := &HandshakeHostInfo{outbound: msg1, counter: 4, hostinfo: &HostInfo{localIndexId: 42}}
 
 	msg3 := make([]byte, header.Len, header.Len+100)
 	header.Encode(msg3, header.Version, header.Handshake, header.HandshakeIXHybrid, 7, 3)
@@ -1043,7 +1041,6 @@ func TestRelayEstablished(t *testing.T) {
 	hm.relayEstablished(target, relay, send)
 	assert.Empty(t, sent)
 
-	hh.phase = phaseBroadcasting
 	hh.outbound = &outboundMessage{msg: stage0}
 	hm.relayEstablished(target, relay, send)
 	require.Len(t, sent, 1)
@@ -1062,7 +1059,6 @@ func TestRelayEstablished(t *testing.T) {
 
 	// A later message is bound to the path the peer answered by, and a new relay is not that path.
 	sent = nil
-	hh.phase = phaseAwaitingPeer
 	hh.outbound.sendOnReturnPath = send
 	hm.relayEstablished(target, relay, send)
 	assert.Empty(t, sent)

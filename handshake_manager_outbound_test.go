@@ -22,7 +22,6 @@ func outboundTestHandshake(t *testing.T, hm *HandshakeManager, target netip.Addr
 	hh := &HandshakeHostInfo{
 		attempt: 1,
 		counter: 1,
-		phase:   phaseAwaitingPeer,
 		machine: testMachine(t, true),
 		hostinfo: &HostInfo{
 			vpnAddrs:     []netip.Addr{target},
@@ -79,7 +78,7 @@ func TestConfirming(t *testing.T) {
 		hm.f.hostMap = hm.mainHostMap
 		hm.f.lightHouse = hm.lightHouse
 		hh, sent := outboundTestHandshake(t, hm, target)
-		hh.phase = phaseConfirming
+		hh.confirming = true
 		hh.hostinfo.ConnectionState = &ConnectionState{window: NewBits(ReplayWindow)}
 		hm.mainHostMap.unlockedAddHostInfo(hh.hostinfo, hm.f)
 		return hm, hh, sent, outboundRetry{vpnAddr: target, attempt: 1, confirmingIndex: 99}
@@ -183,7 +182,6 @@ func TestBuildInitialPacketFailure(t *testing.T) {
 
 		hh := &HandshakeHostInfo{
 			attempt:  1,
-			phase:    phaseInit,
 			hostinfo: &HostInfo{vpnAddrs: []netip.Addr{target}, remotes: hm.lightHouse.QueryCache([]netip.Addr{target})},
 		}
 		hm.vpnIps[target] = hh
@@ -206,7 +204,6 @@ func TestBuildInitialPacketFailure(t *testing.T) {
 
 		hh := &HandshakeHostInfo{
 			attempt:  1,
-			phase:    phaseInit,
 			hostinfo: &HostInfo{vpnAddrs: []netip.Addr{target}, remotes: hm.lightHouse.QueryCache([]netip.Addr{target})},
 		}
 		hm.vpnIps[target] = hh

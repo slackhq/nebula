@@ -320,7 +320,6 @@ func TestBlocklistedHandshakeLogLevelAndCounter(t *testing.T) {
 	initiatingHM.f = &Interface{l: logger}
 	hh := &HandshakeHostInfo{
 		machine:  initiator,
-		phase:    phaseBroadcasting,
 		hostinfo: &HostInfo{localIndexId: 1, vpnAddrs: []netip.Addr{netip.MustParseAddr("10.0.0.2")}},
 	}
 	initiatingHM.indexes[1] = hh
@@ -591,7 +590,6 @@ func TestContinueAsResponderRemoteAllowList(t *testing.T) {
 	hh := &HandshakeHostInfo{
 		hostinfo:  hostinfo,
 		machine:   respM,
-		phase:     phaseResponderWaiting,
 		startTime: time.Now(),
 	}
 	hm.indexes[hostinfo.localIndexId] = hh

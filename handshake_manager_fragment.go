@@ -87,7 +87,7 @@ func (o *outboundMessage) wireSubtype(base header.MessageSubType) header.Message
 
 // firstMessage returns hh's outbound message if it is still broadcasting msg1.
 func (hh *HandshakeHostInfo) firstMessage() *outboundMessage {
-	if hh.phase != phaseBroadcasting {
+	if hh.phase() != phaseBroadcasting {
 		return nil
 	}
 	return hh.outbound
@@ -562,7 +562,7 @@ func (hm *HandshakeManager) collectFragment(via ViaSender, hh *HandshakeHostInfo
 	if cur := hm.queryIndex(hh.hostinfo.localIndexId); cur != hh {
 		return nil, false
 	}
-	if hh.machine == nil || hh.phase == phaseConfirming {
+	if hh.machine == nil || hh.confirming {
 		return nil, false
 	}
 	if !hh.machine.Initiator() && fh.FragID != hh.hostinfo.remoteIndexId {
