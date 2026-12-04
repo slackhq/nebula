@@ -332,16 +332,24 @@ func TestAnswerRepeat(t *testing.T) {
 		return 0
 	}
 
-	// The two repair fragments trailing the copy that completed msg1 are fewer than K: no answer, nothing assembled.
+	// The two repair fragments trailing the copy that completed msg1 are ignored: no answer, nothing assembled,
+	// and they do not carry into the first retry's repeat window.
 	trailing := attempt()[3:]
 	for _, p := range trailing {
 		assert.Zero(t, feed(direct, p))
 	}
 	assert.Zero(t, hm.fragTable.Len(), "a recognised fragment is never reassembled")
 
-	// A retry's first fragment makes K with them and is answered. Its other four make K again: the repair beyond K
-	// carries into the next count, so a retry can be answered twice, one response more than needed.
+	// The first retry delivers K+2 fresh fragments: K of them answer once, and the remaining 2 carry into the next count.
 	answers := 0
+	for _, p := range attempt() {
+		answers += feed(direct, p)
+	}
+	assert.Equal(t, 1, answers)
+
+	// A second retry's first fragment makes K with the two carried repair fragments and is answered. Its other four
+	// make K again: the repair beyond K carries into the next count, so a retry can be answered twice, never fewer than once.
+	answers = 0
 	for _, p := range attempt() {
 		answers += feed(direct, p)
 	}
@@ -1063,4 +1071,222 @@ func TestRelayEstablished(t *testing.T) {
 	hh.outbound.sendOnReturnPath = send
 	hm.relayEstablished(target, relay, send)
 	assert.Empty(t, sent)
+}
+
+// TestCollectFragmentRemoteAllowList checks that collectFragment rejects fragments from a remote
+// denied by per-VPN-IP remote_allow_list before touching hh.fragSlots or decoding.
+func TestCollectFragmentRemoteAllowList(t *testing.T) {
+	hm, _ := newFragTestManager(t)
+	allowed := ViaSender{UdpAddr: netip.MustParseAddrPort("192.0.2.1:4242")}
+	denied := ViaSender{UdpAddr: netip.MustParseAddrPort("198.51.100.1:4242")}
+
+	c := config.NewC(test.NewLogger())
+	require.NoError(t, c.LoadString(`lighthouse: {remote_allow_ranges: {"10.0.0.2/32": {"198.51.100.0/24": false}}}`))
+	ral, err := NewRemoteAllowListFromConfig(c, "lighthouse.remote_allow_list", "lighthouse.remote_allow_ranges")
+	require.NoError(t, err)
+	hm.lightHouse.remoteAllowList.Store(ral)
+
+	hh := &HandshakeHostInfo{
+		machine: testMachine(t, true),
+		hostinfo: &HostInfo{
+			localIndexId: 42,
+			vpnAddrs:     []netip.Addr{netip.MustParseAddr("10.0.0.2")},
+		},
+	}
+	hm.Lock()
+	hm.indexes[42] = hh
+	hm.Unlock()
+
+	pkts := msg2Fragments(t, make([]byte, 3000), 1001)
+	fh, sym, err := fragment.Parse(pkts[0][header.Len:])
+	require.NoError(t, err)
+	h := &header.H{Subtype: header.HandshakeIXPSK0Fragmented, RemoteIndex: 42, MessageCounter: 2}
+
+	msg, ok := hm.collectFragment(denied, hh, h, fh, sym)
+	assert.False(t, ok)
+	assert.Nil(t, msg)
+	n, _ := slotsUsed(hh)
+	assert.Zero(t, n, "denied remote must not populate hh.fragSlots")
+
+	// A permitted remote can populate a slot.
+	_, ok = hm.collectFragment(allowed, hh, h, fh, sym)
+	assert.False(t, ok, "only one fragment so far")
+	n, ids := slotsUsed(hh)
+	assert.Equal(t, 1, n)
+	assert.Equal(t, []uint32{1001}, ids)
+}
+
+// TestAnswerRepeatValidatedInWindow verifies that a valid cookie on an earlier fragment in the
+// repeat window stays validated even if an un-cookied fragment lands K-th.
+func TestAnswerRepeatValidatedInWindow(t *testing.T) {
+	hm, conn := newFragTestManager(t)
+	via := ViaSender{UdpAddr: netip.MustParseAddrPort("192.0.2.1:4242")}
+
+	// K=2 msg1 (~2000 bytes) paired with a large msg2 (8000 bytes) that exceeds the 3x
+	// unvalidated amplification budget (~6000 bytes) so msg2 is only sent when validated==true.
+	msg1 := make([]byte, 2000)
+	for i := range msg1 {
+		msg1[i] = byte(i * 5)
+	}
+	msg2 := testMsg2(8000, 9)
+	const initiator = 4321
+	hostinfo := &HostInfo{
+		localIndexId:    77,
+		remoteIndexId:   initiator,
+		vpnAddrs:        []netip.Addr{netip.MustParseAddr("10.0.0.2")},
+		ConnectionState: &ConnectionState{},
+		remotes:         NewRemoteList([]netip.Addr{netip.MustParseAddr("10.0.0.2")}, nil),
+	}
+	hostinfo.setHandshakePackets(msg1, msg2)
+	hm.mainHostMap.unlockedAddHostInfo(hostinfo, hm.f)
+
+	key, _ := fragKeyFor(via, initiator)
+	cookie := hm.cookies.make(key, time.Now())
+
+	sCookied, err := fragment.NewSender(testMsg1(msg1), initiator)
+	require.NoError(t, err)
+	sCookied.SetCookie(cookie)
+	// Skip attempt 0 ([0,1,2,3]) to get fresh retry symbols [4,5,...].
+	_, _, err = sCookied.Attempt(fragment.DefaultRepair(sCookied.Layout().K))
+	require.NoError(t, err)
+	cookiedRetry, _, err := sCookied.Attempt(0)
+	require.NoError(t, err)
+	require.Len(t, cookiedRetry, 2)
+
+	// Build an un-cookied sender for the same msg1; its data fragment 0 is not in [K, K+DefaultRepair(K)).
+	sPlain, err := fragment.NewSender(testMsg1(msg1), initiator)
+	require.NoError(t, err)
+	plainData, _, err := sPlain.Attempt(0)
+	require.NoError(t, err)
+
+	// Feed 1st fragment WITH cookie, then 2nd (K-th) fragment WITHOUT cookie.
+	var h header.H
+	require.NoError(t, h.Parse(cookiedRetry[0]))
+	hm.HandleIncoming(via, cookiedRetry[0], &h)
+	assert.Empty(t, conn.take(), "first fragment of K=2 window does not answer yet")
+
+	require.NoError(t, h.Parse(plainData[0]))
+	hm.HandleIncoming(via, plainData[0], &h)
+	sent := conn.take()
+	require.NotEmpty(t, sent)
+	// Must be fragmented msg2, NOT a single cookie reply.
+	assert.Greater(t, len(sent), 1, "validated flag from earlier fragment in window must allow full msg2")
+	assert.NotEmpty(t, fragmentIndexes(t, sent, 77, 5))
+}
+
+// TestAnswerRepeatCookieUnderLoad verifies that under table load (>= fragCookieLoad), un-cookied
+// fragments for an already-answered msg1 receive a cookie reply instead of bypassing under-load gating.
+func TestAnswerRepeatCookieUnderLoad(t *testing.T) {
+	hm, conn := newFragTestManager(t)
+	via := ViaSender{UdpAddr: netip.MustParseAddrPort("192.0.2.1:4242")}
+
+	msg1 := make([]byte, 500) // K=1
+	for i := range msg1 {
+		msg1[i] = byte(i * 3)
+	}
+	msg2 := testMsg2(500, 11)
+	const initiator = 5555
+	hostinfo := &HostInfo{
+		localIndexId:    88,
+		remoteIndexId:   initiator,
+		vpnAddrs:        []netip.Addr{netip.MustParseAddr("10.0.0.2")},
+		ConnectionState: &ConnectionState{},
+		remotes:         NewRemoteList([]netip.Addr{netip.MustParseAddr("10.0.0.2")}, nil),
+	}
+	hostinfo.setHandshakePackets(msg1, msg2)
+	hm.mainHostMap.unlockedAddHostInfo(hostinfo, hm.f)
+
+	fillFragTable(t, hm)
+	require.GreaterOrEqual(t, hm.fragTable.Load(), fragCookieLoad)
+
+	s, err := fragment.NewSender(testMsg1(msg1), initiator)
+	require.NoError(t, err)
+	data, _, err := s.Attempt(fragment.DefaultRepair(s.Layout().K))
+	require.NoError(t, err)
+
+	var h header.H
+	require.NoError(t, h.Parse(data[0]))
+	hm.HandleIncoming(via, data[0], &h)
+	sent := conn.take()
+	require.Len(t, sent, 1)
+	assert.Len(t, sent[0], fragCookieReplyLen, "un-cookied repeat under load must get a cookie reply")
+	var rh header.H
+	require.NoError(t, rh.Parse(sent[0]))
+	assert.Equal(t, uint64(fragCookieCounter), rh.MessageCounter)
+	assert.Equal(t, uint32(initiator), rh.RemoteIndex)
+
+	// With the returned cookie, the repeat is accepted and answered with msg2.
+	var cookie fragment.Cookie
+	copy(cookie[:], sent[0][header.Len:])
+	s.SetCookie(cookie)
+	retryData, _, err := s.Attempt(fragment.DefaultRepair(s.Layout().K))
+	require.NoError(t, err)
+	require.NoError(t, h.Parse(retryData[0]))
+	hm.HandleIncoming(via, retryData[0], &h)
+	sent = conn.take()
+	require.NotEmpty(t, sent)
+	assert.NotEmpty(t, fragmentIndexes(t, sent, 88, 5), "cookied repeat under load gets msg2")
+}
+
+// TestAnswerRepeatZeroLossSmallK verifies that for K=1 and K=2 handshakes, the trailing repair
+// fragments of attempt 0 do not immediately trigger extra msg2 resends, while a genuine retry does.
+func TestAnswerRepeatZeroLossSmallK(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		msgLen int
+		wantK  int
+	}{
+		{"K=1", 500, 1},
+		{"K=2", 1800, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			hm, conn := newFragTestManager(t)
+			via := ViaSender{UdpAddr: netip.MustParseAddrPort("192.0.2.1:4242")}
+
+			msg1 := make([]byte, tc.msgLen)
+			for i := range msg1 {
+				msg1[i] = byte(i * 11)
+			}
+			msg2 := testMsg2(500, 13)
+			const initiator = 6789
+			hostinfo := &HostInfo{
+				localIndexId:    91,
+				remoteIndexId:   initiator,
+				vpnAddrs:        []netip.Addr{netip.MustParseAddr("10.0.0.2")},
+				ConnectionState: &ConnectionState{},
+				remotes:         NewRemoteList([]netip.Addr{netip.MustParseAddr("10.0.0.2")}, nil),
+			}
+			hostinfo.setHandshakePackets(msg1, msg2)
+			hm.mainHostMap.unlockedAddHostInfo(hostinfo, hm.f)
+
+			s, err := fragment.NewSender(testMsg1(msg1), initiator)
+			require.NoError(t, err)
+			require.Equal(t, tc.wantK, s.Layout().K)
+
+			// Attempt 0: data [0..K-1] already completed msg1; trailing repair [K..K+DefaultRepair(K)-1] arrives.
+			_, repair0, err := s.Attempt(fragment.DefaultRepair(tc.wantK))
+			require.NoError(t, err)
+			require.Len(t, repair0, 2)
+			for _, p := range repair0 {
+				var h header.H
+				require.NoError(t, h.Parse(p))
+				hm.HandleIncoming(via, p, &h)
+				assert.Empty(t, conn.take(), "attempt 0 trailing repair must not trigger extra msg2")
+			}
+
+			// Attempt 1 (genuine retry): its K data fragments must trigger msg2 once.
+			data1, _, err := s.Attempt(fragment.DefaultRepair(tc.wantK))
+			require.NoError(t, err)
+			answers := 0
+			for _, p := range data1 {
+				var h header.H
+				require.NoError(t, h.Parse(p))
+				hm.HandleIncoming(via, p, &h)
+				if len(conn.take()) > 0 {
+					answers++
+				}
+			}
+			assert.Equal(t, 1, answers, "genuine retry must still resend msg2 once")
+		})
+	}
 }
