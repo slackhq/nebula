@@ -12,7 +12,9 @@ import (
 	"sync"
 	"time"
 
+	"github.com/slackhq/nebula/cert"
 	"github.com/slackhq/nebula/config"
+	"github.com/slackhq/nebula/handshake"
 	"github.com/slackhq/nebula/handshake/fragment"
 	"github.com/slackhq/nebula/header"
 )
@@ -87,6 +89,14 @@ func fragmentConfigFrom(c *config.C, tryInterval time.Duration) (fragmentConfig,
 	return cfg, nil
 }
 
+// checkCurve refuses fragment settings a node with a certificate on curve could not handshake with.
+func (cfg fragmentConfig) checkCurve(curve cert.Curve) error {
+	if cfg.mode == fragmentNever && handshake.CurveRequiresFragmentation(curve) {
+		return fmt.Errorf("handshakes.fragment can not be never with a %s certificate, its handshake messages do not fit one packet", curve)
+	}
+	return nil
+}
+
 // fragConfig returns the fragment settings in effect.
 func (hm *HandshakeManager) fragConfig() *fragmentConfig {
 	return hm.frag.Load()
@@ -99,6 +109,13 @@ func (hm *HandshakeManager) reloadFragment(c *config.C, r *config.Reload) {
 	}
 	// handshakes.try_interval does not reload, so the default repair delay follows the one in effect.
 	cfg, err := fragmentConfigFrom(c, hm.config.tryInterval)
+	if err == nil {
+		// A reload never changes the certificate's curve.
+		cs := hm.f.pki.getCertState()
+		if cred := cs.GetCredential(cs.DefaultVersion()); cred != nil {
+			err = cfg.checkCurve(cred.Cert.Curve())
+		}
+	}
 	if err != nil {
 		hm.l.Error("Failed to reload handshake fragment settings, keeping the previous ones", "error", err)
 		r.Failed()
