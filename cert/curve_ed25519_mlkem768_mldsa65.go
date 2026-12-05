@@ -198,7 +198,10 @@ func x25519MLKEM768GenerateKeypair() (pub, priv []byte, err error) {
 	if err != nil {
 		return nil, nil, err
 	}
-	xSK, err := ecdh.X25519().GenerateKey(rand.Reader)
+	var xSK *ecdh.PrivateKey
+	fips140.WithoutEnforcement(func() { // Hybrid of ML-KEM, which is Approved.
+		xSK, err = ecdh.X25519().GenerateKey(rand.Reader)
+	})
 	if err != nil {
 		return nil, nil, err
 	}
