@@ -12,11 +12,12 @@ import (
 
 	"github.com/DefinedNet/noise"
 	"github.com/slackhq/nebula/cert"
+	"github.com/slackhq/nebula/noiseutil"
 )
 
 func init() {
 	curveSuites[cert.Curve_Ed25519_MLKEM768_MLDSA65] = curveSuite{
-		dh:     noise.DH25519,
+		dh:     noiseutil.DH25519Hybrid,
 		newKEM: newMLKEM768,
 	}
 }
