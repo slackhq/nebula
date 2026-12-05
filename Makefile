@@ -304,11 +304,17 @@ bin-docker: bin build/linux-amd64/nebula build/linux-amd64/nebula-cert
 smoke-docker: BUILD_ARGS += -race
 smoke-docker: GOENV += CGO_ENABLED=1
 smoke-docker: bin-docker
-	# This is so we can limit `fips140` smoke test to just P256 curve.
-	if [ "$(CURVE)" != "P256" ]; then cd .github/workflows/smoke/ && $(GOENV) ./build.sh; fi
-	if [ "$(CURVE)" != "P256" ]; then cd .github/workflows/smoke/ && $(GOENV) ./smoke.sh; fi
-	cd .github/workflows/smoke/ && $(GOENV) NAME="smoke-p256" CURVE="P256" ./build.sh
-	cd .github/workflows/smoke/ && $(GOENV) NAME="smoke-p256" ./smoke.sh
+ifeq ($(CURVE),)
+	if [ -z "$(GOFIPS140)" ]; then cd .github/workflows/smoke/ && $(GOENV) NAME="smoke-25519" CURVE="25519" ./build.sh; fi
+	if [ -z "$(GOFIPS140)" ]; then cd .github/workflows/smoke/ && $(GOENV) NAME="smoke-25519" ./smoke.sh; fi
+	cd .github/workflows/smoke/ && $(GOENV) NAME="smoke-P256" CURVE="P256" ./build.sh
+	cd .github/workflows/smoke/ && $(GOENV) NAME="smoke-P256" ./smoke.sh
+	if [ "$(GOFIPS140)" != "v1.0.0" ]; then cd .github/workflows/smoke/ && $(GOENV) NAME="smoke-Ed25519_MLKEM768_MLDSA65" CURVE="Ed25519_MLKEM768_MLDSA65" ./build.sh; fi
+	if [ "$(GOFIPS140)" != "v1.0.0" ]; then cd .github/workflows/smoke/ && $(GOENV) NAME="smoke-Ed25519_MLKEM768_MLDSA65" ./smoke.sh; fi
+else
+	cd .github/workflows/smoke/ && $(GOENV) NAME="smoke-$(CURVE)" CURVE="$(CURVE)" ./build.sh
+	cd .github/workflows/smoke/ && $(GOENV) NAME="smoke-$(CURVE)" ./smoke.sh
+endif
 
 smoke-relay-docker: BUILD_ARGS += -race
 smoke-relay-docker: GOENV += CGO_ENABLED=1
