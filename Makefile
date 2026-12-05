@@ -296,7 +296,7 @@ $(foreach _rule, $(ALL_GOFIPS140), $(eval $(call FIPS140_rule,$(_rule))))
 
 # Iterate and run the goals for all fips versions, like `make fips140-all GOALS=test`
 fips140-all:
-	@$(foreach _v,$(ALL_GOFIPS140),$(MAKE) fips140-$(_v) $(GOALS) &&) true
+	@$(foreach _v,$(ALL_GOFIPS140),GOFIPS140=$(_v) $(MAKE) fips140 $(GOALS) &&) true
 
 bin-docker: bin build/linux-amd64/nebula build/linux-amd64/nebula-cert
 
