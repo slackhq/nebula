@@ -282,7 +282,6 @@ endif
 	$(eval GOENV += GOFIPS140=$(GOFIPS140))
 	$(eval BUILD_ARGS += -tags fips140enforce)
 	$(eval TEST_ENV += $(GOENV))
-	$(eval CURVE = P256)
 ifeq ($(words $(MAKECMDGOALS)),1)
 	@$(MAKE) fips140 GOFIPS140=$(GOFIPS140) ${.DEFAULT_GOAL} --no-print-directory
 endif
