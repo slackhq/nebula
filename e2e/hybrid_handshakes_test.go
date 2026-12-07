@@ -282,7 +282,8 @@ func TestHybridConfirmationLost(t *testing.T) {
 }
 
 // TestHybridNeverConfirmed loses every msg3. The responder never completes, must not answer the initiator's data with
-// RecvErrors meanwhile, and the initiator closes the tunnel at the handshake timeout.
+// RecvErrors while it is pending, and the initiator closes the tunnel at its handshake timeout, or on the RecvError for
+// a confirming retry that lands after the responder expired.
 func TestHybridNeverConfirmed(t *testing.T) {
 	t.Parallel()
 	mine := hybridConfig()
@@ -294,12 +295,13 @@ func TestHybridNeverConfirmed(t *testing.T) {
 
 	var recvErrors, dropped int
 	myControl.InjectTunPacket(BuildTunUDPPacket(theirVpn[0].Addr(), 80, myVpn[0].Addr(), 80, []byte("Hi from me")))
-	r.RouteForAllExitFuncOrTimeout(1500*time.Millisecond, func(p *udp.Packet, receiver *nebula.Control) router.ExitType {
+	r.RouteForAllExitFuncOrTimeout(2500*time.Millisecond, func(p *udp.Packet, receiver *nebula.Control) router.ExitType {
 		if h, fh := handshakeOf(p); fh != nil && h.MessageCounter == 3 {
 			dropped++
 			return router.Drop
 		}
-		if isType(p, header.RecvError) {
+		// The initiator keeps confirming past the responder's expiry, see TestHybridResponderExpiresWhileConfirming.
+		if isType(p, header.RecvError) && len(theirControl.ListHostmapIndexes(true)) > 0 {
 			recvErrors++
 		}
 		return router.KeepRouting
@@ -415,7 +417,7 @@ func TestHybridWrongResponder(t *testing.T) {
 	msg2ByFragID := map[uint32]int{}
 	var classical []string
 	myControl.InjectTunPacket(BuildTunUDPPacket(theirVpn[0].Addr(), 80, myVpn[0].Addr(), 80, []byte("Hi from me")))
-	require.True(t, routeUntilTunnelData(t, r, theirControl, 5*time.Second, func(p *udp.Packet, receiver *nebula.Control) router.ExitType {
+	observe := func(p *udp.Packet, receiver *nebula.Control) {
 		if h, fh := handshakeOf(p); h != nil {
 			switch {
 			case !isHybrid(h):
@@ -425,8 +427,21 @@ func TestHybridWrongResponder(t *testing.T) {
 				msg2ByFragID[fh.FragID]++
 			}
 		}
+	}
+	require.True(t, routeUntilTunnelData(t, r, theirControl, 5*time.Second, func(p *udp.Packet, receiver *nebula.Control) router.ExitType {
+		observe(p, receiver)
 		return router.KeepRouting
 	}), "tunnel never came up")
+	// The right host's answer can complete the tunnel before the stale host's answer is routed.
+	if len(msg2ByFragID) < 2 {
+		r.RouteForAllExitFuncOrTimeout(time.Second, func(p *udp.Packet, receiver *nebula.Control) router.ExitType {
+			observe(p, receiver)
+			if len(msg2ByFragID) >= 2 {
+				return router.RouteAndExit
+			}
+			return router.KeepRouting
+		})
+	}
 	t.Logf("msg2 fragments by FragID: %v", msg2ByFragID)
 
 	assertUdpPacket(t, []byte("Hi from me"), theirControl.GetFromTun(true), myVpn[0].Addr(), theirVpn[0].Addr(), 80, 80)
@@ -870,7 +885,7 @@ func TestHybridResponderExpiresWhileConfirming(t *testing.T) {
 
 	var recvErrors int
 	myControl.InjectTunPacket(BuildTunUDPPacket(theirVpn[0].Addr(), 80, myVpn[0].Addr(), 80, []byte("Hi from me")))
-	r.RouteForAllExitFuncOrTimeout(900*time.Millisecond, func(p *udp.Packet, _ *nebula.Control) router.ExitType {
+	r.RouteForAllExitFuncOrTimeout(1500*time.Millisecond, func(p *udp.Packet, _ *nebula.Control) router.ExitType {
 		if h, _ := handshakeOf(p); h != nil && h.MessageCounter == 3 {
 			return router.Drop
 		}
