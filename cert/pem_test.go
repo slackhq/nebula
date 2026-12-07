@@ -423,3 +423,13 @@ AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
 	assert.Equal(t, rest, invalidPem)
 	require.EqualError(t, err, "input did not contain a valid PEM encoded block")
 }
+
+// TestPQBannerValues pins the Ed25519_MLKEM768_MLDSA65 banners, which name existing key files. It runs in
+// fips140v1.0 builds too, so it fails if the constants move into the curve file those builds exclude.
+func TestPQBannerValues(t *testing.T) {
+	assert.Equal(t, "NEBULA X25519MLKEM768 PUBLIC KEY", X25519MLKEM768PublicKeyBanner)
+	assert.Equal(t, "NEBULA X25519MLKEM768 PRIVATE KEY", X25519MLKEM768PrivateKeyBanner)
+	assert.Equal(t, "NEBULA MLDSA65 ED25519 PUBLIC KEY", MLDSA65Ed25519PublicKeyBanner)
+	assert.Equal(t, "NEBULA MLDSA65 ED25519 PRIVATE KEY", MLDSA65Ed25519PrivateKeyBanner)
+	assert.Equal(t, "NEBULA MLDSA65 ED25519 ENCRYPTED PRIVATE KEY", EncryptedMLDSA65Ed25519PrivateKeyBanner)
+}

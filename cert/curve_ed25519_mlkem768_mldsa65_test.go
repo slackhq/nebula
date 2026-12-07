@@ -231,3 +231,14 @@ func TestHybridMarshalJSON(t *testing.T) {
 	require.NoError(t, json.Unmarshal(b, &j))
 	assert.Equal(t, Curve_Ed25519_MLKEM768_MLDSA65.String(), j.Curve)
 }
+
+// TestBannersExported checks the curve uses the exported banners, which pem.go defines so fips140v1.0 builds that
+// cannot build this curve still have them.
+func TestBannersExported(t *testing.T) {
+	ci := curves[Curve_Ed25519_MLKEM768_MLDSA65]
+	assert.Equal(t, X25519MLKEM768PublicKeyBanner, ci.publicKeyBanner)
+	assert.Equal(t, X25519MLKEM768PrivateKeyBanner, ci.privateKeyBanner)
+	assert.Equal(t, MLDSA65Ed25519PublicKeyBanner, ci.signingPublicKeyBanner)
+	assert.Equal(t, MLDSA65Ed25519PrivateKeyBanner, ci.signingPrivateKeyBanner)
+	assert.Equal(t, EncryptedMLDSA65Ed25519PrivateKeyBanner, ci.encryptedSigningPrivateKeyBanner)
+}
