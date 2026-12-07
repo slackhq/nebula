@@ -321,9 +321,9 @@ func plumbFamily(name string, ppa int, v6 bool) (_ ipLink, err error) {
 }
 
 // nameErr explains a failure to name the stream tunN. nebula's own interfaces go away
-// with the process, so one that is already there was plumbed persistently by something
-// else, `ifconfig tunN plumb` or a nebula from before it used I_LINK, while the tun
-// driver had this unit free.
+// with the process, so one that is already there was linked persistently (I_PLINK) by a
+// program that has since died while holding this unit: a nebula from before it used
+// I_LINK, or another tun user such as OpenVPN or tinc.
 func nameErr(name, family string, err error) error {
 	if !errors.Is(err, unix.EEXIST) {
 		return fmt.Errorf("could not name %s for %s: %w", name, family, err)
