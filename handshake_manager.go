@@ -1775,7 +1775,10 @@ func (hm *HandshakeManager) alreadyAnswered(addr netip.Addr, msg1 []byte) *HostI
 func (hm *HandshakeManager) expirePendingResponders(now time.Time) {
 	hm.Lock()
 	defer hm.Unlock()
-	timeout := hsTimeout(hm.config.retries, hm.config.tryInterval)
+	// Each retry on the initiator's timer wheel waits up to one extra tick (tryInterval).
+	// Add that slack so we don't expire before the initiator's final retry arrives.
+	wheelSlack := time.Duration(hm.config.retries) * hm.config.tryInterval
+	timeout := hsTimeout(hm.config.retries, hm.config.tryInterval) + wheelSlack
 	for idx, hh := range hm.indexes {
 		if !hh.machine.Initiator() && now.After(hh.startTime.Add(timeout)) {
 			delete(hm.indexes, idx)

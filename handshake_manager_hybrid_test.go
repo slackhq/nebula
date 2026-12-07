@@ -467,3 +467,35 @@ func TestHybridRepeatFragments(t *testing.T) {
 	assert.Zero(t, hm.fragTable.Len())
 	assert.Zero(t, pendingIndexes(hm), "a repeat after completion starts nothing")
 }
+
+func TestExpirePendingRespondersIncludesWheelSlack(t *testing.T) {
+	ca, responder, initiator := newHybridPeers(t)
+	hm, _ := newHybridTestManager(t, ca, responder)
+	via := ViaSender{UdpAddr: netip.MustParseAddrPort("192.0.2.2:4242")}
+	msg1, _ := hybridMsg1(t, ca, initiator)
+	var h header.H
+	require.NoError(t, h.Parse(msg1))
+
+	hm.beginHandshake(via, msg1, &h, inboundInfo{fragmented: true, validated: true})
+	require.Equal(t, 1, pendingResponders(hm))
+
+	hm.RLock()
+	var startTime time.Time
+	for _, hh := range hm.indexes {
+		startTime = hh.startTime
+	}
+	hm.RUnlock()
+	require.False(t, startTime.IsZero())
+
+	nominal := hsTimeout(hm.config.retries, hm.config.tryInterval)
+	wheelSlack := time.Duration(hm.config.retries) * hm.config.tryInterval
+
+	hm.expirePendingResponders(startTime.Add(nominal + time.Millisecond))
+	assert.Equal(t, 1, pendingResponders(hm), "pending responder should survive past nominal hsTimeout")
+
+	hm.expirePendingResponders(startTime.Add(nominal + wheelSlack))
+	assert.Equal(t, 1, pendingResponders(hm), "pending responder should still be alive at exact deadline")
+
+	hm.expirePendingResponders(startTime.Add(nominal + wheelSlack + time.Nanosecond))
+	assert.Zero(t, pendingResponders(hm), "pending responder should expire once wheel slack has elapsed")
+}
