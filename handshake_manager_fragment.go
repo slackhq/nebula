@@ -103,6 +103,13 @@ func responseRepairOwner(hostinfo *HostInfo) repairOwner {
 	return repairOwner{hostinfo: hostinfo, pendingOnly: hostinfo.ConnectionState == nil}
 }
 
+// buildConfirmOwner is the owner of a responder's delayed confirmation TestReplies.
+// They are wanted only while hostinfo is the current tunnel for its index in mainHostMap
+// and nothing from the initiator has decrypted on it beyond handshakeMessages.
+func buildConfirmOwner(hostinfo *HostInfo, handshakeMessages uint64) repairOwner {
+	return repairOwner{hostinfo: hostinfo, untilHeard: handshakeMessages}
+}
+
 func (hm *HandshakeManager) initFragmentTransport(cfg fragmentConfig) {
 	hm.frag.Store(&cfg)
 	hm.fragTable = fragment.NewTable[fragKey, fragSource](fragTableConfig)
@@ -585,19 +592,25 @@ func (hm *HandshakeManager) collectFragment(via ViaSender, hh *HandshakeHostInfo
 	return reassembled(h, pkt), true
 }
 
-// repairOwner is the hostinfo of the handshake a send's delayed repair fragments belong to. They are sent only if,
-// when due, the hostinfo is still pending under its index or, when pendingOnly is false, is the tunnel under that
-// index in the main hostmap.
+// repairOwner is the hostinfo of the handshake a send's delayed repair fragments or
+// confirmation copies belong to. They are sent only if, when due, the hostinfo is still
+// pending under its index or, when pendingOnly is false, is the tunnel under that index
+// in the main hostmap.
 //
 // The repair of an initiator's message is pendingOnly and has message set. It is sent only while that message is
 // still the handshake's outbound message, see outboundMessage, and not after the handshake completes, though Complete
 // moves the same hostinfo to the main hostmap. The msg2 repair of a responder waiting for msg3, which proves msg2
 // arrived, is pendingOnly too. Any other responder's msg2 repair is wanted after its tunnel is up, which for IX is
 // before msg2 is sent; see responseRepairOwner.
+//
+// When untilHeard is non-zero, the delayed send is a responder confirmation for a live tunnel in mainHostMap,
+// wanted only while that hostinfo is still the current tunnel for its index and nothing from the peer has
+// decrypted on it beyond untilHeard handshake messages; see buildConfirmOwner.
 type repairOwner struct {
 	hostinfo    *HostInfo
 	pendingOnly bool
 	message     *outboundMessage
+	untilHeard  uint64
 }
 
 // repairWanted reports whether o is still current. An owner without a hostinfo always is. Nothing is wanted once the
@@ -612,10 +625,26 @@ func (hm *HandshakeManager) repairWanted(o repairOwner) bool {
 	if o.message != nil && o.message.replaced.Load() {
 		return false
 	}
+	if o.untilHeard > 0 {
+		if hm.mainHostMap.QueryIndex(o.hostinfo.localIndexId) != o.hostinfo {
+			return false
+		}
+		cs := o.hostinfo.ConnectionState
+		return cs != nil && !cs.heardFromPeer(o.untilHeard)
+	}
 	if hh := hm.queryIndex(o.hostinfo.localIndexId); hh != nil && hh.hostinfo == o.hostinfo {
 		return true
 	}
 	return !o.pendingOnly && hm.mainHostMap.QueryIndex(o.hostinfo.localIndexId) == o.hostinfo
+}
+
+// scheduleRepair runs fn after delay if owner is still current then.
+func (hm *HandshakeManager) scheduleRepair(delay time.Duration, owner repairOwner, fn func()) {
+	time.AfterFunc(delay, func() {
+		if hm.repairWanted(owner) {
+			fn()
+		}
+	})
 }
 
 // sendFragmented sends packets to a peer: now immediately and later after the repair delay, if owner is still current
@@ -635,10 +664,8 @@ func (hm *HandshakeManager) sendFragmented(now, later [][]byte, send func([]byte
 	case delay <= 0:
 		hm.sendRepair(later, send)
 	default:
-		time.AfterFunc(delay, func() {
-			if hm.repairWanted(owner) {
-				hm.sendRepair(later, send)
-			}
+		hm.scheduleRepair(delay, owner, func() {
+			hm.sendRepair(later, send)
 		})
 	}
 	return first

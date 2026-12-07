@@ -99,6 +99,7 @@ func newFragTestManager(t *testing.T) (*HandshakeManager, *fragRecordingConn) {
 	// A Test sent to a tunnel by a repeat that moves it to a preferred remote looks these up.
 	hm.f.tryPromoteEvery.Store(defaultPromoteEvery)
 	hm.f.reQueryEvery.Store(defaultReQueryEvery)
+	t.Cleanup(hm.stopFragmentTransport)
 	return hm, conn
 }
 
@@ -895,6 +896,22 @@ func TestRepairWanted(t *testing.T) {
 	establish(completed)
 	establish(tunnel)
 
+	unheard := &HostInfo{localIndexId: 5, ConnectionState: &ConnectionState{window: NewBits(ReplayWindow)}}
+	for i := uint64(1); i <= 3; i++ {
+		unheard.ConnectionState.window.Update(nil, i)
+	}
+	heard := &HostInfo{localIndexId: 6, ConnectionState: &ConnectionState{window: NewBits(ReplayWindow)}}
+	for i := uint64(1); i <= 4; i++ {
+		heard.ConnectionState.window.Update(nil, i)
+	}
+	replaced := &HostInfo{localIndexId: 7, ConnectionState: &ConnectionState{window: NewBits(ReplayWindow)}}
+	for i := uint64(1); i <= 3; i++ {
+		replaced.ConnectionState.window.Update(nil, i)
+	}
+	establish(unheard)
+	establish(heard)
+	establish(&HostInfo{localIndexId: 7})
+
 	for _, tc := range []struct {
 		name  string
 		owner repairOwner
@@ -907,12 +924,18 @@ func TestRepairWanted(t *testing.T) {
 		{"responder's tunnel", repairOwner{hostinfo: tunnel}, true},
 		{"closed tunnel", repairOwner{hostinfo: gone}, false},
 		{"no hostinfo", repairOwner{}, true},
+		{"confirm live unheard tunnel", buildConfirmOwner(unheard, 3), true},
+		{"confirm live tunnel after peer heard", buildConfirmOwner(heard, 3), false},
+		{"confirm closed tunnel", buildConfirmOwner(gone, 3), false},
+		{"confirm replaced index", buildConfirmOwner(replaced, 3), false},
+		{"confirm pending-only hostinfo", buildConfirmOwner(pending, 3), false},
 	} {
 		assert.Equal(t, tc.want, hm.repairWanted(tc.owner), tc.name)
 	}
 
 	hm.stopped.Store(true)
 	assert.False(t, hm.repairWanted(repairOwner{hostinfo: tunnel}), "nothing once the manager stops")
+	assert.False(t, hm.repairWanted(buildConfirmOwner(unheard, 3)), "no confirmations once the manager stops")
 }
 
 // A responder's msg2 repair lasts as long as its tunnel when msg2 ends the handshake, and only until msg3 completes it

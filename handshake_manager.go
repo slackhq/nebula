@@ -707,6 +707,28 @@ func (hm *HandshakeManager) sendTest(hostinfo *HostInfo, st header.MessageSubTyp
 	hm.f.send(header.Test, st, cs, hostinfo, []byte{}, make([]byte, 12, 12), out)
 }
 
+// confirmResponder confirms a completed responder tunnel whose pattern ended with the
+// initiator's message, sending an empty TestReply immediately and scheduling two spaced
+// copies at repair_delay and 3*repair_delay (10ms and 30ms by default). A later copy is
+// skipped when its timer fires if the tunnel is no longer current for its index in
+// mainHostMap, if anything from the initiator has already decrypted on it, or if the manager has stopped.
+func (hm *HandshakeManager) confirmResponder(hostinfo *HostInfo, handshakeMessages uint64) {
+	hm.sendTest(hostinfo, header.TestReply)
+	delay := hm.fragConfig().repairDelay
+	if delay <= 0 { //no repair delay? Blast 3 packets, they're cheap. Not my favorite solution though.
+		hm.sendTest(hostinfo, header.TestReply)
+		hm.sendTest(hostinfo, header.TestReply)
+		return
+	}
+	owner := buildConfirmOwner(hostinfo, handshakeMessages)
+	hm.scheduleRepair(delay, owner, func() {
+		hm.sendTest(hostinfo, header.TestReply)
+		hm.scheduleRepair(2*delay, owner, func() {
+			hm.sendTest(hostinfo, header.TestReply)
+		})
+	})
+}
+
 // GetOrHandshake will try to find a hostinfo with a fully formed tunnel or start a new handshake if one is not present
 // The 2nd argument will be true if the hostinfo is ready to transmit traffic
 func (hm *HandshakeManager) GetOrHandshake(vpnIp netip.Addr, cacheCb func(*HandshakeHostInfo)) (*HostInfo, bool) {
@@ -1379,8 +1401,13 @@ func (hm *HandshakeManager) continueAsResponder(via ViaSender, hh *HandshakeHost
 		"durationNs", time.Since(hh.startTime).Nanoseconds(),
 	)
 
-	// Confirm the tunnel to the initiator immediately in case there is no traffic yet.
-	hm.sendTest(hostinfo, header.TestReply)
+	// Confirm the tunnel to the initiator immediately in case there is no traffic yet,
+	// with spaced follow-up copies so a single lost packet does not stall confirmation.
+	if response == nil {
+		hm.confirmResponder(hostinfo, result.MessageIndex)
+	} else {
+		hm.sendHandshakeResponse(via, response, hostinfo, false, inboundInfo{fragmented: fragmented, validated: true})
+	}
 }
 
 // continueAsInitiator feeds an incoming packet to an initiator's pending handshake Machine. fragmented says the packet
@@ -1660,8 +1687,7 @@ func (hm *HandshakeManager) validatePeerCert(via ViaSender, remoteCert *cert.Cac
 // the peer's stage-1 retransmit landed (the ErrAlreadySeen path); false on a
 // fresh response. in describes the msg1 it answers: a response that should
 // travel as fragments but is more than the msg1's amplification budget allows
-// becomes a cookie reply, and the initiator's fragmented retry with the cookie
-// gets the response.
+// becomes a cookie reply, and the initiator's fragmented retry with the cookie gets the response.
 func (hm *HandshakeManager) sendHandshakeResponse(via ViaSender, msg []byte, hostinfo *HostInfo, cached bool, in inboundInfo) {
 	if msg == nil {
 		return

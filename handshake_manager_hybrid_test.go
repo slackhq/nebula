@@ -625,3 +625,252 @@ func TestHybridForgedMsg2(t *testing.T) {
 		assert.True(t, hm.ecmpGateways.isUp(respAddr))
 	})
 }
+
+type timedPacket struct {
+	at   time.Time
+	data []byte
+}
+
+type timedRecordingConn struct {
+	udp.NoopConn
+	ch chan timedPacket
+}
+
+func (c *timedRecordingConn) WriteTo(b []byte, _ netip.AddrPort) error {
+	c.ch <- timedPacket{at: time.Now(), data: append([]byte(nil), b...)}
+	return nil
+}
+
+// TestHybridResponderConfirmation verifies the responder's spaced TestReply schedule on
+// ix_hybrid completion, skipping later copies when the initiator is heard or the tunnel
+// is closed or replaced, and leaving ix_psk0 unchanged.
+func TestHybridResponderConfirmation(t *testing.T) {
+	via := ViaSender{UdpAddr: netip.MustParseAddrPort("192.0.2.2:4242")}
+	initAddr := netip.MustParseAddr("10.0.0.2")
+
+	// completeResponder drives a real ix_hybrid handshake to responder completion
+	// with the given repairDelay, returning the manager, the timestamped conn,
+	// the responder's live HostInfo, and the initiator's ConnectionState.
+	completeResponder := func(t *testing.T, repairDelay time.Duration) (*HandshakeManager, *timedRecordingConn, *HostInfo, *ConnectionState) {
+		t.Helper()
+		ca, responder, initiator := newHybridPeers(t)
+		hm, conn := newHybridTestManager(t, ca, responder)
+		// Use fragmentNever so msg2/msg3 are single packets without unrelated msg2 repair timers.
+		hm.frag.Store(&fragmentConfig{mode: fragmentNever, repairDelay: repairDelay})
+
+		msg1, im := hybridMsg1(t, ca, initiator)
+		var h1 header.H
+		require.NoError(t, h1.Parse(msg1))
+		hm.beginHandshake(via, msg1, &h1, inboundInfo{validated: true})
+
+		sentMsg2 := conn.take()
+		require.Len(t, sentMsg2, 1)
+		msg3, res, err := im.ProcessPacket(nil, sentMsg2[0])
+		require.NoError(t, err)
+		require.NotNil(t, res)
+
+		initCS, err := newConnectionStateFromResult(res)
+		require.NoError(t, err)
+
+		// Swap in a timestamped conn right before msg3 so every recorded packet is from completion.
+		tconn := &timedRecordingConn{ch: make(chan timedPacket, 16)}
+		hm.outside = tconn
+		hm.f.outside = tconn
+		hm.f.writers = []udp.Conn{tconn}
+
+		var h3 header.H
+		require.NoError(t, h3.Parse(msg3))
+		hm.HandleIncoming(via, msg3, &h3)
+
+		hi := hm.mainHostMap.QueryVpnAddr(initAddr)
+		require.NotNil(t, hi, "responder tunnel must be live")
+		return hm, tconn, hi, initCS
+	}
+
+	assertValidTestReply := func(t *testing.T, initCS *ConnectionState, pkt []byte, wantCounter uint64) {
+		t.Helper()
+		var h header.H
+		require.NoError(t, h.Parse(pkt))
+		assert.Equal(t, header.Test, h.Type)
+		assert.Equal(t, header.TestReply, h.Subtype)
+		assert.Equal(t, wantCounter, h.MessageCounter)
+		plain, err := initCS.Decrypt(test.NewLogger(), h.MessageCounter, pkt, make([]byte, 12))
+		require.NoError(t, err)
+		assert.Empty(t, plain)
+	}
+
+	// decryptFromInitiator encrypts a packet under the initiator's keys and decrypts it on the responder.
+	decryptFromInitiator := func(t *testing.T, respHI *HostInfo, initCS *ConnectionState) {
+		t.Helper()
+		c, ok := initCS.NextMessageCounter()
+		require.True(t, ok)
+		pkt := make([]byte, header.Len, header.Len+16+initCS.eKey.Overhead())
+		header.Encode(pkt, header.Version, header.Test, header.TestReply, respHI.localIndexId, c)
+		pkt, err := initCS.eKey.EncryptDanger(pkt, pkt, nil, c, make([]byte, 12))
+		require.NoError(t, err)
+		_, err = respHI.ConnectionState.Decrypt(test.NewLogger(), c, pkt, make([]byte, 12))
+		require.NoError(t, err)
+		require.True(t, respHI.ConnectionState.heardFromPeer(3))
+	}
+
+	drainFor := func(ch <-chan timedPacket, d time.Duration) []timedPacket {
+		timer := time.NewTimer(d)
+		defer timer.Stop()
+		var got []timedPacket
+		for {
+			select {
+			case p := <-ch:
+				got = append(got, p)
+			case <-timer.C:
+				return got
+			}
+		}
+	}
+
+	t.Run("three copies sent on default schedule", func(t *testing.T) {
+		delay := defaultHandshakeConfig.fragment.repairDelay
+		require.Equal(t, 10*time.Millisecond, delay)
+
+		_, tconn, _, initCS := completeResponder(t, delay)
+
+		// Copy 1 goes out synchronously during completion.
+		require.Len(t, tconn.ch, 1, "only the first copy should be sent immediately")
+		p1 := <-tconn.ch
+		assertValidTestReply(t, initCS, p1.data, 4)
+
+		var p2, p3 timedPacket
+		select {
+		case p2 = <-tconn.ch:
+		case <-time.After(time.Second):
+			t.Fatal("timed out waiting for second TestReply")
+		}
+		assertValidTestReply(t, initCS, p2.data, 5)
+		assert.GreaterOrEqual(t, p2.at.Sub(p1.at), delay, "second copy waits at least repair_delay")
+
+		select {
+		case p3 = <-tconn.ch:
+		case <-time.After(time.Second):
+			t.Fatal("timed out waiting for third TestReply")
+		}
+		assertValidTestReply(t, initCS, p3.data, 6)
+		assert.GreaterOrEqual(t, p3.at.Sub(p1.at), 3*delay, "third copy waits at least 3*repair_delay")
+		assert.GreaterOrEqual(t, p3.at.Sub(p2.at), 2*delay, "third copy trails second by at least 2*repair_delay")
+
+		assert.Empty(t, drainFor(tconn.ch, 4*delay), "no fourth copy should be sent")
+	})
+
+	t.Run("repair_delay of 0 sends all three copies at once", func(t *testing.T) {
+		_, tconn, _, initCS := completeResponder(t, 0)
+
+		require.Len(t, tconn.ch, 3)
+		for i := range 3 {
+			p := <-tconn.ch
+			assertValidTestReply(t, initCS, p.data, uint64(4+i))
+		}
+		assert.Empty(t, drainFor(tconn.ch, 30*time.Millisecond), "no extra copies after immediate burst")
+	})
+
+	t.Run("later copies skipped once initiator is heard before second copy", func(t *testing.T) {
+		const delay = 25 * time.Millisecond
+		_, tconn, hi, initCS := completeResponder(t, delay)
+
+		require.Len(t, tconn.ch, 1)
+		p1 := <-tconn.ch
+		assertValidTestReply(t, initCS, p1.data, 4)
+
+		decryptFromInitiator(t, hi, initCS)
+		assert.Empty(t, drainFor(tconn.ch, 4*delay), "second and third copies must be skipped once initiator is heard")
+	})
+
+	t.Run("third copy skipped once initiator is heard after second copy", func(t *testing.T) {
+		const delay = 25 * time.Millisecond
+		_, tconn, hi, initCS := completeResponder(t, delay)
+
+		require.Len(t, tconn.ch, 1)
+		p1 := <-tconn.ch
+		assertValidTestReply(t, initCS, p1.data, 4)
+
+		var p2 timedPacket
+		select {
+		case p2 = <-tconn.ch:
+		case <-time.After(time.Second):
+			t.Fatal("timed out waiting for second TestReply")
+		}
+		assertValidTestReply(t, initCS, p2.data, 5)
+
+		decryptFromInitiator(t, hi, initCS)
+		assert.Empty(t, drainFor(tconn.ch, 3*delay), "third copy must be skipped once initiator is heard")
+	})
+
+	t.Run("later copies skipped after tunnel is closed", func(t *testing.T) {
+		const delay = 25 * time.Millisecond
+		hm, tconn, hi, initCS := completeResponder(t, delay)
+
+		require.Len(t, tconn.ch, 1)
+		p1 := <-tconn.ch
+		assertValidTestReply(t, initCS, p1.data, 4)
+
+		hm.f.closeTunnel(hi)
+		assert.Empty(t, drainFor(tconn.ch, 4*delay), "no later copies after tunnel is closed")
+	})
+
+	t.Run("later copies skipped after tunnel index is replaced", func(t *testing.T) {
+		const delay = 25 * time.Millisecond
+		hm, tconn, hi, initCS := completeResponder(t, delay)
+
+		require.Len(t, tconn.ch, 1)
+		p1 := <-tconn.ch
+		assertValidTestReply(t, initCS, p1.data, 4)
+
+		hm.mainHostMap.Lock()
+		hm.mainHostMap.Indexes[hi.localIndexId] = &HostInfo{localIndexId: hi.localIndexId}
+		hm.mainHostMap.Unlock()
+
+		assert.Empty(t, drainFor(tconn.ch, 4*delay), "no later copies after index is replaced in mainHostMap")
+	})
+
+	t.Run("ix_psk0 unchanged", func(t *testing.T) {
+		ca, _, caKey, _ := cert_test.NewTestCaCert(cert.Version2, cert.Curve_CURVE25519, time.Time{}, time.Time{}, nil, nil, nil)
+		mk := func(name, network string) *CertState {
+			c, _, keyPEM, _ := cert_test.NewTestCert(cert.Version2, cert.Curve_CURVE25519, ca, caKey, name, time.Time{}, time.Time{}, []netip.Prefix{netip.MustParsePrefix(network)}, nil, nil)
+			key, _, curve, err := cert.UnmarshalPrivateKeyFromPEM(keyPEM)
+			require.NoError(t, err)
+			cs, err := newCertState(cert.Version2, nil, c, false, curve, key, "aes")
+			require.NoError(t, err)
+			return cs
+		}
+		respCS := mk("responder", "10.0.0.1/24")
+		initCS := mk("initiator", "10.0.0.2/24")
+
+		hm, conn := newHybridTestManager(t, ca, respCS)
+		delay := defaultHandshakeConfig.fragment.repairDelay
+		hm.frag.Store(&fragmentConfig{mode: fragmentAuto, repairDelay: delay})
+
+		pool := cert.NewCAPool()
+		require.NoError(t, pool.AddCA(ca))
+		im, err := handshake.NewMachine(cert.Version2, initCS.GetCredential,
+			func(c cert.Certificate) (*cert.CachedCertificate, error) {
+				return pool.VerifyCertificate(time.Now(), c)
+			},
+			func() (uint32, error) { return 777, nil }, true, header.HandshakeIXPSK0)
+		require.NoError(t, err)
+		msg1, err := im.Initiate(nil)
+		require.NoError(t, err)
+
+		var h1 header.H
+		require.NoError(t, h1.Parse(msg1))
+		hm.beginHandshake(via, msg1, &h1, inboundInfo{validated: true})
+
+		require.NotNil(t, hm.mainHostMap.QueryVpnAddr(initAddr), "ix_psk0 tunnel is up")
+		sent := conn.take()
+		require.Len(t, sent, 1, "ix_psk0 responder sends only msg2")
+		var h2 header.H
+		require.NoError(t, h2.Parse(sent[0]))
+		assert.Equal(t, header.Handshake, h2.Type)
+		assert.Equal(t, header.HandshakeIXPSK0, h2.Subtype)
+		assert.Equal(t, uint64(2), h2.MessageCounter)
+
+		time.Sleep(4 * delay)
+		assert.Empty(t, conn.take(), "ix_psk0 schedules no confirmation timers or TestReplies")
+	})
+}

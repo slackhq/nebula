@@ -241,7 +241,7 @@ func TestHybridAndClassicalNeverMeet(t *testing.T) {
 	classicalControl.Stop()
 }
 
-// TestHybridConfirmationLost loses the responder's confirmation.
+// TestHybridConfirmationLost loses all three of the responder's initial confirmation copies.
 // The initiator holds its queued data, keeps resending msg3 and TestRequest,
 // and only promotes the tunnel and flushes its queued data after the responder confirms again.
 func TestHybridConfirmationLost(t *testing.T) {
@@ -261,7 +261,7 @@ func TestHybridConfirmationLost(t *testing.T) {
 			dataBeforeConfirm++
 		}
 		if receiver == myControl && isType(p, header.Test) {
-			if droppedConfirms == 0 {
+			if droppedConfirms < 3 {
 				droppedConfirms++
 				return router.Drop
 			}
@@ -271,7 +271,7 @@ func TestHybridConfirmationLost(t *testing.T) {
 		return router.KeepRouting
 	})
 
-	assert.Equal(t, 1, droppedConfirms)
+	assert.Equal(t, 3, droppedConfirms)
 	assert.Positive(t, confirms, "the responder confirms again")
 	assert.Zero(t, dataBeforeConfirm, "no queued application data may be flushed before confirmation decrypts")
 	assert.Greater(t, tally.msg3, 4, "msg3 was resent with fresh symbols")
@@ -287,6 +287,60 @@ func TestHybridConfirmationLost(t *testing.T) {
 
 	myControl.Stop()
 	theirControl.Stop()
+}
+
+// TestHybridConfirmationSurvivesLoss drops the responder's first (and, in a second subtest,
+// first two) TestReply confirmation copies with the default repair_delay and verifies that
+// the initiator confirms from a later spaced copy without waiting for its own retry.
+func TestHybridConfirmationSurvivesLoss(t *testing.T) {
+	t.Parallel()
+	for _, dropCount := range []int{1, 2} {
+		t.Run(fmt.Sprintf("drop_%d", dropCount), func(t *testing.T) {
+			t.Parallel()
+			// Give the initiator a long retry interval so its own retry cannot mask a missing
+			// responder follow-up; leave the responder on the default repair_delay (10ms).
+			mine := m{"handshakes": m{"try_interval": "500ms", "repair_delay": "0s"}}
+			theirs := m{}
+			myControl, theirControl, myVpn, theirVpn, _, _, r := newHybridPair(t, mine, theirs)
+			defer r.RenderFlow()
+
+			var tally hybridTally
+			var droppedConfirms, confirms, testRequests, dataBeforeConfirm int
+			myControl.InjectTunPacket(BuildTunUDPPacket(theirVpn[0].Addr(), 80, myVpn[0].Addr(), 80, []byte("Hi from me")))
+			require.True(t, routeUntilTunnelData(t, r, theirControl, 3*time.Second, func(p *udp.Packet, receiver *nebula.Control) router.ExitType {
+				tally.observe(p)
+				if isTunnelData(p, receiver, theirControl) && confirms == 0 {
+					dataBeforeConfirm++
+				}
+				if receiver == theirControl && isType(p, header.Test) {
+					testRequests++
+				}
+				if receiver == myControl && isType(p, header.Test) {
+					if droppedConfirms < dropCount {
+						droppedConfirms++
+						return router.Drop
+					}
+					confirms++
+				}
+				return router.KeepRouting
+			}), "tunnel never confirmed from a later TestReply copy")
+
+			assert.Equal(t, dropCount, droppedConfirms)
+			assert.Positive(t, confirms, "initiator confirmed from a later TestReply copy")
+			assert.Zero(t, dataBeforeConfirm, "no queued data flushed before confirmation")
+			assert.Zero(t, testRequests, "initiator confirmed without sending a retry TestRequest")
+			assert.LessOrEqual(t, tally.msg3, 4, "initiator did not resend msg3")
+			assertUdpPacket(t, []byte("Hi from me"), theirControl.GetFromTun(true), myVpn[0].Addr(), theirVpn[0].Addr(), 80, 80)
+
+			assertTunnel(t, myVpn[0].Addr(), theirVpn[0].Addr(), myControl, theirControl, r)
+			for _, c := range []*nebula.Control{myControl, theirControl} {
+				assert.Empty(t, c.ListHostmapIndexes(true), "no pending index may outlive the handshake")
+			}
+
+			myControl.Stop()
+			theirControl.Stop()
+		})
+	}
 }
 
 // TestHybridNeverConfirmed loses every msg3.
