@@ -387,6 +387,15 @@ func (hm *HandshakeManager) handleOutbound(retryAttempt outboundRetry, lighthous
 	hh.Lock()
 	defer hh.Unlock()
 
+	// Re-verify hh is still pending: confirmInitiator, handleConfirmingRecvError, or
+	// CloseTunnel may have promoted or deleted it before we acquired hh.Lock.
+	hm.RLock()
+	cur := hm.vpnIps[retryAttempt.vpnAddr]
+	hm.RUnlock()
+	if cur != hh {
+		return
+	}
+
 	if lighthouseTriggered && (hh.phase() == phaseAwaitingPeer || hh.phase() == phaseConfirming) {
 		// Lighthouse triggers carry new addresses for the peer, which aren't used once bound to a return path.
 		return
@@ -613,6 +622,9 @@ func (hm *HandshakeManager) confirmInitiator(hh *HandshakeHostInfo, via ViaSende
 	}
 	f.l.Info("Handshake confirmed", fields...)
 
+	if f.lightHouse != nil {
+		f.handleHostRoaming(hostinfo, via)
+	}
 	hm.flushPacketStore(hostinfo, stored)
 	hostinfo.remotes.RefreshFromHandshake(hostinfo.vpnAddrs)
 	if f.metricHandshakes != nil {
@@ -652,7 +664,9 @@ func (hm *HandshakeManager) handleConfirmingRecvError(remoteIndex uint32, addr n
 		hm.l.Info("Someone spoofing recv_errors?", "addr", addr, "hostinfoRemote", hr)
 		return true
 	}
+	match.Lock()
 	hm.DeleteHostInfo(match.hostinfo)
+	match.Unlock()
 	return true
 }
 

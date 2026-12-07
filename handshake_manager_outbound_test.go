@@ -2,6 +2,7 @@ package nebula
 
 import (
 	"net/netip"
+	"sync"
 	"testing"
 	"time"
 
@@ -273,6 +274,116 @@ func TestConfirming(t *testing.T) {
 		require.Same(t, hh2.hostinfo, hm2.mainHostMap.QueryIndex(99))
 		assert.False(t, hm2.DeleteHostInfo(hh2.hostinfo))
 		assert.Same(t, hh2.hostinfo, hm2.mainHostMap.QueryIndex(99), "live tunnel teardown stays with caller")
+	})
+
+	t.Run("handleOutbound races cleanly with confirmInitiator", func(t *testing.T) {
+		for range 50 {
+			hm, hh, sent, retry := confirming(t)
+			hh.counter = hm.config.retries
+			before := hm.metricTimedOut.Count()
+
+			var wg sync.WaitGroup
+			var confirmed bool
+			wg.Add(2)
+			go func() {
+				defer wg.Done()
+				hm.handleOutbound(retry, false)
+			}()
+			go func() {
+				defer wg.Done()
+				confirmed = hm.confirmInitiator(hh, via)
+			}()
+			wg.Wait()
+
+			timedOut := hm.metricTimedOut.Count() - before
+			if confirmed {
+				assert.Zero(t, timedOut, "confirmed handshake must not also time out")
+				assert.Same(t, hh.hostinfo, hm.mainHostMap.QueryIndex(99))
+			} else {
+				assert.Equal(t, int64(1), timedOut, "unconfirmed handshake must time out once")
+				assert.Nil(t, hm.mainHostMap.QueryIndex(99))
+			}
+			assert.Empty(t, *sent)
+		}
+	})
+
+	t.Run("tryConfirmInitiator handles concurrent promotion without sending RecvError", func(t *testing.T) {
+		hm, conn := newFragTestManager(t)
+		hm.f.hostMap = hm.mainHostMap
+		hm.f.lightHouse = hm.lightHouse
+		hm.f.outside = conn
+
+		ca, _, caKey, _ := cert_test.NewTestCaCert(cert.Version2, cert.Curve_Ed25519_MLKEM768_MLDSA65, time.Time{}, time.Time{}, nil, nil, nil)
+		pool := cert.NewCAPool()
+		require.NoError(t, pool.AddCA(ca))
+		verify := func(c cert.Certificate) (*cert.CachedCertificate, error) {
+			return pool.VerifyCertificate(time.Now(), c)
+		}
+		ncs, err := newCipherSuite(cert.Curve_Ed25519_MLKEM768_MLDSA65, false, "aes", false)
+		require.NoError(t, err)
+		makeCred := func(name, cidr string) *handshake.Credential {
+			c, _, privPEM, _ := cert_test.NewTestCert(cert.Version2, cert.Curve_Ed25519_MLKEM768_MLDSA65, ca, caKey, name, time.Time{}, time.Time{}, []netip.Prefix{netip.MustParsePrefix(cidr)}, nil, nil)
+			privKey, _, _, err := cert.UnmarshalPrivateKeyFromPEM(privPEM)
+			require.NoError(t, err)
+			hsBytes, err := c.MarshalForHandshakes()
+			require.NoError(t, err)
+			cred, err := handshake.NewCredential(c, hsBytes, privKey, ncs)
+			require.NoError(t, err)
+			return cred
+		}
+
+		initCred := makeCred("init", "10.0.0.1/24")
+		respCred := makeCred("resp", "10.0.0.2/24")
+		initM, err := handshake.NewMachine(cert.Version2, func(cert.Version) *handshake.Credential { return initCred }, verify, func() (uint32, error) { return 99, nil }, true, header.HandshakeIXHybrid)
+		require.NoError(t, err)
+		respM, err := handshake.NewMachine(cert.Version2, func(cert.Version) *handshake.Credential { return respCred }, verify, func() (uint32, error) { return 7, nil }, false, header.HandshakeIXHybrid)
+		require.NoError(t, err)
+
+		msg1, err := initM.Initiate(nil)
+		require.NoError(t, err)
+		msg2, _, err := respM.ProcessPacket(nil, msg1)
+		require.NoError(t, err)
+		msg3, initRes, err := initM.ProcessPacket(nil, msg2)
+		require.NoError(t, err)
+		_, respRes, err := respM.ProcessPacket(nil, msg3)
+		require.NoError(t, err)
+
+		initCS, err := newConnectionStateFromResult(initRes)
+		require.NoError(t, err)
+		respCS, err := newConnectionStateFromResult(respRes)
+		require.NoError(t, err)
+
+		hh, _ := outboundTestHandshake(t, hm, target)
+		hh.machine = initM
+		hh.hostinfo.ConnectionState = initCS
+		hh.hostinfo.remoteIndexId = 7
+		hh.hostinfo.SetRemote(via.UdpAddr)
+		hh.confirmingCS.Store(initCS)
+		hm.vpnIps[target] = hh
+
+		// Promote hh into mainHostMap (simulating another reader goroutine confirming first).
+		require.True(t, hm.confirmInitiator(hh, via))
+		require.Nil(t, hm.queryIndex(99))
+		require.Same(t, hh.hostinfo, hm.mainHostMap.QueryIndex(99))
+
+		// Build a valid encrypted packet from responder to initiator's localIndexId (99).
+		payload := []byte("hello after promotion")
+		pkt := header.Encode(make([]byte, header.Len), header.Version, header.Message, header.MessageNone, 99, 4)
+		pkt, err = respCS.eKey.EncryptDanger(pkt, pkt, payload, 4, make([]byte, 12))
+		require.NoError(t, err)
+
+		rxc := &rxContext{
+			h:            &header.H{},
+			nb:           make([]byte, 12),
+			hostmapCache: map[uint32]*HostInfo{},
+		}
+		require.NoError(t, rxc.h.Parse(pkt))
+
+		hi, out, ok := hm.f.tryConfirmInitiator(via, pkt, rxc)
+		assert.True(t, ok, "concurrently promoted index should decrypt instead of failing")
+		assert.Same(t, hh.hostinfo, hi)
+		assert.Equal(t, payload, out)
+		assert.Empty(t, conn.take(), "must not send RecvError for concurrently promoted tunnel")
 	})
 
 	t.Run("it reads no more handshake messages", func(t *testing.T) {

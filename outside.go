@@ -134,15 +134,31 @@ func (f *Interface) readOutsidePackets(via ViaSender, packet []byte, rxc *rxCont
 		return
 	}
 
-	out, err := hostinfo.ConnectionState.Decrypt(f.l, h.MessageCounter, packet, rxc.nb)
-	if err != nil {
-		if f.l.Enabled(context.Background(), slog.LevelDebug) {
-			hostinfo.logger(f.l).Debug("Failed to decrypt packet", "error", err, "from", via, "header", h)
-		}
+	out, ok := f.decryptOutsidePacket(hostinfo, hostinfo.ConnectionState, via, packet, rxc)
+	if !ok {
 		return
 	}
 
 	f.handleDecryptedOutsidePacket(hostinfo, via, out, rxc)
+}
+
+func (f *Interface) decryptOutsidePacket(hostinfo *HostInfo, cs *ConnectionState, via ViaSender, packet []byte, rxc *rxContext) ([]byte, bool) {
+	if len(packet) < header.Len+cs.dKey.Overhead() {
+		f.messageMetrics.RxInvalid(1)
+		if f.l.Enabled(context.Background(), slog.LevelDebug) {
+			f.l.Debug("packet too small", "from", via, "length", len(packet))
+		}
+		return nil, false
+	}
+
+	out, err := cs.Decrypt(f.l, rxc.h.MessageCounter, packet, rxc.nb)
+	if err != nil {
+		if f.l.Enabled(context.Background(), slog.LevelDebug) {
+			hostinfo.logger(f.l).Debug("Failed to decrypt packet", "error", err, "from", via, "header", rxc.h)
+		}
+		return nil, false
+	}
+	return out, true
 }
 
 // tryConfirmInitiator handles a non-relay packet for an index not yet in mainHostMap.
@@ -153,6 +169,15 @@ func (f *Interface) tryConfirmInitiator(via ViaSender, packet []byte, rxc *rxCon
 	h := rxc.h
 	hh := f.handshakeManager.queryIndex(h.RemoteIndex)
 	if hh == nil {
+		// Re-check mainHostMap in case a concurrent confirmInitiator/Complete promoted
+		// this index out of hm.indexes after readOutsidePackets's initial lookup.
+		if hi := f.hostMap.QueryIndex(h.RemoteIndex); hi != nil && hi.ConnectionState != nil {
+			out, ok := f.decryptOutsidePacket(hi, hi.ConnectionState, via, packet, rxc)
+			if !ok {
+				return nil, nil, false
+			}
+			return hi, out, true
+		}
 		if !via.IsRelayed {
 			f.maybeSendRecvError(via.UdpAddr, h.RemoteIndex)
 		}
@@ -166,24 +191,16 @@ func (f *Interface) tryConfirmInitiator(via ViaSender, packet []byte, rxc *rxCon
 		return nil, nil, false
 	}
 
-	if len(packet) < header.Len+cs.dKey.Overhead() {
-		f.messageMetrics.RxInvalid(1)
-		if f.l.Enabled(context.Background(), slog.LevelDebug) {
-			f.l.Debug("packet too small", "from", via, "length", len(packet))
-		}
-		return nil, nil, false
-	}
-
-	out, err := cs.Decrypt(f.l, h.MessageCounter, packet, rxc.nb)
-	if err != nil {
-		if f.l.Enabled(context.Background(), slog.LevelDebug) {
-			hh.hostinfo.logger(f.l).Debug("Failed to decrypt packet", "error", err, "from", via, "header", h)
-		}
+	out, ok := f.decryptOutsidePacket(hh.hostinfo, cs, via, packet, rxc)
+	if !ok {
 		return nil, nil, false
 	}
 
 	if h.Type == header.CloseTunnel {
-		if f.handshakeManager.DeleteHostInfo(hh.hostinfo) {
+		hh.Lock()
+		deleted := f.handshakeManager.DeleteHostInfo(hh.hostinfo)
+		hh.Unlock()
+		if deleted {
 			hh.hostinfo.logger(f.l).Info("Close tunnel received on unconfirmed tunnel, abandoning.", "from", via)
 			return nil, nil, false
 		}
