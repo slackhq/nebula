@@ -308,6 +308,9 @@ func TestConfirming(t *testing.T) {
 	})
 
 	t.Run("tryConfirmInitiator handles concurrent promotion without sending RecvError", func(t *testing.T) {
+		if !cert.Curve_Ed25519_MLKEM768_MLDSA65.Known() {
+			t.Skip("Ed25519_MLKEM768_MLDSA65 curve not compiled in this build")
+		}
 		hm, conn := newFragTestManager(t)
 		hm.f.hostMap = hm.mainHostMap
 		hm.f.lightHouse = hm.lightHouse
