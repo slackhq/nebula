@@ -99,6 +99,7 @@ func newFragTestManager(t *testing.T) (*HandshakeManager, *fragRecordingConn) {
 	// A Test sent to a tunnel by a repeat that moves it to a preferred remote looks these up.
 	hm.f.tryPromoteEvery.Store(defaultPromoteEvery)
 	hm.f.reQueryEvery.Store(defaultReQueryEvery)
+	t.Cleanup(hm.stopFragmentTransport)
 	return hm, conn
 }
 
@@ -913,6 +914,41 @@ func TestRepairWanted(t *testing.T) {
 
 	hm.stopped.Store(true)
 	assert.False(t, hm.repairWanted(repairOwner{hostinfo: tunnel}), "nothing once the manager stops")
+}
+
+func TestConfirmWanted(t *testing.T) {
+	hm, _ := newFragTestManager(t)
+	establish := func(hostinfo *HostInfo) {
+		hm.mainHostMap.Lock()
+		hm.mainHostMap.Indexes[hostinfo.localIndexId] = hostinfo
+		hm.mainHostMap.Unlock()
+	}
+
+	unheard := &HostInfo{localIndexId: 1, ConnectionState: &ConnectionState{window: NewBits(ReplayWindow)}}
+	for i := uint64(1); i <= 4; i++ {
+		unheard.ConnectionState.window.Update(nil, i)
+	}
+	heard := &HostInfo{localIndexId: 2, ConnectionState: &ConnectionState{window: NewBits(ReplayWindow)}}
+	for i := uint64(1); i <= 5; i++ {
+		heard.ConnectionState.window.Update(nil, i)
+	}
+	replaced := &HostInfo{localIndexId: 3, ConnectionState: &ConnectionState{window: NewBits(ReplayWindow)}}
+	for i := uint64(1); i <= 4; i++ {
+		replaced.ConnectionState.window.Update(nil, i)
+	}
+	gone := &HostInfo{localIndexId: 4, ConnectionState: &ConnectionState{window: NewBits(ReplayWindow)}}
+
+	establish(unheard)
+	establish(heard)
+	establish(&HostInfo{localIndexId: 3})
+
+	assert.True(t, hm.confirmWanted(unheard, 4), "live tunnel before peer heard")
+	assert.False(t, hm.confirmWanted(heard, 4), "live tunnel after peer heard")
+	assert.False(t, hm.confirmWanted(replaced, 4), "replaced index")
+	assert.False(t, hm.confirmWanted(gone, 4), "closed tunnel")
+
+	hm.stopped.Store(true)
+	assert.False(t, hm.confirmWanted(unheard, 4), "nothing once manager stops")
 }
 
 // A responder's msg2 repair lasts as long as its tunnel when msg2 ends the handshake, and only until msg3 completes it

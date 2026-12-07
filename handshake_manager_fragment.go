@@ -146,14 +146,11 @@ func (hm *HandshakeManager) newOutbound(msg []byte, localIndex uint32, returnPat
 	return o, nil
 }
 
-// sendOutboundTo sends hh's outbound message via send, optionally sending repair fragments immediately.
-func (hm *HandshakeManager) sendOutboundTo(hh *HandshakeHostInfo, send func([]byte) error, immediateRepair bool) error {
+// sendOutboundTo sends hh's outbound message via send.
+func (hm *HandshakeManager) sendOutboundTo(hh *HandshakeHostInfo, send func([]byte) error) error {
 	now, later, err := hh.outbound.packets()
 	if err != nil {
 		return err
-	}
-	if immediateRepair {
-		now, later = append(now, later...), nil
 	}
 	return hm.sendFragmented(now, later, send, hh.repairOwner())
 }
@@ -365,11 +362,13 @@ func (hh *HandshakeHostInfo) dropSlot(a *fragment.Assembly) {
 	}
 }
 
-// fragKey identifies one msg1 being reassembled.
+// fragKey identifies one message's fragments in fragTable. stage separates
+// msg1 (0) from continuation repeats like msg3 (3) sharing the same FragID.
 type fragKey struct {
 	addr   netip.AddrPort
 	relay  uint32
 	fragID uint32
+	stage  uint8
 }
 
 // fragSource groups msg1 reassemblies for the per-source quota: an IPv4 /32, an IPv6 /64, or one relay channel, and
@@ -501,13 +500,46 @@ func (hm *HandshakeManager) reassemble(via ViaSender, packet []byte, h *header.H
 
 	default:
 		// Any later message is for the handshake pending under its index.
-		hh := hm.queryIndex(h.RemoteIndex)
-		if hh == nil {
-			return nil, in, false
+		if hh := hm.queryIndex(h.RemoteIndex); hh != nil {
+			msg, ok = hm.collectFragment(via, hh, h, fh, sym)
+			return msg, inboundInfo{fragmented: true}, ok
 		}
-		msg, ok = hm.collectFragment(via, hh, h, fh, sym)
-		return msg, inboundInfo{fragmented: true}, ok
+		// A completed responder may receive fragments of a repeated msg3 if msg4 was lost.
+		if h.MessageCounter == 3 {
+			hm.answerRepeatContinuation(via, h, fh, sym, len(packet), time.Now())
+		}
+		return nil, in, false
 	}
+}
+
+// answerRepeatContinuation handles a fragment of a repeated msg3 for a responder tunnel
+// that already completed. Like answerRepeat for msg1, fragments are matched against the
+// cached msg3 without reassembling and counted per path; every full attempt's worth of
+// fragments (K + default repair) resends cached msg4 once, so trailing repair from the
+// completing attempt draws nothing and each retry draws one msg4.
+func (hm *HandshakeManager) answerRepeatContinuation(via ViaSender, h *header.H, fh fragment.Header, sym []byte, received int, now time.Time) {
+	hostinfo := hm.mainHostMap.QueryIndex(h.RemoteIndex)
+	if hostinfo == nil || hostinfo.remoteIndexId != fh.FragID {
+		return
+	}
+	if hostinfo.ConnectionState == nil || hostinfo.ConnectionState.heardFromPeer(4) {
+		return
+	}
+	msg3 := hostinfo.HandshakePacket[handshakePacketStage3]
+	if msg3 == nil || hostinfo.HandshakePacket[handshakePacketStage4] == nil || !fragment.Matches(msg3, fh, sym) {
+		return
+	}
+	l, err := fh.Layout()
+	if err != nil {
+		return
+	}
+	key, _ := fragKeyFor(via, fh.FragID)
+	key.stage = 3
+	stride := l.K + fragment.DefaultRepair(l.K)
+	if _, answer := hm.fragTable.Repeat(key, now, received, stride); !answer {
+		return
+	}
+	hm.answerRepeatMsg3(via, hostinfo)
 }
 
 // answerRepeat takes a msg1 fragment of a handshake this node already answered as responder: one matching the msg1
@@ -562,7 +594,7 @@ func (hm *HandshakeManager) collectFragment(via ViaSender, hh *HandshakeHostInfo
 	if cur := hm.queryIndex(hh.hostinfo.localIndexId); cur != hh {
 		return nil, false
 	}
-	if hh.machine == nil || hh.phase() == phaseConfirming {
+	if hh.machine == nil {
 		return nil, false
 	}
 	if !hh.machine.Initiator() && fh.FragID != hh.hostinfo.remoteIndexId {
@@ -642,6 +674,99 @@ func (hm *HandshakeManager) sendFragmented(now, later [][]byte, send func([]byte
 		})
 	}
 	return first
+}
+
+// confirmWanted reports whether a responder's delayed final handshake message (e.g., msg4
+// of ix_hybrid) is still useful: the manager is running, hostinfo is still the current tunnel
+// for its index in mainHostMap, and nothing from the initiator has decrypted on it beyond
+// handshakeMessages.
+func (hm *HandshakeManager) confirmWanted(hostinfo *HostInfo, handshakeMessages uint64) bool {
+	if hm.stopped.Load() {
+		return false
+	}
+	if hm.mainHostMap.QueryIndex(hostinfo.localIndexId) != hostinfo {
+		return false
+	}
+	cs := hostinfo.ConnectionState
+	return cs != nil && !cs.heardFromPeer(handshakeMessages)
+}
+
+// sendFinalResponse sends a responder's final confirmation handshake message (e.g., msg4 of
+// ix_hybrid) immediately, followed by two spaced copies at repair_delay and 3*repair_delay
+// (10ms and 30ms by default). Later copies are skipped if the tunnel is no longer current for
+// its index in mainHostMap, if anything from the initiator has already decrypted on it, or if
+// the manager has stopped. When repair_delay <= 0, all three copies go out at once.
+func (hm *HandshakeManager) sendFinalResponse(via ViaSender, msg []byte, hostinfo *HostInfo, handshakeMessages uint64) {
+	f := hm.f
+	subtype := header.MessageSubType(msg[1])
+	stage := binary.BigEndian.Uint64(msg[8:16])
+
+	logFields := []any{
+		"vpnAddrs", hostinfo.vpnAddrs,
+		"handshake", m{"stage": stage, "style": header.SubTypeName(header.Handshake, subtype)},
+		"cached", false,
+		"initiatorIndex", hostinfo.remoteIndexId,
+		"responderIndex", hostinfo.localIndexId,
+	}
+	if cs := hostinfo.ConnectionState; cs != nil && cs.peerCert != nil {
+		peerCert := cs.peerCert
+		logFields = append(logFields,
+			"certName", peerCert.Certificate.Name(),
+			"certVersion", peerCert.Certificate.Version(),
+			"fingerprint", peerCert.Fingerprint,
+			"issuer", peerCert.Certificate.Issuer(),
+		)
+	}
+
+	send, err := hm.sendTo(via)
+	if err != nil {
+		f.l.Error("Failed to send handshake message", append(logFields, "error", err)...)
+		return
+	}
+	if via.IsRelayed {
+		logFields = append(logFields, "relay", via.relayHI.vpnAddrs[0])
+		hostinfo.relayState.InsertRelayTo(via.relayHI.vpnAddrs[0])
+		via.relayHI.relayState.UpdateRelayForByIdxState(via.relay.LocalIndex, Established)
+	} else {
+		logFields = append(logFields, "from", via)
+	}
+
+	pkts := [][]byte{msg}
+	if hm.shouldFragment(len(msg), false) {
+		now, _, err := fragmentResponse(msg, hostinfo, -1)
+		if err != nil {
+			f.l.Error("Failed to send handshake message", append(logFields, "error", err)...)
+			return
+		}
+		pkts = now
+	}
+
+	hm.countSent(pkts)
+	for _, p := range pkts {
+		if err := send(p); err != nil {
+			f.l.Error("Failed to send handshake message", append(logFields, "error", err)...)
+			return
+		}
+	}
+	f.l.Info("Handshake message sent", logFields...)
+
+	delay := hm.fragConfig().repairDelay
+	if delay <= 0 {
+		hm.sendRepair(pkts, send)
+		hm.sendRepair(pkts, send)
+		return
+	}
+	time.AfterFunc(delay, func() {
+		if !hm.confirmWanted(hostinfo, handshakeMessages) {
+			return
+		}
+		hm.sendRepair(pkts, send)
+		time.AfterFunc(2*delay, func() {
+			if hm.confirmWanted(hostinfo, handshakeMessages) {
+				hm.sendRepair(pkts, send)
+			}
+		})
+	})
 }
 
 // sendRepair sends and counts repair fragments; errors are only logged.
