@@ -241,8 +241,9 @@ func TestHybridAndClassicalNeverMeet(t *testing.T) {
 	classicalControl.Stop()
 }
 
-// TestHybridConfirmationLost loses the responder's confirmation. The initiator keeps resending msg3, and the responder,
-// already done, confirms again rather than leave the initiator to tear the tunnel down.
+// TestHybridConfirmationLost loses the responder's confirmation.
+// The initiator holds its queued data, keeps resending msg3 and TestRequest,
+// and only promotes the tunnel and flushes its queued data after the responder confirms again.
 func TestHybridConfirmationLost(t *testing.T) {
 	t.Parallel()
 	// Three retries make the handshake timeout 400ms, so the wait below outlasts it.
@@ -252,10 +253,13 @@ func TestHybridConfirmationLost(t *testing.T) {
 	defer r.RenderFlow()
 
 	var tally hybridTally
-	var droppedConfirms, confirms int
+	var droppedConfirms, confirms, dataBeforeConfirm int
 	myControl.InjectTunPacket(BuildTunUDPPacket(theirVpn[0].Addr(), 80, myVpn[0].Addr(), 80, []byte("Hi from me")))
 	r.RouteForAllExitFuncOrTimeout(2*time.Second, func(p *udp.Packet, receiver *nebula.Control) router.ExitType {
 		tally.observe(p)
+		if isTunnelData(p, receiver, theirControl) && confirms == 0 {
+			dataBeforeConfirm++
+		}
 		if receiver == myControl && isType(p, header.Test) {
 			if droppedConfirms == 0 {
 				droppedConfirms++
@@ -269,7 +273,11 @@ func TestHybridConfirmationLost(t *testing.T) {
 
 	assert.Equal(t, 1, droppedConfirms)
 	assert.Positive(t, confirms, "the responder confirms again")
+	assert.Zero(t, dataBeforeConfirm, "no queued application data may be flushed before confirmation decrypts")
 	assert.Greater(t, tally.msg3, 4, "msg3 was resent with fresh symbols")
+
+	// Now that confirmation reached myControl, the queued application packet flushes to theirControl.
+	require.True(t, routeUntilTunnelData(t, r, theirControl, 2*time.Second, nil), "queued packet never flushed after confirmation")
 	assertUdpPacket(t, []byte("Hi from me"), theirControl.GetFromTun(true), myVpn[0].Addr(), theirVpn[0].Addr(), 80, 80)
 
 	// Long past the handshake timeout, the tunnel must still be there.
@@ -281,9 +289,10 @@ func TestHybridConfirmationLost(t *testing.T) {
 	theirControl.Stop()
 }
 
-// TestHybridNeverConfirmed loses every msg3. The responder never completes, must not answer the initiator's data with
-// RecvErrors while it is pending, and the initiator closes the tunnel at its handshake timeout, or on the RecvError for
-// a confirming retry that lands after the responder expired.
+// TestHybridNeverConfirmed loses every msg3.
+// The responder never completes and must not answer the initiator's confirming probes with RecvErrors while pending;
+// the initiator never flushes queued application traffic and abandons the unconfirmed handshake cleanly
+// at timeout (or on RecvError after the responder expires).
 func TestHybridNeverConfirmed(t *testing.T) {
 	t.Parallel()
 	mine := hybridConfig()
@@ -293,9 +302,12 @@ func TestHybridNeverConfirmed(t *testing.T) {
 	myControl, theirControl, myVpn, theirVpn, _, _, r := newHybridPair(t, mine, theirs)
 	defer r.RenderFlow()
 
-	var recvErrors, dropped int
+	var recvErrors, dropped, dataSent int
 	myControl.InjectTunPacket(BuildTunUDPPacket(theirVpn[0].Addr(), 80, myVpn[0].Addr(), 80, []byte("Hi from me")))
 	r.RouteForAllExitFuncOrTimeout(2500*time.Millisecond, func(p *udp.Packet, receiver *nebula.Control) router.ExitType {
+		if isTunnelData(p, receiver, theirControl) {
+			dataSent++
+		}
 		if h, fh := handshakeOf(p); fh != nil && h.MessageCounter == 3 {
 			dropped++
 			return router.Drop
@@ -308,10 +320,161 @@ func TestHybridNeverConfirmed(t *testing.T) {
 	})
 
 	assert.Greater(t, dropped, 4, "msg3 is resent")
-	assert.Zero(t, recvErrors, "data for a pending responder is dropped quietly")
+	assert.Zero(t, dataSent, "no queued application traffic may be sent while unconfirmed")
+	assert.Zero(t, recvErrors, "probes for a pending responder are dropped quietly")
 	assert.Nil(t, theirControl.GetHostInfoByVpnAddr(myVpn[0].Addr(), false), "the responder never completes")
-	assert.Nil(t, myControl.GetHostInfoByVpnAddr(theirVpn[0].Addr(), false), "the initiator gave up on the tunnel")
+	assert.Nil(t, myControl.GetHostInfoByVpnAddr(theirVpn[0].Addr(), false), "the initiator never promoted the tunnel")
 	assert.Empty(t, theirControl.ListHostmapIndexes(true), "the pending responder expired")
+
+	myControl.Stop()
+	theirControl.Stop()
+}
+
+// TestHybridHoldsTrafficUntilConfirmed verifies that after sending msg3,
+// the initiator keeps the tunnel out of mainHostMap and holds both initially queued
+// and subsequently arriving application packets until the responder's confirmation packet decrypts.
+func TestHybridHoldsTrafficUntilConfirmed(t *testing.T) {
+	t.Parallel()
+	myControl, theirControl, myVpn, theirVpn, _, _, r := newHybridPair(t, hybridConfig(), hybridConfig())
+	defer r.RenderFlow()
+
+	var heldConfirm *udp.Packet
+	var dataBeforeConfirm int
+	myControl.InjectTunPacket(BuildTunUDPPacket(theirVpn[0].Addr(), 80, myVpn[0].Addr(), 80, []byte("first")))
+
+	// Route until the responder's TestReply arrives, holding it before delivery to myControl.
+	r.RouteForAllExitFuncOrTimeout(3*time.Second, func(p *udp.Packet, receiver *nebula.Control) router.ExitType {
+		if isTunnelData(p, receiver, theirControl) {
+			dataBeforeConfirm++
+		}
+		if receiver == myControl && isType(p, header.Test) {
+			heldConfirm = &udp.Packet{From: p.From, To: p.To, Data: append([]byte(nil), p.Data...)}
+			return router.ExitNow
+		}
+		return router.KeepRouting
+	})
+	require.NotNil(t, heldConfirm, "responder never sent confirmation packet")
+	assert.Zero(t, dataBeforeConfirm, "queued packet must not flush before confirmation")
+	assert.Nil(t, myControl.GetHostInfoByVpnAddr(theirVpn[0].Addr(), false), "unconfirmed tunnel must not be in mainHostMap")
+	assert.NotNil(t, myControl.GetHostInfoByVpnAddr(theirVpn[0].Addr(), true), "confirming handshake stays pending")
+
+	// A second application packet arriving while confirming must also be queued, not transmitted.
+	myControl.InjectTunPacket(BuildTunUDPPacket(theirVpn[0].Addr(), 80, myVpn[0].Addr(), 80, []byte("second")))
+	r.RouteForAllExitFuncOrTimeout(50*time.Millisecond, func(p *udp.Packet, receiver *nebula.Control) router.ExitType {
+		if isTunnelData(p, receiver, theirControl) {
+			dataBeforeConfirm++
+		}
+		if receiver == myControl && isType(p, header.Test) {
+			return router.Drop
+		}
+		return router.KeepRouting
+	})
+	assert.Zero(t, dataBeforeConfirm, "subsequent outbound traffic must also wait for confirmation")
+
+	// Deliver the held confirmation packet: the tunnel promotes and both queued packets flush.
+	myControl.InjectUDPPacket(heldConfirm)
+	got := 0
+	r.RouteForAllExitFuncOrTimeout(3*time.Second, func(p *udp.Packet, receiver *nebula.Control) router.ExitType {
+		if isTunnelData(p, receiver, theirControl) {
+			got++
+			if got == 2 {
+				return router.RouteAndExit
+			}
+		}
+		return router.KeepRouting
+	})
+	require.Equal(t, 2, got, "both queued packets should flush after confirmation")
+	assertUdpPacket(t, []byte("first"), theirControl.GetFromTun(true), myVpn[0].Addr(), theirVpn[0].Addr(), 80, 80)
+	assertUdpPacket(t, []byte("second"), theirControl.GetFromTun(true), myVpn[0].Addr(), theirVpn[0].Addr(), 80, 80)
+	assert.NotNil(t, myControl.GetHostInfoByVpnAddr(theirVpn[0].Addr(), false), "tunnel promoted to mainHostMap")
+	assert.Empty(t, myControl.ListHostmapIndexes(true), "no pending index left behind")
+
+	myControl.Stop()
+	theirControl.Stop()
+}
+
+// TestHybridConfirmOnResponderData verifies that if the responder's TestReply is dropped,
+// a real encrypted application data packet from the responder also confirms and promotes the initiator's tunnel and flushes its queued traffic.
+func TestHybridConfirmOnResponderData(t *testing.T) {
+	t.Parallel()
+	myControl, theirControl, myVpn, theirVpn, _, _, r := newHybridPair(t, hybridConfig(), hybridConfig())
+	defer r.RenderFlow()
+
+	var droppedConfirm, dataBeforeConfirm int
+	myControl.InjectTunPacket(BuildTunUDPPacket(theirVpn[0].Addr(), 80, myVpn[0].Addr(), 80, []byte("from initiator")))
+
+	// Drop the responder's TestReply so myControl stays unconfirmed while theirControl is live.
+	r.RouteForAllExitFuncOrTimeout(3*time.Second, func(p *udp.Packet, receiver *nebula.Control) router.ExitType {
+		if isTunnelData(p, receiver, theirControl) {
+			dataBeforeConfirm++
+		}
+		if receiver == myControl && isType(p, header.Test) {
+			droppedConfirm++
+			return router.ExitNow
+		}
+		return router.KeepRouting
+	})
+	require.Equal(t, 1, droppedConfirm)
+	assert.Zero(t, dataBeforeConfirm)
+	assert.Nil(t, myControl.GetHostInfoByVpnAddr(theirVpn[0].Addr(), false))
+
+	// Responder sends real application data; drop any further Test packets to ensure data itself confirms.
+	theirControl.InjectTunPacket(BuildTunUDPPacket(myVpn[0].Addr(), 80, theirVpn[0].Addr(), 80, []byte("from responder")))
+	var gotFromResp, gotFromInit bool
+	r.RouteForAllExitFuncOrTimeout(3*time.Second, func(p *udp.Packet, receiver *nebula.Control) router.ExitType {
+		if isType(p, header.Test) {
+			return router.Drop
+		}
+		if isTunnelData(p, receiver, myControl) {
+			gotFromResp = true
+		}
+		if isTunnelData(p, receiver, theirControl) {
+			gotFromInit = true
+		}
+		if gotFromResp && gotFromInit {
+			return router.RouteAndExit
+		}
+		return router.KeepRouting
+	})
+	require.True(t, gotFromResp, "responder data never reached initiator")
+	require.True(t, gotFromInit, "initiator queued data never flushed after responder data confirmed tunnel")
+	assertUdpPacket(t, []byte("from responder"), myControl.GetFromTun(true), theirVpn[0].Addr(), myVpn[0].Addr(), 80, 80)
+	assertUdpPacket(t, []byte("from initiator"), theirControl.GetFromTun(true), myVpn[0].Addr(), theirVpn[0].Addr(), 80, 80)
+	assert.Empty(t, myControl.ListHostmapIndexes(true))
+
+	myControl.Stop()
+	theirControl.Stop()
+}
+
+// TestHybridMsg3DroppedRecovery drops the entire first msg3 attempt and verifies that the initiator holds queued traffic,
+// retries msg3, receives the responder's confirmation, and then flushes its queued packet.
+func TestHybridMsg3DroppedRecovery(t *testing.T) {
+	t.Parallel()
+	myControl, theirControl, myVpn, theirVpn, _, _, r := newHybridPair(t, hybridConfig(), hybridConfig())
+	defer r.RenderFlow()
+
+	var droppedMsg3, confirmed, dataBeforeConfirm int
+	myControl.InjectTunPacket(BuildTunUDPPacket(theirVpn[0].Addr(), 80, myVpn[0].Addr(), 80, []byte("after msg3 retry")))
+	require.True(t, routeUntilTunnelData(t, r, theirControl, 5*time.Second, func(p *udp.Packet, receiver *nebula.Control) router.ExitType {
+		if isTunnelData(p, receiver, theirControl) && confirmed == 0 {
+			dataBeforeConfirm++
+		}
+		if h, fh := handshakeOf(p); fh != nil && h.MessageCounter == 3 && fh.Index < 4 {
+			// Drop the entire first msg3 burst (data + repair symbols 0..3).
+			droppedMsg3++
+			return router.Drop
+		}
+		if receiver == myControl && isType(p, header.Test) {
+			confirmed++
+		}
+		return router.KeepRouting
+	}), "tunnel never recovered from dropped msg3")
+
+	assert.Positive(t, droppedMsg3, "first msg3 burst was dropped")
+	assert.Positive(t, confirmed, "responder confirmed after retried msg3")
+	assert.Zero(t, dataBeforeConfirm, "no queued data flushed before confirmation")
+	assertUdpPacket(t, []byte("after msg3 retry"), theirControl.GetFromTun(true), myVpn[0].Addr(), theirVpn[0].Addr(), 80, 80)
+	assertTunnel(t, myVpn[0].Addr(), theirVpn[0].Addr(), myControl, theirControl, r)
 
 	myControl.Stop()
 	theirControl.Stop()

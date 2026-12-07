@@ -3,6 +3,7 @@
 package nebula
 
 import (
+	"crypto/mlkem"
 	"encoding/binary"
 	"net/netip"
 	"testing"
@@ -466,4 +467,161 @@ func TestHybridRepeatFragments(t *testing.T) {
 	assert.LessOrEqual(t, answers, 2)
 	assert.Zero(t, hm.fragTable.Len())
 	assert.Zero(t, pendingIndexes(hm), "a repeat after completion starts nothing")
+}
+
+// TestHybridForgedMsg2 simulates an active attacker who broke X25519 DH
+// (holds the responder's certificate and X25519 private key, but lacks its static ML-KEM private key) and forges msg2.
+// The initiator sends msg3, holds queued application packets, never replaces or poisons an existing healthy tunnel,
+// rejects forged confirmation packets, and times out cleanly.
+func TestHybridForgedMsg2(t *testing.T) {
+	ca, _, caKey, _ := cert_test.NewTestCaCert(cert.Version2, cert.Curve_Ed25519_MLKEM768_MLDSA65, time.Time{}, time.Time{}, nil, nil, nil)
+	mkPeer := func(name, network string) (*CertState, cert.Certificate, []byte) {
+		c, _, keyPEM, _ := cert_test.NewTestCert(cert.Version2, cert.Curve_Ed25519_MLKEM768_MLDSA65, ca, caKey, name, time.Time{}, time.Time{}, []netip.Prefix{netip.MustParsePrefix(network)}, nil, nil)
+		key, _, curve, err := cert.UnmarshalPrivateKeyFromPEM(keyPEM)
+		require.NoError(t, err)
+		cs, err := newCertState(cert.Version2, nil, c, false, curve, key, "aes")
+		require.NoError(t, err)
+		return cs, c, key
+	}
+
+	_, respCert, respPriv := mkPeer("responder", "10.0.0.1/24")
+	initCS, _, _ := mkPeer("initiator", "10.0.0.2/24")
+
+	// Attacker has responder's cert and X25519 private key, but a random ML-KEM key.
+	fakeDK, err := mlkem.GenerateKey768()
+	require.NoError(t, err)
+	scalar, _, err := cert.SplitHybridPrivateKey(cert.Curve_Ed25519_MLKEM768_MLDSA65, respPriv)
+	require.NoError(t, err)
+	forgedPriv := append(fakeDK.Bytes(), scalar...)
+	ncs, err := newCipherSuite(cert.Curve_Ed25519_MLKEM768_MLDSA65, false, "aes", false)
+	require.NoError(t, err)
+	respHSBytes, err := respCert.MarshalForHandshakes()
+	require.NoError(t, err)
+	attackerCred, err := handshake.NewCredential(respCert, respHSBytes, forgedPriv, ncs)
+	require.NoError(t, err)
+
+	pool := cert.NewCAPool()
+	require.NoError(t, pool.AddCA(ca))
+	verifier := func(c cert.Certificate) (*cert.CachedCertificate, error) {
+		return pool.VerifyCertificate(time.Now(), c)
+	}
+
+	respAddr := netip.MustParseAddr("10.0.0.1")
+	via := ViaSender{UdpAddr: netip.MustParseAddrPort("192.0.2.1:4242")}
+
+	forgedMsg2For := func(t *testing.T, msg1 []byte) ([]byte, *handshake.Machine) {
+		t.Helper()
+		attackerM, err := handshake.NewMachine(
+			cert.Version2, func(cert.Version) *handshake.Credential { return attackerCred }, verifier,
+			func() (uint32, error) { return 4242, nil }, false, header.HandshakeIXHybrid,
+		)
+		require.NoError(t, err)
+		msg2, res, err := attackerM.ProcessPacket(nil, msg1)
+		require.NoError(t, err)
+		require.Nil(t, res)
+		return msg2, attackerM
+	}
+
+	t.Run("initial handshake holds queued packets and times out cleanly", func(t *testing.T) {
+		hm, conn := newHybridTestManager(t, ca, initCS)
+		hm.frag.Store(&fragmentConfig{mode: fragmentNever})
+
+		flushed := 0
+		hm.StartHandshake(respAddr, func(hh *HandshakeHostInfo) {
+			hh.packetStore = append(hh.packetStore, &cachedPacket{
+				messageType: header.Message,
+				packet:      []byte("secret app payload"),
+				callback: func(_ header.MessageType, _ header.MessageSubType, _ *HostInfo, _, _, _ []byte) {
+					flushed++
+				},
+			})
+		})
+		hh := hm.queryVpnIp(respAddr)
+		require.NotNil(t, hh)
+		require.True(t, hm.buildInitialPacket(hh))
+
+		msg2, attackerM := forgedMsg2For(t, hh.outbound.msg)
+		hm.continueAsInitiator(via, hh, msg2, false)
+
+		// Initiator sent msg3 and entered phaseConfirming, but did NOT promote, flush, or schedule a duplicate timer.
+		assert.Equal(t, phaseConfirming, hh.phase())
+		assert.Equal(t, 1, testCountTimerWheelEntries(hm.OutboundHandshakeTimer), "must reuse existing retry timer, not add a second one")
+		assert.Zero(t, flushed, "queued packets must not flush on forged msg2")
+		assert.Nil(t, hm.mainHostMap.QueryVpnAddr(respAddr), "unconfirmed tunnel must not enter mainHostMap")
+		assert.Same(t, hh, hm.queryVpnIp(respAddr))
+		assert.Same(t, hh, hm.queryIndex(hh.hostinfo.localIndexId))
+
+		sent := conn.take()
+		require.Len(t, sent, 1, "only msg3 was sent")
+		// Attacker cannot decrypt msg3 without the responder's ML-KEM private key.
+		_, res, err := attackerM.ProcessPacket(nil, sent[0])
+		require.Error(t, err)
+		require.Nil(t, res)
+
+		// Forged encrypted TestReply from attacker fails to decrypt and does not promote.
+		fakeConfirm := header.Encode(make([]byte, header.Len+16), header.Version, header.Test, header.TestReply, hh.hostinfo.localIndexId, 4)
+		rxc := &rxContext{
+			h:            &header.H{},
+			nb:           make([]byte, 12),
+			hostmapCache: map[uint32]*HostInfo{},
+		}
+		hm.f.readOutsidePackets(via, fakeConfirm, rxc)
+		assert.Zero(t, flushed, "forged confirmation must not flush packets")
+		assert.Nil(t, hm.mainHostMap.QueryVpnAddr(respAddr), "forged confirmation must not promote tunnel")
+
+		// Timeout cleans up cleanly with zero packets flushed.
+		hh.counter = hm.config.retries
+		hm.handleOutbound(outboundRetry{vpnAddr: respAddr, attempt: hh.attempt}, false)
+		assert.Zero(t, flushed)
+		assert.Nil(t, hm.queryVpnIp(respAddr))
+		assert.Nil(t, hm.queryIndex(hh.hostinfo.localIndexId))
+		assert.Nil(t, hm.mainHostMap.QueryVpnAddr(respAddr))
+	})
+
+	t.Run("rekey with forged msg2 preserves existing healthy tunnel and timestamp", func(t *testing.T) {
+		hm, _ := newHybridTestManager(t, ca, initCS)
+		hm.frag.Store(&fragmentConfig{mode: fragmentNever})
+		require.True(t, hm.ecmpGateways.isUp(respAddr))
+
+		const origTimestamp uint64 = 12345
+		existing := &HostInfo{
+			vpnAddrs:          []netip.Addr{respAddr},
+			localIndexId:      555,
+			remoteIndexId:     666,
+			lastHandshakeTime: origTimestamp,
+			remotes:           hm.lightHouse.QueryCache([]netip.Addr{respAddr}),
+			ConnectionState:   &ConnectionState{window: NewBits(ReplayWindow)},
+		}
+		hm.mainHostMap.Lock()
+		hm.mainHostMap.unlockedAddHostInfo(existing, hm.f)
+		hm.mainHostMap.Unlock()
+
+		// Trigger rekey; attacker answers with forged msg2 carrying a newer timestamp.
+		hm.StartHandshake(respAddr, nil)
+		hh := hm.queryVpnIp(respAddr)
+		require.NotNil(t, hh)
+		require.True(t, hm.buildInitialPacket(hh))
+
+		msg2, _ := forgedMsg2For(t, hh.outbound.msg)
+		hm.continueAsInitiator(via, hh, msg2, false)
+
+		assert.Equal(t, phaseConfirming, hh.phase())
+		assert.Greater(t, hh.hostinfo.lastHandshakeTime, origTimestamp, "forged msg2 carried a newer timestamp")
+		assert.Same(t, existing, hm.mainHostMap.QueryVpnAddr(respAddr), "existing healthy tunnel must remain primary")
+		assert.Equal(t, origTimestamp, hm.mainHostMap.QueryVpnAddr(respAddr).lastHandshakeTime, "existing tunnel timestamp must not be poisoned")
+		assert.Nil(t, hm.mainHostMap.QueryIndex(hh.hostinfo.localIndexId), "unconfirmed tunnel must not be in mainHostMap")
+
+		// Outbound traffic continues using the existing healthy tunnel.
+		hi, ready := hm.GetOrHandshake(respAddr, nil)
+		assert.True(t, ready)
+		assert.Same(t, existing, hi)
+
+		// Timeout removes only the unconfirmed rekey attempt; existing tunnel and ECMP state stay intact.
+		hh.counter = hm.config.retries
+		hm.handleOutbound(outboundRetry{vpnAddr: respAddr, attempt: hh.attempt}, false)
+		assert.Nil(t, hm.queryVpnIp(respAddr))
+		assert.Nil(t, hm.queryIndex(hh.hostinfo.localIndexId))
+		assert.Same(t, existing, hm.mainHostMap.QueryVpnAddr(respAddr))
+		assert.True(t, hm.ecmpGateways.isUp(respAddr))
+	})
 }

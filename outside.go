@@ -98,13 +98,16 @@ func (f *Interface) readOutsidePackets(via ViaSender, packet []byte, rxc *rxCont
 		hostinfo = f.hostMap.QueryIndexCached(h.RemoteIndex, rxc.hostmapCache)
 	}
 
-	// At this point we should have a valid existing tunnel, verify and send
-	// recvError if necessary
+	// At this point we should have a valid existing tunnel; otherwise check for a pending or confirming handshake, or send RecvError if unknown.
 	if hostinfo == nil || hostinfo.ConnectionState == nil {
-		// An index a handshake is pending under is one we gave out, and the peer may finish its side and send
-		// before we finish ours. A RecvError would tear its new tunnel down.
-		if !via.IsRelayed && f.handshakeManager.queryIndex(h.RemoteIndex) == nil {
-			f.maybeSendRecvError(via.UdpAddr, h.RemoteIndex)
+		if isMessageRelay {
+			if !via.IsRelayed && f.handshakeManager.queryIndex(h.RemoteIndex) == nil {
+				f.maybeSendRecvError(via.UdpAddr, h.RemoteIndex)
+			}
+			return
+		}
+		if hi, out, ok := f.tryConfirmInitiator(via, packet, rxc); ok {
+			f.handleDecryptedOutsidePacket(hi, via, out, rxc)
 		}
 		return
 	}
@@ -139,6 +142,66 @@ func (f *Interface) readOutsidePackets(via ViaSender, packet []byte, rxc *rxCont
 		return
 	}
 
+	f.handleDecryptedOutsidePacket(hostinfo, via, out, rxc)
+}
+
+// tryConfirmInitiator handles a non-relay packet for an index not yet in mainHostMap.
+// If it belongs to a confirming initiator and decrypts under the new session keys,
+// it promotes the tunnel (or abandons it on CloseTunnel) and returns the live HostInfo and payload.
+// Pending handshakes without keys are dropped quietly; unknown indexes get a RecvError.
+func (f *Interface) tryConfirmInitiator(via ViaSender, packet []byte, rxc *rxContext) (*HostInfo, []byte, bool) {
+	h := rxc.h
+	hh := f.handshakeManager.queryIndex(h.RemoteIndex)
+	if hh == nil {
+		if !via.IsRelayed {
+			f.maybeSendRecvError(via.UdpAddr, h.RemoteIndex)
+		}
+		return nil, nil, false
+	}
+
+	cs := hh.confirmingCS.Load()
+	if cs == nil {
+		// Pending handshake without transport keys yet (e.g. the peer finished first and sent early).
+		// Drop quietly; a RecvError would tear down the peer's new tunnel or abort its confirming handshake.
+		return nil, nil, false
+	}
+
+	if len(packet) < header.Len+cs.dKey.Overhead() {
+		f.messageMetrics.RxInvalid(1)
+		if f.l.Enabled(context.Background(), slog.LevelDebug) {
+			f.l.Debug("packet too small", "from", via, "length", len(packet))
+		}
+		return nil, nil, false
+	}
+
+	out, err := cs.Decrypt(f.l, h.MessageCounter, packet, rxc.nb)
+	if err != nil {
+		if f.l.Enabled(context.Background(), slog.LevelDebug) {
+			hh.hostinfo.logger(f.l).Debug("Failed to decrypt packet", "error", err, "from", via, "header", h)
+		}
+		return nil, nil, false
+	}
+
+	if h.Type == header.CloseTunnel {
+		if f.handshakeManager.DeleteHostInfo(hh.hostinfo) {
+			hh.hostinfo.logger(f.l).Info("Close tunnel received on unconfirmed tunnel, abandoning.", "from", via)
+			return nil, nil, false
+		}
+		if f.hostMap.QueryIndex(hh.hostinfo.localIndexId) == hh.hostinfo {
+			return hh.hostinfo, out, true
+		}
+		return nil, nil, false
+	}
+
+	if !f.handshakeManager.confirmInitiator(hh, via) {
+		return nil, nil, false
+	}
+	return hh.hostinfo, out, true
+}
+
+func (f *Interface) handleDecryptedOutsidePacket(hostinfo *HostInfo, via ViaSender, out []byte, rxc *rxContext) {
+	h := rxc.h
+
 	// Roam before we respond
 	f.handleHostRoaming(hostinfo, via)
 	f.connectionManager.In(hostinfo)
@@ -160,9 +223,7 @@ func (f *Interface) readOutsidePackets(via ViaSender, packet []byte, rxc *rxCont
 	case header.Test:
 		switch h.Subtype {
 		case header.TestReply:
-			// Useful for the Roaming and connectionManager side-effects above. It also ends a handshake that is
-			// confirming on this tunnel.
-			f.handshakeManager.testReplyReceived(hostinfo)
+			// No payload handling needed; roaming, connectionManager, and initiator confirmation already ran above.
 		case header.TestRequest:
 			if header.MaxOverhead+len(out) > len(rxc.scratch) {
 				// A reply that cannot fit in scratch is dropped no matter the log level.
@@ -544,7 +605,9 @@ func (f *Interface) handleRecvError(addr netip.AddrPort, h *header.H) {
 
 	hostinfo := f.hostMap.QueryReverseIndex(h.RemoteIndex)
 	if hostinfo == nil {
-		f.l.Debug("Did not find remote index in main hostmap", "remoteIndex", h.RemoteIndex)
+		if !f.handshakeManager.handleConfirmingRecvError(h.RemoteIndex, addr) {
+			f.l.Debug("Did not find remote index in main hostmap", "remoteIndex", h.RemoteIndex)
+		}
 		return
 	}
 

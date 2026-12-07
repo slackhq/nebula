@@ -44,9 +44,10 @@ var subtypeInfos = map[header.MessageSubType]subtypeInfo{
 	// the responder's ekem, which already completed the ephemeral KEM exchange,
 	// so it carries only the DH key. The static key is the hybrid certificate's
 	// public key, so it travels in s and the certificate leaves it out, as for
-	// any curve; the certificate may lay its halves out in another order. The
-	// responder authenticates the initiator when msg3 decrypts, and the
-	// initiator the responder when the first packet under the new keys does.
+	// any curve; the certificate may lay its halves out in another order.
+	// The responder authenticates the initiator when msg3 decrypts;
+	// the initiator authenticates the responder when the first transport packet under the new keys decrypts,
+	// holding tunnel promotion and queued traffic until then.
 	header.HandshakeIXHybrid: {
 		pattern: noise.HandshakeHybridIX,
 		withKEM: true,

@@ -117,82 +117,90 @@ func completedHybridInitiator(t *testing.T) *handshake.Machine {
 	return initM
 }
 
-// An initiator whose own message finished the handshake has its tunnel but is not done: it is kept under its index
-// until the peer is heard on the tunnel, and its tunnel is closed if the peer never is.
+// An initiator whose own message finished the handshake (e.g., msg3 of ix_hybrid) stays out of mainHostMap
+// and holds its queued packets until a valid encrypted packet from the responder confirms it.
+// If the peer never confirms, it times out cleanly without touching any existing tunnel in mainHostMap.
 func TestConfirming(t *testing.T) {
 	target := netip.MustParseAddr("10.0.0.2")
+	via := ViaSender{UdpAddr: netip.MustParseAddrPort("192.0.2.1:4242")}
 	confirming := func(t *testing.T) (*HandshakeManager, *HandshakeHostInfo, *[][]byte, outboundRetry) {
 		hm, _ := newFragTestManager(t)
 		hm.f.hostMap = hm.mainHostMap
 		hm.f.lightHouse = hm.lightHouse
 		hh, sent := outboundTestHandshake(t, hm, target)
 		hh.machine = completedHybridInitiator(t)
-		hh.hostinfo.ConnectionState = &ConnectionState{window: NewBits(ReplayWindow)}
-		hm.mainHostMap.unlockedAddHostInfo(hh.hostinfo, hm.f)
-		return hm, hh, sent, outboundRetry{vpnAddr: target, attempt: 1, confirmingIndex: 99}
+		cs := &ConnectionState{window: NewBits(ReplayWindow)}
+		hh.hostinfo.ConnectionState = cs
+		hh.hostinfo.remoteIndexId = 7
+		hh.hostinfo.SetRemote(via.UdpAddr)
+		hh.confirmingCS.Store(cs)
+		hm.vpnIps[target] = hh
+		return hm, hh, sent, outboundRetry{vpnAddr: target, attempt: 1}
 	}
 
-	t.Run("it is found by its index, not by the peer's address", func(t *testing.T) {
+	t.Run("it stays in vpnIps and indexes and out of mainHostMap until confirmed", func(t *testing.T) {
 		hm, hh, _, retry := confirming(t)
 		assert.Same(t, hh, hm.handshakeForRetry(retry, false))
-		assert.Nil(t, hm.handshakeForRetry(outboundRetry{vpnAddr: target, attempt: 1}, false))
+		assert.Same(t, hh, hm.queryVpnIp(target))
+		assert.Same(t, hh, hm.queryIndex(99))
+		assert.Nil(t, hm.mainHostMap.QueryIndex(99), "not published to mainHostMap yet")
+		assert.Nil(t, hm.mainHostMap.QueryVpnAddr(target), "not usable for outbound traffic yet")
 
-		// The next handshake with the peer is another attempt, which this one's retries leave alone.
-		next := &HandshakeHostInfo{attempt: 2, hostinfo: &HostInfo{vpnAddrs: []netip.Addr{target}}}
-		hm.vpnIps[target] = next
-		assert.Same(t, hh, hm.handshakeForRetry(retry, false))
-		assert.Same(t, next, hm.handshakeForRetry(outboundRetry{vpnAddr: target}, true), "and a lighthouse trigger is for that one")
+		// Lighthouse triggers are ignored while confirming on a bound return path.
+		hm.handleOutbound(outboundRetry{vpnAddr: target}, true)
+		assert.Equal(t, int64(1), hh.counter)
 	})
 
-	t.Run("a retry finds the peer was heard", func(t *testing.T) {
-		hm, hh, sent, retry := confirming(t)
-		hh.hostinfo.ConnectionState.window.Update(nil, uint64(hh.machine.MessageIndex())+1)
+	t.Run("confirmInitiator promotes the tunnel and flushes queued packets once", func(t *testing.T) {
+		hm, hh, _, retry := confirming(t)
+		var flushed [][]byte
+		hh.packetStore = []*cachedPacket{
+			{
+				messageType: header.Message,
+				packet:      []byte("pkt1"),
+				callback: func(_ header.MessageType, _ header.MessageSubType, hi *HostInfo, p, _, _ []byte) {
+					assert.Same(t, hh.hostinfo, hi)
+					flushed = append(flushed, p)
+				},
+			},
+		}
+
+		assert.True(t, hm.confirmInitiator(hh, via))
+		assert.Nil(t, hm.queryVpnIp(target), "removed from pending vpnIps")
+		assert.Nil(t, hm.queryIndex(99), "removed from pending indexes")
+		assert.Same(t, hh.hostinfo, hm.mainHostMap.QueryIndex(99), "promoted to mainHostMap")
+		assert.Same(t, hh.hostinfo, hm.mainHostMap.QueryVpnAddr(target))
+		assert.Equal(t, [][]byte{[]byte("pkt1")}, flushed, "queued packets flushed on confirmation")
+
+		// A concurrent confirmation call is a safe no-op returning true (tunnel is live) and does not re-flush.
+		assert.True(t, hm.confirmInitiator(hh, via))
+		assert.Len(t, flushed, 1)
+
+		// A previously scheduled retry tick is now a no-op.
 		hm.handleOutbound(retry, false)
-		assert.Nil(t, hm.queryIndex(99), "the handshake is over")
-		assert.Same(t, hh.hostinfo, hm.mainHostMap.QueryIndex(99), "and its tunnel stays")
-		assert.Empty(t, *sent)
 		assert.Zero(t, testCountTimerWheelEntries(hm.OutboundHandshakeTimer))
 	})
 
-	t.Run("a TestReply ends it at once", func(t *testing.T) {
-		hm, hh, _, _ := confirming(t)
-		hm.testReplyReceived(hh.hostinfo)
-		assert.Same(t, hh, hm.queryIndex(99), "nothing has decrypted yet")
-
-		hh.hostinfo.ConnectionState.window.Update(nil, uint64(hh.machine.MessageIndex())+1)
-		hm.testReplyReceived(&HostInfo{localIndexId: 99})
-		assert.Same(t, hh, hm.queryIndex(99), "another tunnel's reply is not this one's")
-		hm.testReplyReceived(hh.hostinfo)
-		assert.Nil(t, hm.queryIndex(99))
-	})
-
-	t.Run("a tunnel closed meanwhile ends it", func(t *testing.T) {
-		hm, hh, sent, retry := confirming(t)
-		hm.f.closeTunnel(hh.hostinfo)
-		hm.handleOutbound(retry, false)
-		assert.Nil(t, hm.queryIndex(99))
-		assert.Empty(t, *sent)
-	})
-
-	t.Run("out of tries, its tunnel is closed", func(t *testing.T) {
+	t.Run("out of tries without an existing tunnel cleans up and marks ECMP down", func(t *testing.T) {
 		hm, hh, sent, retry := confirming(t)
 		require.True(t, hm.ecmpGateways.isUp(target))
 		before := hm.metricTimedOut.Count()
 		hh.counter = hm.config.retries
 		hm.handleOutbound(retry, false)
+		assert.Nil(t, hm.queryVpnIp(target))
 		assert.Nil(t, hm.queryIndex(99))
-		assert.Nil(t, hm.mainHostMap.QueryIndex(99), "the tunnel is closed")
+		assert.Nil(t, hm.mainHostMap.QueryIndex(99))
 		assert.False(t, hm.ecmpGateways.isUp(target), "ECMP gateway marked down when no active tunnel remains")
 		assert.Equal(t, int64(1), hm.metricTimedOut.Count()-before)
 		assert.Empty(t, *sent)
+		assert.False(t, hm.confirmInitiator(hh, via), "timed-out handshake cannot be promoted")
 	})
 
-	t.Run("out of tries after a newer tunnel is installed does not mark ECMP gateway down", func(t *testing.T) {
+	t.Run("out of tries preserves an existing healthy tunnel and ECMP gateway state", func(t *testing.T) {
 		hm, hh, sent, retry := confirming(t)
 		require.True(t, hm.ecmpGateways.isUp(target))
 
-		// A newer handshake installs a replacement tunnel for target while hh is still confirming.
-		newer := &HostInfo{
+		existing := &HostInfo{
 			vpnAddrs:        []netip.Addr{target},
 			localIndexId:    100,
 			remoteIndexId:   200,
@@ -200,23 +208,76 @@ func TestConfirming(t *testing.T) {
 			ConnectionState: &ConnectionState{window: NewBits(ReplayWindow)},
 		}
 		hm.mainHostMap.Lock()
-		hm.mainHostMap.unlockedAddHostInfo(newer, hm.f)
+		hm.mainHostMap.unlockedAddHostInfo(existing, hm.f)
 		hm.mainHostMap.Unlock()
 
 		hh.counter = hm.config.retries
 		hm.handleOutbound(retry, false)
 
+		assert.Nil(t, hm.queryVpnIp(target))
 		assert.Nil(t, hm.queryIndex(99))
-		assert.Nil(t, hm.mainHostMap.QueryIndex(99), "stale confirming tunnel is closed")
-		assert.Same(t, newer, hm.mainHostMap.QueryVpnAddr(target), "newer tunnel remains active")
-		assert.True(t, hm.ecmpGateways.isUp(target), "ECMP gateway stays up while newer tunnel is active")
+		assert.Nil(t, hm.mainHostMap.QueryIndex(99))
+		assert.Same(t, existing, hm.mainHostMap.QueryVpnAddr(target), "existing healthy tunnel remains active")
+		assert.True(t, hm.ecmpGateways.isUp(target), "ECMP gateway stays up while existing tunnel is active")
 		assert.Empty(t, *sent)
+	})
+
+	t.Run("handleConfirmingRecvError cleans up confirming handshake without touching existing tunnel", func(t *testing.T) {
+		hm, hh, _, _ := confirming(t)
+		existing := &HostInfo{
+			vpnAddrs:        []netip.Addr{target},
+			localIndexId:    100,
+			remoteIndexId:   200,
+			remotes:         hm.lightHouse.QueryCache([]netip.Addr{target}),
+			ConnectionState: &ConnectionState{window: NewBits(ReplayWindow)},
+		}
+		hm.mainHostMap.Lock()
+		hm.mainHostMap.unlockedAddHostInfo(existing, hm.f)
+		hm.mainHostMap.Unlock()
+
+		// Spoofed source address is ignored.
+		spoofed := netip.MustParseAddrPort("198.51.100.9:4242")
+		assert.True(t, hm.handleConfirmingRecvError(7, spoofed))
+		assert.Same(t, hh, hm.queryIndex(99), "spoofed RecvError must not delete confirming handshake")
+
+		// Real source address cleans up only the confirming handshake.
+		assert.True(t, hm.handleConfirmingRecvError(7, via.UdpAddr))
+		assert.Nil(t, hm.queryIndex(99))
+		assert.Nil(t, hm.queryVpnIp(target))
+		assert.Same(t, existing, hm.mainHostMap.QueryVpnAddr(target), "existing tunnel untouched")
+	})
+
+	t.Run("DeleteHostInfo prevents concurrent promotion and reports false once promoted", func(t *testing.T) {
+		// Case 1: still unconfirmed -> deleted from hm, subsequent confirmInitiator is a no-op, existing tunnel untouched.
+		hm, hh, _, _ := confirming(t)
+		existing := &HostInfo{
+			vpnAddrs:        []netip.Addr{target},
+			localIndexId:    100,
+			remoteIndexId:   200,
+			remotes:         hm.lightHouse.QueryCache([]netip.Addr{target}),
+			ConnectionState: &ConnectionState{window: NewBits(ReplayWindow)},
+		}
+		hm.mainHostMap.Lock()
+		hm.mainHostMap.unlockedAddHostInfo(existing, hm.f)
+		hm.mainHostMap.Unlock()
+
+		assert.True(t, hm.DeleteHostInfo(hh.hostinfo))
+		assert.Nil(t, hm.queryIndex(99))
+		assert.Nil(t, hm.queryVpnIp(target))
+		assert.False(t, hm.confirmInitiator(hh, via), "deleted handshake cannot be promoted")
+		assert.Same(t, existing, hm.mainHostMap.QueryVpnAddr(target), "existing tunnel untouched")
+
+		// Case 2: already promoted concurrently -> returns false so caller can close live tunnel.
+		hm2, hh2, _, _ := confirming(t)
+		require.True(t, hm2.confirmInitiator(hh2, via))
+		require.Same(t, hh2.hostinfo, hm2.mainHostMap.QueryIndex(99))
+		assert.False(t, hm2.DeleteHostInfo(hh2.hostinfo))
+		assert.Same(t, hh2.hostinfo, hm2.mainHostMap.QueryIndex(99), "live tunnel teardown stays with caller")
 	})
 
 	t.Run("it reads no more handshake messages", func(t *testing.T) {
 		hm, hh, _, _ := confirming(t)
-		// Its Machine is not waiting for the peer; here because it never started, in life because it is complete.
-		hm.continueAsInitiator(ViaSender{UdpAddr: netip.MustParseAddrPort("192.0.2.1:4242")}, hh, make([]byte, header.Len+50), false)
+		hm.continueAsInitiator(via, hh, make([]byte, header.Len+50), false)
 		assert.Same(t, hh, hm.queryIndex(99), "a late copy of msg2 does not disturb it")
 	})
 }
