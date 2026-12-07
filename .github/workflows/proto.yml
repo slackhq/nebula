@@ -1,16 +1,5 @@
 name: Protobuf
 on:
-  push:
-    branches:
-      - master
-    paths:
-      - '.github/workflows/proto.yml'
-      - 'Makefile'
-      - 'cert/Makefile'
-      - 'go.mod'
-      - 'go.sum'
-      - '**.proto'
-      - '**.pb.go'
   pull_request:
     paths:
       - '.github/workflows/proto.yml'
