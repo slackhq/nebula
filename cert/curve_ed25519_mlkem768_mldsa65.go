@@ -46,11 +46,11 @@ func init() {
 		// bits (NIST SP 800-57 Part 1 Rev. 5, Table 3), where SHA-256's 128 would sit below ML-DSA-65's category 3.
 		hash: crypto.SHA512,
 
-		publicKeyBanner:                  "NEBULA X25519MLKEM768 PUBLIC KEY",
-		privateKeyBanner:                 "NEBULA X25519MLKEM768 PRIVATE KEY",
-		signingPublicKeyBanner:           "NEBULA MLDSA65 ED25519 PUBLIC KEY",
-		signingPrivateKeyBanner:          "NEBULA MLDSA65 ED25519 PRIVATE KEY",
-		encryptedSigningPrivateKeyBanner: "NEBULA MLDSA65 ED25519 ENCRYPTED PRIVATE KEY",
+		publicKeyBanner:                  X25519MLKEM768PublicKeyBanner,
+		privateKeyBanner:                 X25519MLKEM768PrivateKeyBanner,
+		signingPublicKeyBanner:           MLDSA65Ed25519PublicKeyBanner,
+		signingPrivateKeyBanner:          MLDSA65Ed25519PrivateKeyBanner,
+		encryptedSigningPrivateKeyBanner: EncryptedMLDSA65Ed25519PrivateKeyBanner,
 
 		publicKeySize:         x25519MLKEM768PublicKeySize,
 		privateKeySize:        x25519MLKEM768PrivateKeySize,

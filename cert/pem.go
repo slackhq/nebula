@@ -80,6 +80,9 @@ const ( //key-agreement-key banners
 	X25519PublicKeyBanner  = "NEBULA X25519 PUBLIC KEY"
 	P256PrivateKeyBanner   = "NEBULA P256 PRIVATE KEY"
 	P256PublicKeyBanner    = "NEBULA P256 PUBLIC KEY"
+
+	X25519MLKEM768PrivateKeyBanner = "NEBULA X25519MLKEM768 PRIVATE KEY"
+	X25519MLKEM768PublicKeyBanner  = "NEBULA X25519MLKEM768 PUBLIC KEY"
 )
 
 /* including "ECDSA" in the P256 banners is a clue that these keys should be used only for signing */
@@ -90,6 +93,10 @@ const ( //signing key banners
 	EncryptedEd25519PrivateKeyBanner   = "NEBULA ED25519 ENCRYPTED PRIVATE KEY"
 	Ed25519PrivateKeyBanner            = "NEBULA ED25519 PRIVATE KEY"
 	Ed25519PublicKeyBanner             = "NEBULA ED25519 PUBLIC KEY"
+
+	EncryptedMLDSA65Ed25519PrivateKeyBanner = "NEBULA MLDSA65 ED25519 ENCRYPTED PRIVATE KEY"
+	MLDSA65Ed25519PrivateKeyBanner          = "NEBULA MLDSA65 ED25519 PRIVATE KEY"
+	MLDSA65Ed25519PublicKeyBanner           = "NEBULA MLDSA65 ED25519 PUBLIC KEY"
 )
 
 // UnmarshalCertificateFromPEM will try to unmarshal the first pem block in a byte array, returning any non consumed
