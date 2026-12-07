@@ -8,21 +8,14 @@ import (
 	"github.com/slackhq/nebula/header"
 )
 
-// handshakeHybridIX extends noise.HandshakeHybridIX with an empty fourth message
-// (R->I) so the responder proves possession of its static KEM key inside the
-// handshake before the initiator derives transport keys.
-var handshakeHybridIX = noise.HandshakePattern{
-	Name: "IXhybrid4",
-	Messages: append(
-		slices.Clone(noise.HandshakeHybridIX.Messages),
-		[]noise.MessagePattern{},
-	),
-}
-
 // msgFlags tracks what application data a handshake message carries.
 type msgFlags struct {
 	expectsPayload bool // message carries indexes and time
 	expectsCert    bool // message carries the certificate
+	// confirm appends an empty responder confirmation message after an odd-length
+	// Noise pattern so the handshake ends on a responder message and the initiator
+	// never derives transport keys until the responder proves possession of its keys.
+	confirm bool
 }
 
 // subtypeInfo bundles the noise pattern with the per-message flags for a
@@ -37,6 +30,54 @@ type subtypeInfo struct {
 	withKEM bool
 }
 
+// noisePattern returns the Noise HandshakePattern to drive, appending an empty
+// responder confirmation message when the final msgFlags entry sets confirm.
+func (info subtypeInfo) noisePattern() noise.HandshakePattern {
+	p := info.pattern
+	if len(info.msgs) > 0 && info.msgs[len(info.msgs)-1].confirm {
+		p.Name += "+confirm"
+		p.Messages = append(slices.Clone(p.Messages), []noise.MessagePattern{})
+	}
+	return p
+}
+
+// validate enforces that every handshake pattern ends on a responder message
+// (HandshakeManager only retries initiator messages while awaiting a reply)
+// and that msgFlags aligns with the Noise pattern.
+func (info subtypeInfo) validate() error {
+	n := len(info.msgs)
+	if n == 0 || n%2 != 0 {
+		return fmt.Errorf("pattern %q ends on an initiator message (%d messages); add a trailing confirm message", info.pattern.Name, n)
+	}
+	for i := range n - 1 {
+		if info.msgs[i].confirm {
+			return fmt.Errorf("pattern %q sets confirm on non-final message %d", info.pattern.Name, i+1)
+		}
+	}
+	last := info.msgs[n-1]
+	if last.confirm {
+		if len(info.pattern.Messages) != n-1 {
+			return fmt.Errorf("pattern %q with confirm must have %d Noise messages, got %d", info.pattern.Name, n-1, len(info.pattern.Messages))
+		}
+		if last.expectsPayload || last.expectsCert {
+			return fmt.Errorf("pattern %q confirm message must not expect payload or cert", info.pattern.Name)
+		}
+		return nil
+	}
+	if len(info.pattern.Messages) != n {
+		return fmt.Errorf("pattern %q has %d Noise messages but %d msgFlags entries", info.pattern.Name, len(info.pattern.Messages), n)
+	}
+	return nil
+}
+
+func init() {
+	for st, info := range subtypeInfos {
+		if err := info.validate(); err != nil {
+			panic(fmt.Sprintf("invalid handshake subtype %d: %v", st, err))
+		}
+	}
+}
+
 // subtypeInfos defines the noise pattern and message content layout for each handshake subtype.
 var subtypeInfos = map[header.MessageSubType]subtypeInfo{
 	// IX: 2 messages, both carry payload and cert
@@ -48,11 +89,11 @@ var subtypeInfos = map[header.MessageSubType]subtypeInfo{
 		},
 	},
 
-	// Hybrid IX (4 messages, extending github.com/DefinedNet/noise HandshakeHybridIX):
+	// Hybrid IX (github.com/DefinedNet/noise, see its PQ_RESEARCH.md) + confirm:
 	//   msg1 (I->R): e, s                          payload + cert
 	//   msg2 (R->I): ekem, skem, e, ee, se, s, es  payload + cert
 	//   msg3 (I->R): skem
-	//   msg4 (R->I): (empty)
+	//   msg4 (R->I): (empty confirm)
 	// e and s are composite, DH || KEM, except the responder's e: it follows
 	// the responder's ekem, which already completed the ephemeral KEM exchange,
 	// so it carries only the DH key. The static key is the hybrid certificate's
@@ -63,33 +104,39 @@ var subtypeInfos = map[header.MessageSubType]subtypeInfo{
 	// msg4 decrypts, so neither side derives transport keys until both static
 	// halves are verified.
 	header.HandshakeIXHybrid: {
-		pattern: handshakeHybridIX,
+		pattern: noise.HandshakeHybridIX,
 		withKEM: true,
 		msgs: []msgFlags{
 			{expectsPayload: true, expectsCert: true},
 			{expectsPayload: true, expectsCert: true},
 			{},
-			{},
+			{confirm: true},
 		},
 	},
 
-	// XX: 3 messages
+	// XX: 3 Noise messages + confirm
 	//   msg1 (I->R): payload only
 	//   msg2 (R->I): payload + cert
 	//   msg3 (I->R): cert only
+	//   msg4 (R->I): (empty confirm)
 	//header.HandshakeXXPSK0: {
 	//	pattern: noise.HandshakeXX,
 	//	msgs: []msgFlags{
 	//		{expectsPayload: true, expectsCert: false},
 	//		{expectsPayload: true, expectsCert: true},
 	//		{expectsPayload: false, expectsCert: true},
+	//		{confirm: true},
 	//	},
 	//},
 }
 
 func subtypeInfoFor(subtype header.MessageSubType) (subtypeInfo, error) {
-	if info, ok := subtypeInfos[subtype]; ok {
-		return info, nil
+	info, ok := subtypeInfos[subtype]
+	if !ok {
+		return subtypeInfo{}, fmt.Errorf("%w: %d", ErrUnknownSubtype, subtype)
 	}
-	return subtypeInfo{}, fmt.Errorf("%w: %d", ErrUnknownSubtype, subtype)
+	if err := info.validate(); err != nil {
+		return subtypeInfo{}, err
+	}
+	return info, nil
 }

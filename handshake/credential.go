@@ -67,7 +67,7 @@ func (hc *Credential) buildHandshakeState(initiator bool, info subtypeInfo) (*no
 	cfg := noise.Config{
 		CipherSuite:   hc.cipherSuite,
 		Random:        rand.Reader,
-		Pattern:       info.pattern,
+		Pattern:       info.noisePattern(),
 		Initiator:     initiator,
 		StaticKeypair: noise.DHKey{Private: hc.privateKey, Public: hc.publicKey},
 	}

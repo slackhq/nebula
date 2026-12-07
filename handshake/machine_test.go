@@ -466,22 +466,29 @@ func TestMachineThreeMessagePattern(t *testing.T) {
 	assert.Nil(t, result, "XX should not complete on msg1")
 	assert.NotEmpty(t, msg2, "responder should produce msg2")
 
-	// Initiator processes msg2: gets responder's cert, produces msg3, and
-	// completes (WriteMessage for msg3 derives keys)
+	// Initiator processes msg2: gets responder's cert, produces msg3, and waits for confirm msg4.
 	msg3, initResult, err := initM.ProcessPacket(nil, msg2)
 	require.NoError(t, err)
-	require.NotNil(t, initResult, "XX initiator should complete after reading msg2 and writing msg3")
+	require.Nil(t, initResult, "XX+confirm initiator must wait for msg4")
 	assert.NotEmpty(t, msg3, "initiator should produce msg3")
-	assert.Equal(t, "resp", initResult.RemoteCert.Certificate.Name())
+	assert.Equal(t, "resp", initM.PeerCert().Certificate.Name())
 
-	// Responder processes msg3: gets initiator's cert and completes
-	_, respResult, err := respM.ProcessPacket(nil, msg3)
+	// Responder processes msg3: gets initiator's cert, produces confirm msg4, and completes.
+	msg4, respResult, err := respM.ProcessPacket(nil, msg3)
 	require.NoError(t, err)
-	require.NotNil(t, respResult, "XX responder should complete on msg3")
+	require.NotEmpty(t, msg4, "responder should produce confirm msg4")
+	require.NotNil(t, respResult, "XX+confirm responder should complete on msg3")
 	assert.Equal(t, "init", respResult.RemoteCert.Certificate.Name())
 
-	assert.Equal(t, uint64(3), initResult.MessageIndex, "XX has 3 messages")
-	assert.Equal(t, uint64(3), respResult.MessageIndex, "XX has 3 messages")
+	// Initiator processes confirm msg4 and completes.
+	out, initResult, err := initM.ProcessPacket(nil, msg4)
+	require.NoError(t, err)
+	require.Nil(t, out)
+	require.NotNil(t, initResult, "XX+confirm initiator should complete on msg4")
+	assert.Equal(t, "resp", initResult.RemoteCert.Certificate.Name())
+
+	assert.Equal(t, uint64(4), initResult.MessageIndex, "XX+confirm has 4 messages")
+	assert.Equal(t, uint64(4), respResult.MessageIndex, "XX+confirm has 4 messages")
 
 	// Verify keys work
 	ct1, err := initResult.EKey.Encrypt(nil, nil, []byte("three messages"))
