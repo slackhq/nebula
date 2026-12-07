@@ -1,0 +1,57 @@
+name: Protobuf
+on:
+  push:
+    branches:
+      - master
+    paths:
+      - '.github/workflows/proto.yml'
+      - 'Makefile'
+      - 'cert/Makefile'
+      - 'go.mod'
+      - 'go.sum'
+      - '**.proto'
+      - '**.pb.go'
+  pull_request:
+    paths:
+      - '.github/workflows/proto.yml'
+      - 'Makefile'
+      - 'cert/Makefile'
+      - 'go.mod'
+      - 'go.sum'
+      - '**.proto'
+      - '**.pb.go'
+jobs:
+
+  proto:
+    name: Check generated protobuf files
+    runs-on: ubuntu-latest
+    env:
+      # Must match the protoc version recorded in the generated *.pb.go headers
+      PROTOC_VERSION: '36.2'
+    steps:
+
+    - uses: actions/checkout@v7
+
+    - uses: actions/setup-go@v7
+      with:
+        go-version: '1.27'
+        check-latest: true
+
+    - name: Install protoc
+      run: |
+        curl -sSfL -o /tmp/protoc.zip "https://github.com/protocolbuffers/protobuf/releases/download/v${PROTOC_VERSION}/protoc-${PROTOC_VERSION}-linux-x86_64.zip"
+        sudo unzip -o /tmp/protoc.zip -d /usr/local bin/protoc 'include/*'
+        protoc --version
+
+    - name: make proto
+      run: make proto
+
+    - name: Check for changes
+      run: |
+        if [ -n "$(git status --porcelain)" ]
+        then
+          echo "::error::Generated protobuf files are out of date. Run 'make proto' and commit the result."
+          git status
+          git diff
+          exit 1
+        fi
