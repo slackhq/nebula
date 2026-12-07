@@ -7,7 +7,6 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
-	"io"
 	"reflect"
 	"runtime"
 	"unsafe"
@@ -195,25 +194,3 @@ func reusePanics(c noise.Cipher) (panicked bool) {
 	c.Encrypt(nil, 2, nil, nil)
 	return false
 }
-
-// DH25519Hybrid wraps noise.DH25519 with fips140.WithoutEnforcement to allow this algorithm as part of a ML-KEM hybrid
-var DH25519Hybrid noise.DHFunc = dh25519Hybrid{}
-
-type dh25519Hybrid struct{}
-
-func (dh25519Hybrid) GenerateKeypair(rng io.Reader) (dhKey noise.DHKey, err error) {
-	fips140.WithoutEnforcement(func() { // Hybrid of ML-KEM, which is Approved.
-		dhKey, err = noise.DH25519.GenerateKeypair(rng)
-	})
-	return dhKey, err
-}
-
-func (dh25519Hybrid) DH(privkey, pubkey []byte) (res []byte, err error) {
-	fips140.WithoutEnforcement(func() { // Hybrid of ML-KEM, which is Approved.
-		res, err = noise.DH25519.DH(privkey, pubkey)
-	})
-	return res, err
-}
-
-func (dh25519Hybrid) DHLen() int     { return noise.DH25519.DHLen() }
-func (dh25519Hybrid) DHName() string { return noise.DH25519.DHName() }

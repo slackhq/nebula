@@ -24,12 +24,11 @@ func TestNewCipherSuite_Hybrid(t *testing.T) {
 		require.NoError(t, err)
 		want := map[string]string{"aesgcm": "25519_AESGCM_SHA512", "chachapoly": "25519_ChaChaPoly_SHA512"}[cipher]
 		assert.Equal(t, want, string(cs.Name()))
-		if cipher == "aesgcm" {
-			cs, err := newCipherSuite(cert.Curve_Ed25519_MLKEM768_MLDSA65, false, cipher, true)
-			require.NoError(t, err)
-			assert.Equal(t, want, string(cs.Name()))
-		}
 	}
+
+	cs, err := newCipherSuite(cert.Curve_Ed25519_MLKEM768_MLDSA65, false, "aesgcm", true)
+	require.EqualError(t, err, "pki: use of Ed25519_MLKEM768_MLDSA65 is not allowed in FIPS 140-only mode")
+	assert.Nil(t, cs)
 }
 
 // A hybrid node holds one certificate on the hybrid curve, version 2, and its key, as a classical node holds its own.
