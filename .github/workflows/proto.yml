@@ -17,18 +17,19 @@ jobs:
     env:
       # Must match the protoc version recorded in the generated *.pb.go headers
       PROTOC_VERSION: '36.2'
+      PROTOC_SHA256: '121f6c7afe1d4d0e3ea6aab9432038599250134cbf4474cb1167d2c7decd4278'
     steps:
 
     - uses: actions/checkout@v7
 
     - uses: actions/setup-go@v7
       with:
-        go-version: '1.27'
-        check-latest: true
+        go-version-file: go.mod
 
     - name: Install protoc
       run: |
         curl -sSfL -o /tmp/protoc.zip "https://github.com/protocolbuffers/protobuf/releases/download/v${PROTOC_VERSION}/protoc-${PROTOC_VERSION}-linux-x86_64.zip"
+        echo "${PROTOC_SHA256}  /tmp/protoc.zip" | sha256sum -c -
         sudo unzip -o /tmp/protoc.zip -d /usr/local bin/protoc 'include/*'
         protoc --version
 
