@@ -36,6 +36,14 @@ func gfInv(a byte) byte {
 	return gfExp[255-int(gfLog[a])]
 }
 
+func mulTable(c byte) (t [256]byte) {
+	lc := int(gfLog[c])
+	for s := 1; s < 256; s++ {
+		t[s] = gfExp[int(gfLog[s])+lc]
+	}
+	return t
+}
+
 // mulAdd computes dst ^= c*src element-wise. dst must be at least as long as src.
 func mulAdd(dst, src []byte, c byte) {
 	switch c {
@@ -48,13 +56,25 @@ func mulAdd(dst, src []byte, c byte) {
 		return
 	}
 
-	var t [256]byte
-	lc := int(gfLog[c])
-	for s := 1; s < 256; s++ {
-		t[s] = gfExp[int(gfLog[s])+lc]
-	}
+	t := mulTable(c)
 	for i, s := range src {
 		dst[i] ^= t[s]
+	}
+}
+
+// mulScale computes dst *= c element-wise in place.
+func mulScale(dst []byte, c byte) {
+	switch c {
+	case 0:
+		clear(dst)
+		return
+	case 1:
+		return
+	}
+
+	t := mulTable(c)
+	for i, s := range dst {
+		dst[i] = t[s]
 	}
 }
 
@@ -68,48 +88,38 @@ func coefficient(row, col int) byte {
 	return gfInv(byte(row) ^ byte(col))
 }
 
-// invert inverts the n x n matrix m in place with Gauss-Jordan elimination.
-// It returns false if m is singular.
-func invert(m [][]byte) bool {
-	n := len(m)
-	inv := make([][]byte, n)
-	for i := range inv {
-		inv[i] = make([]byte, n)
-		inv[i][i] = 1
-	}
-
+// solve solves m*x = rhs in place via Gauss-Jordan elimination without
+// pivoting, where m is a flat n x n Cauchy matrix (every leading principal
+// minor is non-zero) and row r of rhs lives in out at missing[r]*symSize.
+// It returns false if a zero pivot is encountered.
+func solve(m []byte, n int, out []byte, missing []byte, symSize int) bool {
 	for col := range n {
-		pivot := -1
-		for r := col; r < n; r++ {
-			if m[r][col] != 0 {
-				pivot = r
-				break
-			}
-		}
-		if pivot < 0 {
+		pivot := m[col*n+col]
+		if pivot == 0 {
 			return false
 		}
-		m[col], m[pivot] = m[pivot], m[col]
-		inv[col], inv[pivot] = inv[pivot], inv[col]
-
-		scale := gfInv(m[col][col])
-		for c := range n {
-			m[col][c] = gfMul(m[col][c], scale)
-			inv[col][c] = gfMul(inv[col][c], scale)
+		pivotRow := out[int(missing[col])*symSize : (int(missing[col])+1)*symSize]
+		if pivot != 1 {
+			scale := gfInv(pivot)
+			for c := col + 1; c < n; c++ {
+				m[col*n+c] = gfMul(m[col*n+c], scale)
+			}
+			mulScale(pivotRow, scale)
 		}
-
-		for r := 0; r < n; r++ {
-			if r == col || m[r][col] == 0 {
+		for r := range n {
+			if r == col {
 				continue
 			}
-			f := m[r][col]
-			for c := range n {
-				m[r][c] ^= gfMul(f, m[col][c])
-				inv[r][c] ^= gfMul(f, inv[col][c])
+			f := m[r*n+col]
+			if f == 0 {
+				continue
 			}
+			for c := col + 1; c < n; c++ {
+				m[r*n+c] ^= gfMul(f, m[col*n+c])
+			}
+			dstRow := out[int(missing[r])*symSize : (int(missing[r])+1)*symSize]
+			mulAdd(dstRow, pivotRow, f)
 		}
 	}
-
-	copy(m, inv)
 	return true
 }

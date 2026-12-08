@@ -213,62 +213,73 @@ func (d *Decoder) Decode(dst []byte) ([]byte, error) {
 	}
 	l := d.layout
 
+	// Reserve room for all data symbols (including trailing padding on the last).
 	start := len(dst)
 	dst = slices.Grow(dst, l.K*l.SymbolSize)[:start+l.K*l.SymbolSize]
 	out := dst[start:]
-	var missing []int
+
+	// Copy known data symbols into their slots and record missing indices on the stack.
+	// Missing slots are overwritten with repair symbols below, so they need not be cleared.
+	var missingBuf [MaxSymbols]byte
+	missing := missingBuf[:0]
 	for i := range l.K {
 		if s, ok := d.syms[i]; ok {
 			copy(out[i*l.SymbolSize:], s)
 		} else {
-			clear(out[i*l.SymbolSize : (i+1)*l.SymbolSize])
-			missing = append(missing, i)
+			missing = append(missing, byte(i))
 		}
 	}
 
-	if len(missing) > 0 {
-		repair := make([]int, 0, len(missing))
+	if n := len(missing); n > 0 {
+		// Pick n repair symbols deterministically to form a square n x n system.
+		var repairBuf [MaxSymbols]byte
+		repair := repairBuf[:0]
 		for idx := range d.syms {
 			if idx >= l.K {
-				repair = append(repair, idx)
+				repair = append(repair, byte(idx))
 			}
 		}
-		if len(repair) < len(missing) {
+		if len(repair) < n {
 			return nil, ErrNotEnough
 		}
 		slices.Sort(repair)
-		repair = repair[:len(missing)]
+		repair = repair[:n]
+
+		// Flat n x n decode matrix, stack-backed for common loss counts.
+		var mBuf [16 * 16]byte
+		var m []byte
+		if n*n <= len(mBuf) {
+			m = mBuf[:n*n]
+		} else {
+			m = make([]byte, n*n)
+		}
 
 		// Each repair symbol r satisfies r = sum_col coefficient(r, col) * data[col].
-		// Move the known data columns to the left hand side, leaving a square
-		// Cauchy system in the missing columns.
-		rhs := make([][]byte, len(repair))
-		m := make([][]byte, len(repair))
+		// Park each repair symbol in a missing slot of out and fold the known data
+		// columns into it, leaving a square Cauchy system in the missing columns.
 		for ri, row := range repair {
-			rhs[ri] = append([]byte(nil), d.syms[row]...)
-			m[ri] = make([]byte, len(missing))
+			slot := out[int(missing[ri])*l.SymbolSize : (int(missing[ri])+1)*l.SymbolSize]
+			copy(slot, d.syms[int(row)])
 			mi := 0
 			for col := range l.K {
-				if mi < len(missing) && missing[mi] == col {
-					m[ri][mi] = coefficient(row, col)
+				if mi < n && int(missing[mi]) == col {
+					m[ri*n+mi] = coefficient(int(row), col)
 					mi++
 					continue
 				}
-				mulAdd(rhs[ri], out[col*l.SymbolSize:(col+1)*l.SymbolSize], coefficient(row, col))
+				mulAdd(slot, out[col*l.SymbolSize:(col+1)*l.SymbolSize], coefficient(int(row), col))
 			}
 		}
-		if !invert(m) {
-			// Unreachable for a Cauchy matrix; kept so a broken invariant fails loudly.
+
+		// Solve m*x = rhs in place via pivot-free Gauss-Jordan; every leading principal
+		// minor of a Cauchy matrix is non-zero, so each solution lands in its own slot.
+		if !solve(m, n, out, missing, l.SymbolSize) {
+			// Unreachable for a Cauchy matrix
 			return nil, errors.New("fec: singular decode matrix")
-		}
-		for mi, col := range missing {
-			dst := out[col*l.SymbolSize : (col+1)*l.SymbolSize]
-			for ri := range repair {
-				mulAdd(dst, rhs[ri], m[mi][ri])
-			}
 		}
 	}
 
+	// Reject non-zero trailing padding (corruption), then trim to MsgLen.
 	for _, b := range out[l.MsgLen:] {
 		if b != 0 {
 			return nil, ErrCorrupt
