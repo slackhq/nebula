@@ -176,7 +176,7 @@ func TestAwaitingMsg4(t *testing.T) {
 	t.Run("a late or corrupt message does not kill the machine", func(t *testing.T) {
 		hm, hh, _, _ := awaiting(t)
 		bad := header.Encode(make([]byte, header.Len+50), header.Version, header.Handshake, header.HandshakeIX1MLKEM, 99, 2)
-		hm.continueAsInitiator(via, hh, bad, false)
+		hm.continueAsInitiator(via, hh, bad)
 		assert.Same(t, hh, hm.queryIndex(99), "a late copy of msg2 does not disturb it")
 		assert.False(t, hh.machine.Failed())
 	})

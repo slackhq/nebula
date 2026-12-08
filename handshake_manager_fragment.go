@@ -133,12 +133,12 @@ func (hm *HandshakeManager) receivePacket(via ViaSender, packet []byte, h *heade
 }
 
 // newOutbound builds an outboundMessage for msg, transparently enabling fragmentation when required.
-func (hm *HandshakeManager) newOutbound(msg []byte, localIndex uint32, returnPath func([]byte) error, peerFragments bool) (*outboundMessage, error) {
+func (hm *HandshakeManager) newOutbound(msg []byte, localIndex uint32, returnPath func([]byte) error) (*outboundMessage, error) {
 	o := &outboundMessage{
 		msg:              msg,
 		sendOnReturnPath: returnPath,
 	}
-	if hm.shouldFragment(len(msg), peerFragments) {
+	if hm.shouldFragment(len(msg), false) {
 		if err := o.useFragments(localIndex); err != nil {
 			return nil, err
 		}
@@ -687,51 +687,6 @@ func (hm *HandshakeManager) sendFragmented(now, later [][]byte, send func([]byte
 		})
 	}
 	return first
-}
-
-// confirmWanted reports whether a responder's delayed final handshake message (e.g., msg4
-// of ix_hybrid) is still useful: the manager is running, hostinfo is still the current tunnel
-// for its index in mainHostMap, and nothing from the initiator has decrypted on it beyond
-// handshakeMessages.
-func (hm *HandshakeManager) confirmWanted(hostinfo *HostInfo, handshakeMessages uint64) bool {
-	if hm.stopped.Load() {
-		return false
-	}
-	if hm.mainHostMap.QueryIndex(hostinfo.localIndexId) != hostinfo {
-		return false
-	}
-	cs := hostinfo.ConnectionState
-	return cs != nil && !cs.heardFromPeer(handshakeMessages)
-}
-
-// scheduleConfirmFollowups sends two spaced follow-up copies of a responder's final
-// confirmation message (e.g., msg4 of ix_hybrid) at repair_delay and 3*repair_delay
-// (10ms and 30ms by default). Later copies are skipped if the tunnel is no longer current for
-// its index in mainHostMap, if anything from the initiator has already decrypted on it, or if
-// the manager has stopped. When repair_delay <= 0, both follow-ups go out immediately.
-func (hm *HandshakeManager) scheduleConfirmFollowups(via ViaSender, msg []byte, hostinfo *HostInfo, handshakeMessages uint64) {
-	send, err := hm.sendTo(via)
-	if err != nil {
-		return
-	}
-	pkts := [][]byte{msg}
-	delay := hm.fragConfig().repairDelay
-	if delay <= 0 {
-		hm.sendRepair(pkts, send)
-		hm.sendRepair(pkts, send)
-		return
-	}
-	time.AfterFunc(delay, func() {
-		if !hm.confirmWanted(hostinfo, handshakeMessages) {
-			return
-		}
-		hm.sendRepair(pkts, send)
-		time.AfterFunc(2*delay, func() {
-			if hm.confirmWanted(hostinfo, handshakeMessages) {
-				hm.sendRepair(pkts, send)
-			}
-		})
-	})
 }
 
 // sendRepair sends and counts repair fragments; errors are only logged.

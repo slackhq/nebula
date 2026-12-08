@@ -132,8 +132,5 @@ func subtypeInfoFor(subtype header.MessageSubType) (subtypeInfo, error) {
 	if !ok {
 		return subtypeInfo{}, fmt.Errorf("%w: %d", ErrUnknownSubtype, subtype)
 	}
-	if err := info.validate(); err != nil {
-		return subtypeInfo{}, err
-	}
 	return info, nil
 }

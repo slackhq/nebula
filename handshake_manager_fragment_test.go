@@ -469,7 +469,7 @@ func TestFragmentedMessageMetrics(t *testing.T) {
 	mm := newMessageMetrics()
 	count := func(name string) int64 { return metrics.GetOrRegisterCounter(name, nil).Count() }
 	names := []string{
-		"messages.tx.handshake_ixpsk0", "messages.tx.handshake_ixpsk0_fragmented", "messages.tx.handshake_xxpsk0_fragmented",
+		"messages.tx.handshake_ixpsk0", "messages.tx.handshake_ixpsk0_fragmented",
 		"messages.rx.handshake_ixpsk0_fragmented", "messages.tx.other",
 	}
 	before := map[string]int64{}
@@ -486,10 +486,9 @@ func TestFragmentedMessageMetrics(t *testing.T) {
 
 	delta := func(n string) int64 { return count(n) - before[n] }
 	assert.Equal(t, int64(5), delta("messages.tx.handshake_ixpsk0_fragmented"))
-	assert.Equal(t, int64(2), delta("messages.tx.handshake_xxpsk0_fragmented"))
 	assert.Equal(t, int64(3), delta("messages.rx.handshake_ixpsk0_fragmented"))
 	assert.Equal(t, int64(1), delta("messages.tx.handshake_ixpsk0"))
-	assert.Equal(t, int64(2), delta("messages.tx.other"), "subtypes without a counter, xx_psk0 among them")
+	assert.Equal(t, int64(4), delta("messages.tx.other"), "subtypes without a counter, xx_psk0 among them")
 }
 
 // testMsg1 is a msg1 packet carrying msg after its header, as the handshake Machine writes it.
@@ -916,41 +915,6 @@ func TestRepairWanted(t *testing.T) {
 	assert.False(t, hm.repairWanted(repairOwner{hostinfo: tunnel}), "nothing once the manager stops")
 }
 
-func TestConfirmWanted(t *testing.T) {
-	hm, _ := newFragTestManager(t)
-	establish := func(hostinfo *HostInfo) {
-		hm.mainHostMap.Lock()
-		hm.mainHostMap.Indexes[hostinfo.localIndexId] = hostinfo
-		hm.mainHostMap.Unlock()
-	}
-
-	unheard := &HostInfo{localIndexId: 1, ConnectionState: &ConnectionState{window: NewBits(ReplayWindow)}}
-	for i := uint64(1); i <= 4; i++ {
-		unheard.ConnectionState.window.Update(nil, i)
-	}
-	heard := &HostInfo{localIndexId: 2, ConnectionState: &ConnectionState{window: NewBits(ReplayWindow)}}
-	for i := uint64(1); i <= 5; i++ {
-		heard.ConnectionState.window.Update(nil, i)
-	}
-	replaced := &HostInfo{localIndexId: 3, ConnectionState: &ConnectionState{window: NewBits(ReplayWindow)}}
-	for i := uint64(1); i <= 4; i++ {
-		replaced.ConnectionState.window.Update(nil, i)
-	}
-	gone := &HostInfo{localIndexId: 4, ConnectionState: &ConnectionState{window: NewBits(ReplayWindow)}}
-
-	establish(unheard)
-	establish(heard)
-	establish(&HostInfo{localIndexId: 3})
-
-	assert.True(t, hm.confirmWanted(unheard, 4), "live tunnel before peer heard")
-	assert.False(t, hm.confirmWanted(heard, 4), "live tunnel after peer heard")
-	assert.False(t, hm.confirmWanted(replaced, 4), "replaced index")
-	assert.False(t, hm.confirmWanted(gone, 4), "closed tunnel")
-
-	hm.stopped.Store(true)
-	assert.False(t, hm.confirmWanted(unheard, 4), "nothing once manager stops")
-}
-
 // A responder's msg2 repair lasts as long as its tunnel when msg2 ends the handshake, and only until msg3 completes it
 // when the responder waits for msg3: msg3 proves msg2 arrived.
 func TestResponseRepairOwner(t *testing.T) {
@@ -1021,19 +985,19 @@ func TestSetOutboundUnsendable(t *testing.T) {
 	msg1 := &outboundMessage{msg: make([]byte, header.Len+100)}
 	hh := &HandshakeHostInfo{outbound: msg1, counter: 4, hostinfo: &HostInfo{localIndexId: 42}}
 
-	msg3 := make([]byte, header.Len, header.Len+100)
+	msg3 := make([]byte, header.Len, header.Len+fragment.MaxPacketLen)
 	header.Encode(msg3, header.Version, header.Handshake, header.HandshakeIX1MLKEM, 7, 3)
-	msg3 = append(msg3, make([]byte, 100)...)
+	msg3 = append(msg3, make([]byte, fragment.MaxPacketLen)...)
 
-	require.Error(t, hm.setOutbound(hh, msg3, ViaSender{IsRelayed: true}, true))
+	require.Error(t, hm.setOutbound(hh, msg3, ViaSender{IsRelayed: true}))
 	assert.Same(t, msg1, hh.outbound)
 	assert.False(t, msg1.replaced.Load())
 	assert.Equal(t, int64(4), hh.counter)
 	assert.Empty(t, conn.take())
 
-	// By a path that exists it takes msg1's place, as fragments since it answers fragments, and the retries start over.
+	// By a path that exists it takes msg1's place, as fragments since it exceeds MaxPacketLen, and the retries start over.
 	via := ViaSender{UdpAddr: netip.MustParseAddrPort("192.0.2.1:4242")}
-	require.NoError(t, hm.setOutbound(hh, msg3, via, true))
+	require.NoError(t, hm.setOutbound(hh, msg3, via))
 	require.NotSame(t, msg1, hh.outbound)
 	assert.True(t, msg1.replaced.Load(), "a delayed repair of msg1 is no longer wanted")
 	assert.False(t, hm.repairWanted(repairOwner{hostinfo: hh.hostinfo, pendingOnly: true, message: msg1}))

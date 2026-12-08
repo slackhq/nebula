@@ -64,7 +64,6 @@ type Machine struct {
 	msgs           []msgFlags
 	myVersion      cert.Version
 	subtype        header.MessageSubType
-	withKEM        bool
 	indexAllocated bool
 	remoteCertSet  bool
 	payloadSet     bool
@@ -113,7 +112,6 @@ func NewMachine(
 		hs:         hs,
 		subtype:    subtype,
 		msgs:       info.msgs,
-		withKEM:    info.withKEM,
 		getCred:    getCred,
 		allocIndex: allocIndex,
 		verifier:   verifier,

@@ -169,8 +169,7 @@ func TestHybridHandshake(t *testing.T) {
 }
 
 // TestHybridFragmentNever checks a hybrid handshake does not need fragments: with handshakes.fragment: never each of
-// its four messages travels as one packet, as big as it is, as a classical one does (with repair_delay: 0s sending all
-// three copies of msg4 at once).
+// its four messages travels as one packet, as big as it is, as a classical one does.
 func TestHybridFragmentNever(t *testing.T) {
 	t.Parallel()
 	never := func() m { return m{"handshakes": m{"repair_delay": "0s", "fragment": "never"}} }
@@ -189,7 +188,7 @@ func TestHybridFragmentNever(t *testing.T) {
 	}), "tunnel never came up")
 	assertUdpPacket(t, []byte("Hi from me"), theirControl.GetFromTun(true), myVpn[0].Addr(), theirVpn[0].Addr(), 80, 80)
 	assert.Equal(t, hybridCurve, peerCurve(t, myControl, theirVpn[0].Addr()))
-	assert.Equal(t, map[uint64]int{1: 1, 2: 1, 3: 1, 4: 3}, seen, "unfragmented messages with 3 immediate msg4 copies")
+	assert.Equal(t, map[uint64]int{1: 1, 2: 1, 3: 1, 4: 1}, seen, "each handshake message travels once unfragmented")
 
 	myControl.Stop()
 	theirControl.Stop()
@@ -247,7 +246,7 @@ func TestHybridAndClassicalNeverMeet(t *testing.T) {
 	classicalControl.Stop()
 }
 
-// TestHybridConfirmationLost loses all three initial msg4 copies from the responder.
+// TestHybridConfirmationLost loses the initial msg4 (and a retried msg4) from the responder.
 // The initiator holds its queued data, keeps resending msg3, and the responder recognizes the
 // repeated msg3 and resends cached msg4 so the initiator completes and flushes its queued data.
 func TestHybridConfirmationLost(t *testing.T) {
@@ -271,7 +270,7 @@ func TestHybridConfirmationLost(t *testing.T) {
 			dataBeforeMsg4++
 		}
 		if receiver == myControl && isMsg4(p) {
-			if droppedMsg4 < 3 {
+			if droppedMsg4 < 2 {
 				droppedMsg4++
 				return router.Drop
 			}
@@ -281,10 +280,10 @@ func TestHybridConfirmationLost(t *testing.T) {
 		return router.KeepRouting
 	})
 
-	assert.Equal(t, 3, droppedMsg4)
+	assert.Equal(t, 2, droppedMsg4)
 	assert.Positive(t, gotMsg4, "the responder resent cached msg4 on repeated msg3")
 	assert.Zero(t, dataBeforeMsg4, "no queued application data may be flushed before msg4 decrypts")
-	assert.Greater(t, tally.msg3, 4, "msg3 was resent with fresh symbols")
+	assert.GreaterOrEqual(t, tally.msg3, 3, "msg3 was resent until msg4 arrived")
 
 	require.True(t, routeUntilTunnelData(t, r, theirControl, 2*time.Second, nil), "queued packet never flushed after msg4")
 	assertUdpPacket(t, []byte("Hi from me"), theirControl.GetFromTun(true), myVpn[0].Addr(), theirVpn[0].Addr(), 80, 80)
@@ -293,58 +292,6 @@ func TestHybridConfirmationLost(t *testing.T) {
 	time.Sleep(700 * time.Millisecond)
 	r.FlushAll()
 	assertTunnel(t, myVpn[0].Addr(), theirVpn[0].Addr(), myControl, theirControl, r)
-}
-
-// TestHybridConfirmationSurvivesLoss drops the responder's first (and, in a second subtest,
-// first two) msg4 copies with the default repair_delay and verifies that the initiator
-// completes from a later spaced copy without waiting for its own msg3 retry.
-func TestHybridConfirmationSurvivesLoss(t *testing.T) {
-	t.Parallel()
-	for _, dropCount := range []int{1, 2} {
-		t.Run(fmt.Sprintf("drop_%d", dropCount), func(t *testing.T) {
-			t.Parallel()
-			// Give the initiator a long retry interval so its own retry cannot mask a missing
-			// responder follow-up; leave the responder on the default repair_delay (10ms).
-			mine := m{"handshakes": m{"try_interval": "500ms", "repair_delay": "0s"}}
-			theirs := m{}
-			myControl, theirControl, myVpn, theirVpn, _, _, r := newHybridPair(t, mine, theirs)
-			defer r.RenderFlow()
-			t.Cleanup(func() {
-				myControl.Stop()
-				theirControl.Stop()
-			})
-
-			var tally hybridTally
-			var droppedMsg4, gotMsg4, dataBeforeMsg4 int
-			myControl.InjectTunPacket(BuildTunUDPPacket(theirVpn[0].Addr(), 80, myVpn[0].Addr(), 80, []byte("Hi from me")))
-			require.True(t, routeUntilTunnelData(t, r, theirControl, 5*time.Second, func(p *udp.Packet, receiver *nebula.Control) router.ExitType {
-				tally.observe(p)
-				if isTunnelData(p, receiver, theirControl) && gotMsg4 == 0 {
-					dataBeforeMsg4++
-				}
-				if receiver == myControl && isMsg4(p) {
-					if droppedMsg4 < dropCount {
-						droppedMsg4++
-						return router.Drop
-					}
-					gotMsg4++
-				}
-				return router.KeepRouting
-			}), "tunnel never completed from a later msg4 copy")
-
-			assert.Equal(t, dropCount, droppedMsg4)
-			assert.Positive(t, gotMsg4, "initiator completed from a later msg4 copy")
-			assert.Zero(t, dataBeforeMsg4, "no queued data flushed before msg4")
-			assert.Positive(t, tally.msg3, "initial msg3 was sent")
-			assert.LessOrEqual(t, tally.msg3, 4, "initiator did not resend msg3")
-			assertUdpPacket(t, []byte("Hi from me"), theirControl.GetFromTun(true), myVpn[0].Addr(), theirVpn[0].Addr(), 80, 80)
-
-			assertTunnel(t, myVpn[0].Addr(), theirVpn[0].Addr(), myControl, theirControl, r)
-			for _, c := range []*nebula.Control{myControl, theirControl} {
-				assert.Empty(t, c.ListHostmapIndexes(true), "no pending index may outlive the handshake")
-			}
-		})
-	}
 }
 
 // TestHybridHoldsTrafficUntilConfirmed verifies that after sending msg3, the initiator keeps
@@ -408,7 +355,7 @@ func TestHybridHoldsTrafficUntilConfirmed(t *testing.T) {
 	assert.Empty(t, myControl.ListHostmapIndexes(true))
 }
 
-// TestHybridMsg3DroppedRecovery drops the entire first msg3 burst and verifies that the
+// TestHybridMsg3DroppedRecovery drops the first msg3 and verifies that the
 // initiator holds queued traffic, retries msg3, receives msg4, and then flushes its packet.
 func TestHybridMsg3DroppedRecovery(t *testing.T) {
 	t.Parallel()
@@ -425,7 +372,7 @@ func TestHybridMsg3DroppedRecovery(t *testing.T) {
 		if isTunnelData(p, receiver, theirControl) && gotMsg4 == 0 {
 			dataBeforeMsg4++
 		}
-		if h, fh := handshakeOf(p); fh != nil && h.MessageCounter == 3 && fh.Index < 3 {
+		if h, _ := handshakeOf(p); h != nil && h.MessageCounter == 3 && droppedMsg3 == 0 {
 			droppedMsg3++
 			return router.Drop
 		}
@@ -435,7 +382,7 @@ func TestHybridMsg3DroppedRecovery(t *testing.T) {
 		return router.KeepRouting
 	}), "tunnel never recovered from dropped msg3")
 
-	assert.Equal(t, 3, droppedMsg3, "first msg3 burst was dropped")
+	assert.Equal(t, 1, droppedMsg3, "first msg3 was dropped")
 	assert.Positive(t, gotMsg4, "responder sent msg4 after retried msg3")
 	assert.Zero(t, dataBeforeMsg4, "no queued data flushed before msg4")
 	assertUdpPacket(t, []byte("after msg3 retry"), theirControl.GetFromTun(true), myVpn[0].Addr(), theirVpn[0].Addr(), 80, 80)
@@ -459,7 +406,7 @@ func TestHybridNeverConfirmed(t *testing.T) {
 		if isTunnelData(p, receiver, theirControl) {
 			dataSent++
 		}
-		if h, fh := handshakeOf(p); fh != nil && h.MessageCounter == 3 {
+		if h, _ := handshakeOf(p); h != nil && h.MessageCounter == 3 {
 			dropped++
 			return router.Drop
 		}
@@ -469,7 +416,7 @@ func TestHybridNeverConfirmed(t *testing.T) {
 		return router.KeepRouting
 	})
 
-	assert.Greater(t, dropped, 4, "msg3 is resent")
+	assert.GreaterOrEqual(t, dropped, 3, "msg3 is resent")
 	assert.Zero(t, dataSent, "no queued application traffic may be sent before msg4")
 	assert.Zero(t, recvErrors, "no RecvErrors during pending handshake")
 	assert.Nil(t, theirControl.GetHostInfoByVpnAddr(myVpn[0].Addr(), false), "the responder never completes")
@@ -1095,7 +1042,7 @@ func TestHybridLateFragments(t *testing.T) {
 				lateMsg1 = clonePkt(p)
 			case fh != nil && h.MessageCounter == 2 && lateMsg2 == nil:
 				lateMsg2 = clonePkt(p)
-			case fh != nil && h.MessageCounter == 3 && lateMsg3 == nil:
+			case h.MessageCounter == 3 && lateMsg3 == nil:
 				lateMsg3 = clonePkt(p)
 			case h.MessageCounter == 4 && lateMsg4 == nil:
 				lateMsg4 = clonePkt(p)

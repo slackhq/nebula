@@ -521,15 +521,14 @@ func (hm *HandshakeManager) retryBroadcast(hh *HandshakeHostInfo, retryAttempt o
 	}
 }
 
-// setOutbound replaces hh's outbound message with msg, which was written in answer to a message received by via.
-// answeringFragments is true if that received message arrived as fragments.
+// setOutbound replaces hh's outbound message with msg, bound to the return path via.
 // If msg can not be sent at all, an error is returned and the outbound message is left unchanged.
-func (hm *HandshakeManager) setOutbound(hh *HandshakeHostInfo, msg []byte, via ViaSender, answeringFragments bool) error {
+func (hm *HandshakeManager) setOutbound(hh *HandshakeHostInfo, msg []byte, via ViaSender) error {
 	send, err := hm.sendTo(via)
 	if err != nil {
 		return err
 	}
-	outbound, err := hm.newOutbound(msg, hh.hostinfo.localIndexId, send, answeringFragments)
+	outbound, err := hm.newOutbound(msg, hh.hostinfo.localIndexId, send)
 	if err != nil {
 		return err
 	}
@@ -938,7 +937,7 @@ func (hm *HandshakeManager) buildInitialPacket(hh *HandshakeHostInfo) bool {
 		return false
 	}
 
-	outbound, err := hm.newOutbound(msg, hh.hostinfo.localIndexId, nil, false)
+	outbound, err := hm.newOutbound(msg, hh.hostinfo.localIndexId, nil)
 	if err != nil {
 		hm.f.l.Error("Failed to fragment handshake",
 			"vpnAddrs", hh.hostinfo.vpnAddrs, "error", err)
@@ -1143,7 +1142,7 @@ func (hm *HandshakeManager) continueHandshake(via ViaSender, hh *HandshakeHostIn
 	if !hh.machine.Initiator() {
 		hm.continueAsResponder(via, hh, packet, fragmented)
 	} else {
-		hm.continueAsInitiator(via, hh, packet, fragmented)
+		hm.continueAsInitiator(via, hh, packet)
 	}
 }
 
@@ -1174,9 +1173,6 @@ func (hm *HandshakeManager) continueAsResponder(via ViaSender, hh *HandshakeHost
 		return
 	}
 	if result == nil {
-		if response != nil {
-			hm.sendHandshakeResponse(via, response, hostinfo, false, inboundInfo{fragmented: fragmented, validated: true})
-		}
 		return
 	}
 
@@ -1219,20 +1215,16 @@ func (hm *HandshakeManager) continueAsResponder(via ViaSender, hh *HandshakeHost
 		"durationNs", time.Since(hh.startTime).Nanoseconds(),
 	)
 
-	// Send msg4 immediately as a single unfragmented packet and schedule two spaced
-	// follow-up copies below (gated on confirmWanted) so a single lost packet does not
-	// stall the initiator until its msg3 retry.
+	// Send msg4 as a single unfragmented packet. If it is lost, the initiator's
+	// msg3 retry draws the cached copy via answerRepeatMsg3 / answerRepeatContinuation.
 	if response != nil {
 		hostinfo.lastConfirmSentAt.Store(time.Now().UnixNano())
-		if hm.sendConfirm(via, response, hostinfo, false) {
-			hm.scheduleConfirmFollowups(via, response, hostinfo, result.MessageIndex)
-		}
+		hm.sendConfirm(via, response, hostinfo, false)
 	}
 }
 
-// continueAsInitiator feeds an incoming packet to an initiator's pending handshake Machine. fragmented says the packet
-// came as fragments, so its sender reads them too.
-func (hm *HandshakeManager) continueAsInitiator(via ViaSender, hh *HandshakeHostInfo, packet []byte, fragmented bool) {
+// continueAsInitiator feeds an incoming packet to an initiator's pending handshake Machine.
+func (hm *HandshakeManager) continueAsInitiator(via ViaSender, hh *HandshakeHostInfo, packet []byte) {
 	f := hm.f
 
 	hh.Lock()
@@ -1289,7 +1281,7 @@ func (hm *HandshakeManager) continueAsInitiator(via ViaSender, hh *HandshakeHost
 		}
 		// Pattern has more messages; promote any outgoing message to be retried on this return path.
 		if response != nil {
-			if err := hm.setOutbound(hh, response, via, fragmented); err != nil {
+			if err := hm.setOutbound(hh, response, via); err != nil {
 				f.l.Error("Failed to send handshake message, abandoning",
 					"vpnAddrs", hostinfo.vpnAddrs, "from", via, "error", err)
 				hm.DeleteHostInfo(hostinfo)
@@ -1381,10 +1373,10 @@ func (hm *HandshakeManager) continueAsInitiator(via ViaSender, hh *HandshakeHost
 // allowRemote reports whether a handshake packet from via is permitted by
 // lighthouse.remote_allow_list for vpnAddrs. Relayed packets bypass the check.
 func (hm *HandshakeManager) allowRemote(via ViaSender, vpnAddrs []netip.Addr) bool {
-	if via.IsRelayed || hm.f.lightHouse.GetRemoteAllowList().AllowAll(vpnAddrs, via.UdpAddr.Addr()) {
+	if via.IsRelayed || hm.lightHouse.GetRemoteAllowList().AllowAll(vpnAddrs, via.UdpAddr.Addr()) {
 		return true
 	}
-	hm.f.l.Debug("lighthouse.remote_allow_list denied incoming handshake",
+	hm.l.Debug("lighthouse.remote_allow_list denied incoming handshake",
 		"vpnAddrs", vpnAddrs, "from", via)
 	return false
 }
@@ -1487,15 +1479,15 @@ func (hm *HandshakeManager) sendHandshakeResponse(via ViaSender, msg []byte, hos
 }
 
 // sendConfirm sends a responder's confirmation message (e.g., msg4) as a single
-// unfragmented packet. Confirmation messages are a fixed 32 bytes and have their own
-// spaced follow-up schedule, so they are never fragmented even under fragment: always.
-func (hm *HandshakeManager) sendConfirm(via ViaSender, msg []byte, hostinfo *HostInfo, cached bool) bool {
-	return hm.sendResponse(via, msg, hostinfo, cached, inboundInfo{}, false)
+// unfragmented packet. Confirmation messages are a fixed 32 bytes, so they are never
+// fragmented even under fragment: always.
+func (hm *HandshakeManager) sendConfirm(via ViaSender, msg []byte, hostinfo *HostInfo, cached bool) {
+	hm.sendResponse(via, msg, hostinfo, cached, inboundInfo{}, false)
 }
 
-func (hm *HandshakeManager) sendResponse(via ViaSender, msg []byte, hostinfo *HostInfo, cached bool, in inboundInfo, allowFragment bool) bool {
+func (hm *HandshakeManager) sendResponse(via ViaSender, msg []byte, hostinfo *HostInfo, cached bool, in inboundInfo, allowFragment bool) {
 	if msg == nil {
-		return false
+		return
 	}
 
 	f := hm.f
@@ -1525,7 +1517,7 @@ func (hm *HandshakeManager) sendResponse(via ViaSender, msg []byte, hostinfo *Ho
 	send, err := hm.sendTo(via)
 	if err != nil {
 		f.l.Error("Failed to send handshake message", append(logFields, "error", err)...)
-		return false
+		return
 	}
 	if via.IsRelayed {
 		logFields = append(logFields, "relay", via.relayHI.vpnAddrs[0])
@@ -1548,14 +1540,13 @@ func (hm *HandshakeManager) sendResponse(via ViaSender, msg []byte, hostinfo *Ho
 	}
 	if err != nil {
 		f.l.Error("Failed to send handshake message", append(logFields, "error", err)...)
-		return false
+		return
 	}
 	if cookieSent {
 		f.l.Debug("Handshake response exceeds the amplification budget, asking the initiator to show its address", logFields...)
-		return false
+		return
 	}
 	f.l.Info("Handshake message sent", logFields...)
-	return true
 }
 
 // answerAlreadySeen answers a repeat of the msg1 existing answered (either a live

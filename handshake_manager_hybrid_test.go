@@ -544,7 +544,7 @@ func TestHybridForgedMsg2(t *testing.T) {
 		require.True(t, hm.buildInitialPacket(hh))
 
 		msg2, _ := forgedMsg2For(t, hh.outbound.msg)
-		hm.continueAsInitiator(via, hh, msg2, false)
+		hm.continueAsInitiator(via, hh, msg2)
 
 		// flynn/noise sends the static public key derived from forgedPriv in s, so the
 		// initiator rejects the forged msg2 at cert verification without sending msg3 or flushing.
@@ -579,7 +579,7 @@ func TestHybridForgedMsg2(t *testing.T) {
 		require.True(t, hm.buildInitialPacket(hh))
 
 		msg2, _ := forgedMsg2For(t, hh.outbound.msg)
-		hm.continueAsInitiator(via, hh, msg2, false)
+		hm.continueAsInitiator(via, hh, msg2)
 
 		assert.Nil(t, hm.queryVpnIp(respAddr))
 		assert.Nil(t, hm.queryIndex(hh.hostinfo.localIndexId))
@@ -594,33 +594,18 @@ func TestHybridForgedMsg2(t *testing.T) {
 	})
 }
 
-type timedPacket struct {
-	at   time.Time
-	data []byte
-}
-
-type timedRecordingConn struct {
-	udp.NoopConn
-	ch chan timedPacket
-}
-
-func (c *timedRecordingConn) WriteTo(b []byte, _ netip.AddrPort) error {
-	c.ch <- timedPacket{at: time.Now(), data: append([]byte(nil), b...)}
-	return nil
-}
-
-// TestHybridResponderMsg4 verifies the responder's spaced msg4 schedule on ix_hybrid completion,
-// skipping later copies when the initiator is heard or the tunnel is closed or replaced,
-// answering repeated msg3 (unfragmented and fragmented) with cached msg4, and leaving ix_psk0 unchanged.
+// TestHybridResponderMsg4 verifies that a completed hybrid responder sends a single unfragmented
+// msg4 regardless of fragment mode, answers repeated msg3 (unfragmented and fragmented) with
+// cached msg4 until the initiator is heard on the tunnel, and leaves ix_psk0 unchanged.
 func TestHybridResponderMsg4(t *testing.T) {
 	via := ViaSender{UdpAddr: netip.MustParseAddrPort("192.0.2.2:4242")}
 	initAddr := netip.MustParseAddr("10.0.0.2")
 
-	completeResponder := func(t *testing.T, repairDelay time.Duration) (*HandshakeManager, *timedRecordingConn, *HostInfo, *handshake.Machine, []byte, time.Time) {
+	completeResponder := func(t *testing.T, mode fragmentMode) (*HandshakeManager, *fragRecordingConn, *HostInfo, *handshake.Machine, []byte) {
 		t.Helper()
 		ca, responder, initiator := newHybridPeers(t)
 		hm, conn := newHybridTestManager(t, ca, responder)
-		hm.frag.Store(&fragmentConfig{mode: fragmentNever, repairDelay: repairDelay})
+		hm.frag.Store(&fragmentConfig{mode: mode, repairDelay: 20 * time.Millisecond})
 
 		msg1, im := hybridMsg1(t, ca, initiator)
 		var h1 header.H
@@ -628,24 +613,24 @@ func TestHybridResponderMsg4(t *testing.T) {
 		hm.beginHandshake(via, msg1, &h1, inboundInfo{validated: true})
 
 		sentMsg2 := conn.take()
-		require.Len(t, sentMsg2, 1)
-		msg3, res, err := im.ProcessPacket(nil, sentMsg2[0])
+		var msg2 []byte
+		if mode == fragmentNever {
+			require.Len(t, sentMsg2, 1)
+			msg2 = sentMsg2[0]
+		} else {
+			msg2 = decodeMsg2(t, sentMsg2)
+		}
+		msg3, res, err := im.ProcessPacket(nil, msg2)
 		require.NoError(t, err)
 		require.Nil(t, res)
-
-		tconn := &timedRecordingConn{ch: make(chan timedPacket, 16)}
-		hm.outside = tconn
-		hm.f.outside = tconn
-		hm.f.writers = []udp.Conn{tconn}
 
 		var h3 header.H
 		require.NoError(t, h3.Parse(msg3))
 		hm.HandleIncoming(via, msg3, &h3)
-		doneAt := time.Now()
 
 		hi := hm.mainHostMap.QueryVpnAddr(initAddr)
 		require.NotNil(t, hi, "responder tunnel must be live")
-		return hm, tconn, hi, im, msg3, doneAt
+		return hm, conn, hi, im, msg3
 	}
 
 	assertMsg4Header := func(t *testing.T, pkt []byte) {
@@ -678,158 +663,46 @@ func TestHybridResponderMsg4(t *testing.T) {
 		require.True(t, respHI.ConnectionState.heardFromPeer(4))
 	}
 
-	drainFor := func(ch <-chan timedPacket, d time.Duration) []timedPacket {
-		timer := time.NewTimer(d)
-		defer timer.Stop()
-		var got []timedPacket
-		for {
-			select {
-			case p := <-ch:
-				got = append(got, p)
-			case <-timer.C:
-				return got
-			}
-		}
+	for _, mode := range []fragmentMode{fragmentNever, fragmentAuto, fragmentAlways} {
+		t.Run("single unfragmented msg4 under "+mode.String(), func(t *testing.T) {
+			t.Parallel()
+			_, conn, _, im, _ := completeResponder(t, mode)
+
+			sent := conn.take()
+			require.Len(t, sent, 1, "responder sends exactly one msg4")
+			assertMsg4Header(t, sent[0])
+
+			time.Sleep(80 * time.Millisecond)
+			assert.Empty(t, conn.take(), "no delayed msg4 follow-ups or repair fragments")
+
+			out, res, err := im.ProcessPacket(nil, sent[0])
+			require.NoError(t, err)
+			require.Nil(t, out)
+			require.NotNil(t, res)
+		})
 	}
-
-	t.Run("three copies sent on default schedule", func(t *testing.T) {
-		t.Parallel()
-		delay := defaultHandshakeConfig.fragment.repairDelay
-		require.Equal(t, 10*time.Millisecond, delay)
-
-		_, tconn, _, im, _, doneAt := completeResponder(t, delay)
-
-		p1 := <-tconn.ch
-		assert.False(t, p1.at.After(doneAt), "first copy sent synchronously during completion")
-		assertMsg4Header(t, p1.data)
-
-		var p2, p3 timedPacket
-		select {
-		case p2 = <-tconn.ch:
-		case <-time.After(time.Second):
-			t.Fatal("timed out waiting for second msg4")
-		}
-		assertMsg4Header(t, p2.data)
-		assert.Equal(t, p1.data, p2.data)
-		assert.GreaterOrEqual(t, p2.at.Sub(p1.at), delay)
-
-		select {
-		case p3 = <-tconn.ch:
-		case <-time.After(time.Second):
-			t.Fatal("timed out waiting for third msg4")
-		}
-		assertMsg4Header(t, p3.data)
-		assert.Equal(t, p1.data, p3.data)
-		assert.GreaterOrEqual(t, p3.at.Sub(p1.at), 3*delay)
-		assert.GreaterOrEqual(t, p3.at.Sub(p2.at), 2*delay)
-
-		assert.Empty(t, drainFor(tconn.ch, 4*delay), "no fourth copy should be sent")
-
-		out, res, err := im.ProcessPacket(nil, p3.data)
-		require.NoError(t, err)
-		require.Nil(t, out)
-		require.NotNil(t, res)
-	})
-
-	t.Run("repair_delay of 0 sends all three copies at once", func(t *testing.T) {
-		t.Parallel()
-		_, tconn, _, im, _, _ := completeResponder(t, 0)
-
-		require.Len(t, tconn.ch, 3)
-		p1 := <-tconn.ch
-		p2 := <-tconn.ch
-		p3 := <-tconn.ch
-		assertMsg4Header(t, p1.data)
-		assert.Equal(t, p1.data, p2.data)
-		assert.Equal(t, p1.data, p3.data)
-		assert.Empty(t, drainFor(tconn.ch, 30*time.Millisecond))
-
-		_, res, err := im.ProcessPacket(nil, p1.data)
-		require.NoError(t, err)
-		require.NotNil(t, res)
-	})
-
-	t.Run("later copies skipped once initiator is heard before second copy", func(t *testing.T) {
-		t.Parallel()
-		const delay = 50 * time.Millisecond
-		_, tconn, hi, im, _, doneAt := completeResponder(t, delay)
-
-		p1 := <-tconn.ch
-		assert.False(t, p1.at.After(doneAt))
-		assertMsg4Header(t, p1.data)
-
-		completeInitiatorAndSend(t, im, p1.data, hi)
-		assert.Empty(t, drainFor(tconn.ch, 4*delay))
-	})
-
-	t.Run("third copy skipped once initiator is heard after second copy", func(t *testing.T) {
-		t.Parallel()
-		const delay = 50 * time.Millisecond
-		_, tconn, hi, im, _, doneAt := completeResponder(t, delay)
-
-		p1 := <-tconn.ch
-		assert.False(t, p1.at.After(doneAt))
-		assertMsg4Header(t, p1.data)
-
-		var p2 timedPacket
-		select {
-		case p2 = <-tconn.ch:
-		case <-time.After(time.Second):
-			t.Fatal("timed out waiting for second msg4")
-		}
-		assertMsg4Header(t, p2.data)
-
-		completeInitiatorAndSend(t, im, p2.data, hi)
-		assert.Empty(t, drainFor(tconn.ch, 3*delay))
-	})
-
-	t.Run("later copies skipped after tunnel is closed", func(t *testing.T) {
-		t.Parallel()
-		const delay = 50 * time.Millisecond
-		hm, tconn, hi, _, _, doneAt := completeResponder(t, delay)
-
-		p1 := <-tconn.ch
-		assert.False(t, p1.at.After(doneAt))
-		hm.f.closeTunnel(hi)
-		assert.Empty(t, drainFor(tconn.ch, 4*delay))
-	})
-
-	t.Run("later copies skipped after tunnel index is replaced", func(t *testing.T) {
-		t.Parallel()
-		const delay = 50 * time.Millisecond
-		hm, tconn, hi, _, _, doneAt := completeResponder(t, delay)
-
-		p1 := <-tconn.ch
-		assert.False(t, p1.at.After(doneAt))
-
-		hm.mainHostMap.Lock()
-		hm.mainHostMap.Indexes[hi.localIndexId] = &HostInfo{localIndexId: hi.localIndexId}
-		hm.mainHostMap.Unlock()
-
-		assert.Empty(t, drainFor(tconn.ch, 4*delay))
-	})
 
 	t.Run("repeated msg3 resends cached msg4", func(t *testing.T) {
 		t.Parallel()
-		hm, tconn, hi, im, msg3, _ := completeResponder(t, 0)
-		// Drain initial 3 copies.
-		require.Len(t, tconn.ch, 3)
-		wantMsg4 := (<-tconn.ch).data
-		<-tconn.ch
-		<-tconn.ch
+		hm, conn, hi, im, msg3 := completeResponder(t, fragmentNever)
+		sent := conn.take()
+		require.Len(t, sent, 1)
+		wantMsg4 := sent[0]
+		assertMsg4Header(t, wantMsg4)
 
 		// Unfragmented repeat draws cached msg4.
 		var h3 header.H
 		require.NoError(t, h3.Parse(msg3))
 		hm.HandleIncoming(via, msg3, &h3)
-		require.Len(t, tconn.ch, 1)
-		assert.Equal(t, wantMsg4, (<-tconn.ch).data)
+		sent = conn.take()
+		require.Len(t, sent, 1)
+		assert.Equal(t, wantMsg4, sent[0])
 
 		// Garbage unfragmented msg3 draws nothing.
 		bad := append([]byte(nil), msg3...)
 		bad[header.Len+5] ^= 1
 		hm.HandleIncoming(via, bad, &h3)
-		assert.Empty(t, tconn.ch)
+		assert.Empty(t, conn.take())
 
 		// Fragmented repeat: switch back to fragmentAuto. Trailing fragments arriving within
 		// the cooldown window after msg4 was sent draw nothing.
@@ -845,7 +718,7 @@ func TestHybridResponderMsg4(t *testing.T) {
 			require.NoError(t, ph.Parse(p))
 			hm.HandleIncoming(via, p, &ph)
 		}
-		assert.Empty(t, tconn.ch, "trailing msg3 fragments within cooldown must draw nothing")
+		assert.Empty(t, conn.take(), "trailing msg3 fragments within cooldown must draw nothing")
 
 		// Age past the cooldown so a retry burst is eligible.
 		hi.lastConfirmSentAt.Store(time.Now().Add(-2 * hm.confirmCooldown()).UnixNano())
@@ -856,7 +729,7 @@ func TestHybridResponderMsg4(t *testing.T) {
 		var bh header.H
 		require.NoError(t, bh.Parse(badFrag))
 		hm.HandleIncoming(via, badFrag, &bh)
-		assert.Empty(t, tconn.ch)
+		assert.Empty(t, conn.take())
 
 		// Once the cooldown has elapsed, a single matching fragment (e.g. a retry that lost
 		// its other fragments) immediately draws one cached msg4, and the rest of the burst
@@ -866,12 +739,13 @@ func TestHybridResponderMsg4(t *testing.T) {
 			var ph header.H
 			require.NoError(t, ph.Parse(p))
 			hm.HandleIncoming(via, p, &ph)
+			sent = conn.take()
 			if i == 0 {
-				require.Len(t, tconn.ch, 1, "first matching retry fragment must draw cached msg4")
-				got = (<-tconn.ch).data
+				require.Len(t, sent, 1, "first matching retry fragment must draw cached msg4")
+				got = sent[0]
 				assert.Equal(t, wantMsg4, got)
 			} else {
-				assert.Empty(t, tconn.ch, "remaining fragments in the same retry burst must draw nothing")
+				assert.Empty(t, sent, "remaining fragments in the same retry burst must draw nothing")
 			}
 		}
 
@@ -882,7 +756,7 @@ func TestHybridResponderMsg4(t *testing.T) {
 		var ph0 header.H
 		require.NoError(t, ph0.Parse(all[0]))
 		hm.HandleIncoming(via, all[0], &ph0)
-		assert.Empty(t, tconn.ch, "repeated msg3 after initiator is heard draws nothing")
+		assert.Empty(t, conn.take(), "repeated msg3 after initiator is heard draws nothing")
 	})
 
 	t.Run("ix_psk0 unchanged", func(t *testing.T) {
@@ -929,126 +803,6 @@ func TestHybridResponderMsg4(t *testing.T) {
 
 		time.Sleep(4 * delay)
 		assert.Empty(t, conn.take(), "ix_psk0 schedules no extra copies or timers")
-	})
-
-	t.Run("fragment always keeps msg4 unfragmented and respects confirmWanted", func(t *testing.T) {
-		t.Parallel()
-
-		assertUnfragMsg4 := func(t *testing.T, pkt []byte) []byte {
-			t.Helper()
-			var h header.H
-			require.NoError(t, h.Parse(pkt))
-			assert.Equal(t, header.Handshake, h.Type)
-			assert.Equal(t, header.HandshakeIX1MLKEM, h.Subtype)
-			assert.Equal(t, uint64(4), h.MessageCounter)
-			assert.Equal(t, uint32(777), h.RemoteIndex)
-			return pkt
-		}
-
-		completeAlways := func(t *testing.T, repairDelay time.Duration) (*HandshakeManager, *timedRecordingConn, *HostInfo, *handshake.Machine, []byte, time.Time) {
-			t.Helper()
-			ca, responder, initiator := newHybridPeers(t)
-			hm, conn := newHybridTestManager(t, ca, responder)
-			hm.frag.Store(&fragmentConfig{mode: fragmentAlways, repairDelay: repairDelay})
-
-			msg1, im := hybridMsg1(t, ca, initiator)
-			var h1 header.H
-			require.NoError(t, h1.Parse(msg1))
-			hm.beginHandshake(via, msg1, &h1, inboundInfo{validated: true})
-
-			msg2 := decodeMsg2(t, conn.take())
-			msg3, res, err := im.ProcessPacket(nil, msg2)
-			require.NoError(t, err)
-			require.Nil(t, res)
-
-			tconn := &timedRecordingConn{ch: make(chan timedPacket, 16)}
-			hm.outside = tconn
-			hm.f.outside = tconn
-			hm.f.writers = []udp.Conn{tconn}
-
-			var h3 header.H
-			require.NoError(t, h3.Parse(msg3))
-			hm.HandleIncoming(via, msg3, &h3)
-			doneAt := time.Now()
-
-			hi := hm.mainHostMap.QueryVpnAddr(initAddr)
-			require.NotNil(t, hi, "responder tunnel must be live")
-			return hm, tconn, hi, im, msg3, doneAt
-		}
-
-		t.Run("default schedule sends exactly 3 unfragmented copies", func(t *testing.T) {
-			t.Parallel()
-			const delay = 20 * time.Millisecond
-			_, tconn, _, im, _, doneAt := completeAlways(t, delay)
-
-			p1 := <-tconn.ch
-			assert.False(t, p1.at.After(doneAt))
-			m1 := assertUnfragMsg4(t, p1.data)
-
-			var p2, p3 timedPacket
-			select {
-			case p2 = <-tconn.ch:
-			case <-time.After(time.Second):
-				t.Fatal("timed out waiting for second msg4")
-			}
-			m2 := assertUnfragMsg4(t, p2.data)
-			assert.Equal(t, m1, m2)
-			assert.GreaterOrEqual(t, p2.at.Sub(p1.at), delay)
-
-			select {
-			case p3 = <-tconn.ch:
-			case <-time.After(time.Second):
-				t.Fatal("timed out waiting for third msg4")
-			}
-			m3 := assertUnfragMsg4(t, p3.data)
-			assert.Equal(t, m1, m3)
-			assert.GreaterOrEqual(t, p3.at.Sub(p2.at), 2*delay)
-
-			assert.Empty(t, drainFor(tconn.ch, 4*delay), "no extra repair or fourth copy should be sent")
-
-			out, res, err := im.ProcessPacket(nil, m3)
-			require.NoError(t, err)
-			require.Nil(t, out)
-			require.NotNil(t, res)
-		})
-
-		t.Run("no followups once initiator is heard", func(t *testing.T) {
-			t.Parallel()
-			const delay = 50 * time.Millisecond
-			_, tconn, hi, im, _, doneAt := completeAlways(t, delay)
-
-			p1 := <-tconn.ch
-			assert.False(t, p1.at.After(doneAt))
-			m1 := assertUnfragMsg4(t, p1.data)
-
-			completeInitiatorAndSend(t, im, m1, hi)
-			assert.Empty(t, drainFor(tconn.ch, 4*delay), "no follow-up copies may fire after initiator is heard")
-		})
-
-		t.Run("repair_delay 0 sends 3 copies and repeat msg3 sends 1", func(t *testing.T) {
-			t.Parallel()
-			hm, tconn, _, im, msg3, _ := completeAlways(t, 0)
-
-			require.Len(t, tconn.ch, 3)
-			m1 := assertUnfragMsg4(t, (<-tconn.ch).data)
-			m2 := assertUnfragMsg4(t, (<-tconn.ch).data)
-			m3 := assertUnfragMsg4(t, (<-tconn.ch).data)
-			assert.Equal(t, m1, m2)
-			assert.Equal(t, m1, m3)
-			assert.Empty(t, drainFor(tconn.ch, 30*time.Millisecond))
-
-			var h3 header.H
-			require.NoError(t, h3.Parse(msg3))
-			hm.HandleIncoming(via, msg3, &h3)
-			require.Len(t, tconn.ch, 1, "repeated msg3 sends exactly one unfragmented msg4")
-			m4 := assertUnfragMsg4(t, (<-tconn.ch).data)
-			assert.Equal(t, m1, m4)
-			assert.Empty(t, drainFor(tconn.ch, 30*time.Millisecond))
-
-			_, res, err := im.ProcessPacket(nil, m4)
-			require.NoError(t, err)
-			require.NotNil(t, res)
-		})
 	})
 }
 
