@@ -2,14 +2,11 @@ package handshake
 
 import (
 	"crypto"
-	"errors"
 	"fmt"
 
-	"github.com/DefinedNet/noise"
+	"github.com/flynn/noise"
 	"github.com/slackhq/nebula/cert"
 )
-
-var ErrInvalidKEMKey = errors.New("peer sent an invalid ML-KEM encapsulation key")
 
 // curveSuite is what a curve brings to a handshake beyond its certificate.
 type curveSuite struct {
@@ -17,9 +14,9 @@ type curveSuite struct {
 	// PKCS#11 module, nil when the curve has none.
 	dh       noise.DHFunc
 	dhPKCS11 noise.DHFunc
-	// newKEM, on a hybrid curve, expands a static KEM seed once and returns a function that makes the KEM for one
-	// handshake.
-	newKEM func(staticSeed []byte) (func() noise.KEMFunc, error)
+	// kem, on a hybrid curve, is the hybrid KEM its handshakes run. Its keys, the KEM key followed by the DH key, are
+	// laid out as the curve's host keys are.
+	kem noise.MLKEM
 	// fragmentationRequired marks a curve with a handshake message too big to travel as one packet at all: bigger
 	// than the largest datagram nebula reads, udp.MTU. A node on such a curve has to send and reassemble fragments.
 	fragmentationRequired bool

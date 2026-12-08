@@ -52,7 +52,7 @@ func newFuzzHybridMachine(tb testing.TB, cs *testCertState, verifier CertVerifie
 	m, err := NewMachine(
 		cert.Version2, cs.getCredential,
 		verifier, func() (uint32, error) { return localIndex, nil },
-		initiator, header.HandshakeIXHybrid,
+		initiator, header.HandshakeIX1MLKEM,
 	)
 	if err != nil {
 		tb.Fatalf("NewMachine: %v", err)
@@ -138,7 +138,7 @@ func assertKeysPair(t *testing.T, a, b *Result) {
 	}
 }
 
-// FuzzHybridMachine drives the 4-message HandshakeIXHybrid Machine with raw and
+// FuzzHybridMachine drives the 4-message HandshakeIX1MLKEM Machine with raw and
 // mutated packets at each stage (msg1, msg2, msg3, msg4), verifying:
 //   - ProcessPacket never panics on any input
 //   - neither side completes early or produces asymmetric keys

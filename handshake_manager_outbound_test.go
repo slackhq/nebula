@@ -72,7 +72,7 @@ func TestRetrySendsOutboundMessage(t *testing.T) {
 	assert.Nil(t, hm.queryIndex(99))
 }
 
-// awaitingMsg4HybridInitiator drives a real HandshakeIXHybrid initiator Machine through msg2->msg3,
+// awaitingMsg4HybridInitiator drives a real HandshakeIX1MLKEM initiator Machine through msg2->msg3,
 // leaving it waiting for msg4 before deriving transport keys.
 func awaitingMsg4HybridInitiator(t *testing.T) (*handshake.Machine, *handshake.Machine, []byte) {
 	t.Helper()
@@ -101,9 +101,9 @@ func awaitingMsg4HybridInitiator(t *testing.T) (*handshake.Machine, *handshake.M
 	initCred := makeCred("initiator", "10.0.0.1/24")
 	respCred := makeCred("responder", "10.0.0.2/24")
 
-	initM, err := handshake.NewMachine(cert.Version2, func(cert.Version) *handshake.Credential { return initCred }, verify, func() (uint32, error) { return 99, nil }, true, header.HandshakeIXHybrid)
+	initM, err := handshake.NewMachine(cert.Version2, func(cert.Version) *handshake.Credential { return initCred }, verify, func() (uint32, error) { return 99, nil }, true, header.HandshakeIX1MLKEM)
 	require.NoError(t, err)
-	respM, err := handshake.NewMachine(cert.Version2, func(cert.Version) *handshake.Credential { return respCred }, verify, func() (uint32, error) { return 7, nil }, false, header.HandshakeIXHybrid)
+	respM, err := handshake.NewMachine(cert.Version2, func(cert.Version) *handshake.Credential { return respCred }, verify, func() (uint32, error) { return 7, nil }, false, header.HandshakeIX1MLKEM)
 	require.NoError(t, err)
 
 	msg1, err := initM.Initiate(nil)
@@ -175,7 +175,7 @@ func TestAwaitingMsg4(t *testing.T) {
 
 	t.Run("a late or corrupt message does not kill the machine", func(t *testing.T) {
 		hm, hh, _, _ := awaiting(t)
-		bad := header.Encode(make([]byte, header.Len+50), header.Version, header.Handshake, header.HandshakeIXHybrid, 99, 2)
+		bad := header.Encode(make([]byte, header.Len+50), header.Version, header.Handshake, header.HandshakeIX1MLKEM, 99, 2)
 		hm.continueAsInitiator(via, hh, bad, false)
 		assert.Same(t, hh, hm.queryIndex(99), "a late copy of msg2 does not disturb it")
 		assert.False(t, hh.machine.Failed())

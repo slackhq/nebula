@@ -118,8 +118,8 @@ func fuzzDeliver(hm *HandshakeManager, via ViaSender, pkt []byte) {
 	if h.Type != header.Handshake {
 		return
 	}
-	// Clone so handleMessage / reassemble cannot alias caller slices.
-	hm.handleMessage(via, append([]byte(nil), pkt...), &h, inboundInfo{})
+	// Clone so HandleIncoming / reassemble cannot alias caller slices.
+	hm.HandleIncoming(via, append([]byte(nil), pkt...), &h)
 }
 
 func fuzzMutateWire(pkt, spec []byte) []byte {
@@ -186,7 +186,7 @@ func assertTunnelsMatch(t *testing.T, initHI, respHI *HostInfo) {
 }
 
 // FuzzHybridHandshakeNetwork drives an initiator and responder HandshakeManager
-// through the 4-message HandshakeIXHybrid exchange over an adversarial network
+// through the 4-message HandshakeIX1MLKEM exchange over an adversarial network
 // that drops, duplicates, reorders, corrupts, truncates, injects packets, and
 // triggers retries. Both unfragmented and fragmented transports are exercised.
 func FuzzHybridHandshakeNetwork(f *testing.F) {
@@ -401,8 +401,8 @@ func FuzzHybridResponderPackets(f *testing.F) {
 	f.Add(uint8(1), make([]byte, header.Len+16))
 	f.Add(uint8(2), make([]byte, header.Len+32))
 	for _, st := range []header.MessageSubType{
-		header.HandshakeIXHybrid,
-		header.HandshakeIXHybridFragmented,
+		header.HandshakeIX1MLKEM,
+		header.HandshakeIX1MLKEMFragmented,
 		header.HandshakeIXPSK0,
 	} {
 		for _, ctr := range []uint64{1, 2, 3, 4} {

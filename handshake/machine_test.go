@@ -5,7 +5,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/DefinedNet/noise"
+	"github.com/flynn/noise"
 	"github.com/slackhq/nebula/cert"
 	ct "github.com/slackhq/nebula/cert_test"
 	"github.com/slackhq/nebula/header"
@@ -104,7 +104,7 @@ func TestMachineProcessPacketErrors(t *testing.T) {
 		assert.False(t, m.Failed(), "short packet should not kill machine")
 	})
 
-	t.Run("noise decryption failure is recoverable", func(t *testing.T) {
+	t.Run("noise decryption failure is not fatal", func(t *testing.T) {
 		initCS := newTestCertState(t, ca, caKey, "init", []netip.Prefix{netip.MustParsePrefix("10.0.0.1/24")})
 		initM := newTestMachine(t, initCS, v, true, 100)
 		msg1, err := initM.Initiate(nil)
@@ -121,9 +121,27 @@ func TestMachineProcessPacketErrors(t *testing.T) {
 		}
 		_, _, err = initM.ProcessPacket(nil, corrupted)
 		require.Error(t, err)
-		assert.False(t, initM.Failed(), "noise failure should be recoverable")
+		assert.False(t, initM.Failed())
 
-		// And the machine should still complete a real handshake afterward.
+		_, _, err = initM.ProcessPacket(nil, resp)
+		require.NoError(t, err)
+	})
+
+	t.Run("noise short message is recoverable", func(t *testing.T) {
+		initCS := newTestCertState(t, ca, caKey, "init", []netip.Prefix{netip.MustParsePrefix("10.0.0.1/24")})
+		initM := newTestMachine(t, initCS, v, true, 100)
+		msg1, err := initM.Initiate(nil)
+		require.NoError(t, err)
+
+		respM := newTestMachine(t, cs, v, false, 200)
+		resp, _, err := respM.ProcessPacket(nil, msg1)
+		require.NoError(t, err)
+
+		// noise rejects a message too short for the pattern before processing it.
+		_, _, err = initM.ProcessPacket(nil, resp[:header.Len+8])
+		require.ErrorIs(t, err, noise.ErrHandshakeMessageRejected)
+		assert.False(t, initM.Failed(), "short noise message should not kill machine")
+
 		_, result, err := initM.ProcessPacket(nil, resp)
 		require.NoError(t, err)
 		require.NotNil(t, result, "initiator should complete on the legitimate response")

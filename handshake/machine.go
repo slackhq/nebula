@@ -2,11 +2,12 @@ package handshake
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"slices"
 	"time"
 
-	"github.com/DefinedNet/noise"
+	"github.com/flynn/noise"
 	"github.com/slackhq/nebula/cert"
 	"github.com/slackhq/nebula/header"
 )
@@ -68,6 +69,13 @@ type Machine struct {
 	remoteCertSet  bool
 	payloadSet     bool
 	failed         bool
+
+	// For patterns whose trailing confirm message is produced outside noise
+	// (e.g., flynn/noise ML-KEM patterns that have a fixed 3-message table),
+	// the initiator stashes transport keys here until msg4 decrypts.
+	pendingEKey *noise.CipherState
+	pendingDKey *noise.CipherState
+	confirmed   bool
 }
 
 // NewMachine creates a handshake state machine. The subtype determines both
@@ -157,7 +165,11 @@ func (m *Machine) RemoteIndex() uint32 {
 // MessageIndex returns the noise handshake message index, which equals the
 // wire counter of the most recently sent or received message.
 func (m *Machine) MessageIndex() int {
-	return m.hs.MessageIndex()
+	idx := m.hs.MessageIndex()
+	if m.confirmed {
+		idx++
+	}
+	return idx
 }
 
 // requireComplete checks that both a peer cert and payload have been received.
@@ -253,13 +265,19 @@ func (m *Machine) ProcessPacket(out, packet []byte) ([]byte, *Result, error) {
 		m.failed = true
 		return nil, nil, ErrInitiateNotCalled
 	}
+	if m.pendingDKey != nil {
+		return m.processConfirm(packet)
+	}
 
 	msg, cs1, cs2, err := m.hs.ReadMessage(nil, packet[header.Len:])
 	eKey, dKey := m.cipherStates(cs1, cs2)
 	if err != nil {
-		// Noise ReadMessage failed. The noise library checkpoints and rolls back
-		// on failure, so the Machine is still alive. The caller can retry with
-		// a different packet.
+		// noise leaves its state untouched when it rejects a message for its
+		// length, before processing it, so the caller can retry with a
+		// different packet. Any other failure leaves the noise state unusable.
+		if !errors.Is(err, noise.ErrHandshakeMessageRejected) {
+			m.failed = true
+		}
 		return nil, nil, fmt.Errorf("noise ReadMessage: %w", err)
 	}
 
@@ -281,6 +299,15 @@ func (m *Machine) ProcessPacket(out, packet []byte) ([]byte, *Result, error) {
 		if err := m.requireComplete(); err != nil {
 			return nil, nil, err
 		}
+		if m.myMsgFlags().confirm {
+			confirmOut, err := m.buildConfirm(out, eKey)
+			if err != nil {
+				m.failed = true
+				return nil, nil, err
+			}
+			m.confirmed = true
+			return confirmOut, m.completed(eKey, dKey), nil
+		}
 		return nil, m.completed(eKey, dKey), nil
 	}
 
@@ -299,10 +326,47 @@ func (m *Machine) ProcessPacket(out, packet []byte) ([]byte, *Result, error) {
 		if err := m.requireComplete(); err != nil {
 			return nil, nil, err
 		}
+		if m.myMsgFlags().confirm {
+			m.pendingEKey = ek
+			m.pendingDKey = dk
+			return out, nil, nil
+		}
 		return out, m.completed(ek, dk), nil
 	}
 
 	return out, nil, nil
+}
+
+func (m *Machine) buildConfirm(out []byte, eKey *noise.CipherState) ([]byte, error) {
+	start := len(out)
+	out = slices.Grow(out, header.Len+16)[:start+header.Len]
+	header.Encode(
+		out[start:],
+		header.Version, header.Handshake, m.subtype,
+		m.result.RemoteIndex,
+		uint64(m.hs.MessageIndex()+1),
+	)
+	out, err := eKey.Encrypt(out, m.hs.ChannelBinding(), nil)
+	if err != nil {
+		return nil, fmt.Errorf("confirm encrypt: %w", err)
+	}
+	return out, nil
+}
+
+func (m *Machine) processConfirm(packet []byte) ([]byte, *Result, error) {
+	pt, err := m.pendingDKey.Decrypt(nil, m.hs.ChannelBinding(), packet[header.Len:])
+	if err != nil {
+		return nil, nil, fmt.Errorf("confirm decrypt: %w", err)
+	}
+	if len(pt) != 0 {
+		m.failed = true
+		return nil, nil, ErrUnexpectedContent
+	}
+	ek, dk := m.pendingEKey, m.pendingDKey
+	m.pendingEKey = nil
+	m.pendingDKey = nil
+	m.confirmed = true
+	return nil, m.completed(ek, dk), nil
 }
 
 // cipherStates orders the cipher states noise returns, (cs1, cs2) with cs1 the
@@ -317,7 +381,7 @@ func (m *Machine) cipherStates(cs1, cs2 *noise.CipherState) (*noise.CipherState,
 func (m *Machine) completed(eKey, dKey *noise.CipherState) *Result {
 	m.result.EKey = eKey
 	m.result.DKey = dKey
-	m.result.MessageIndex = uint64(m.hs.MessageIndex())
+	m.result.MessageIndex = uint64(m.MessageIndex())
 	return m.result
 }
 
@@ -378,33 +442,15 @@ func (m *Machine) processPayload(msg []byte, flags msgFlags) error {
 	return nil
 }
 
-// hybridPeerStatic lays out the composite static key noise hands back, the
-// DH key of dhLen bytes followed by the KEM key, as a certificate on curve
-// does. A key that does not fit the curve is left as it is, for Recombine to
-// refuse.
-func hybridPeerStatic(curve cert.Curve, dhLen int, ps []byte) []byte {
-	if len(ps) < dhLen {
-		return ps
-	}
-	pk, err := cert.JoinHybridPublicKey(curve, ps[:dhLen], ps[dhLen:])
-	if err != nil {
-		return ps
-	}
-	return pk
-}
-
 func (m *Machine) validateCert(payload Payload) error {
 	cred := m.getCred(m.myVersion)
 	if cred == nil {
 		m.failed = true
 		return fmt.Errorf("%w: %v", ErrNoCredential, m.myVersion)
 	}
-	// PeerStatic builds a fresh composite key, DH || KEM, on every call for
-	// hybrid patterns, which a hybrid curve's certificate may lay out otherwise.
+	// On ML-KEM patterns PeerStatic is the composite key, KEM || DH, laid out
+	// as a hybrid curve's certificate lays it out.
 	peerStatic := m.hs.PeerStatic()
-	if m.withKEM {
-		peerStatic = hybridPeerStatic(cred.Cert.Curve(), cred.cipherSuite.DHLen(), peerStatic)
-	}
 	rc, err := cert.Recombine(
 		cert.Version(payload.CertVersion),
 		payload.Cert,

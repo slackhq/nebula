@@ -3,7 +3,7 @@ package handshake
 import (
 	"testing"
 
-	"github.com/DefinedNet/noise"
+	"github.com/flynn/noise"
 	"github.com/slackhq/nebula/cert"
 	"github.com/slackhq/nebula/header"
 	"github.com/stretchr/testify/assert"

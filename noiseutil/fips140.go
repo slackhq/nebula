@@ -15,7 +15,7 @@ import (
 	_ "crypto/tls"
 	_ "unsafe"
 
-	"github.com/DefinedNet/noise"
+	"github.com/flynn/noise"
 )
 
 // TODO: Use NewGCMWithCounterNonce or NewGCMForQUIC once available:

@@ -30,7 +30,7 @@ func hybridConfig() m {
 
 // isHybrid reports whether h is a hybrid handshake packet, a fragment or a cookie reply.
 func isHybrid(h *header.H) bool {
-	return h != nil && (h.Subtype == header.HandshakeIXHybrid || h.Subtype == header.HandshakeIXHybridFragmented)
+	return h != nil && (h.Subtype == header.HandshakeIX1MLKEM || h.Subtype == header.HandshakeIX1MLKEMFragmented)
 }
 
 // hybridTally counts handshake packets by pattern and message.
@@ -182,7 +182,7 @@ func TestHybridFragmentNever(t *testing.T) {
 	require.True(t, routeUntilTunnelData(t, r, theirControl, 5*time.Second, func(p *udp.Packet, _ *nebula.Control) router.ExitType {
 		var h header.H
 		if h.Parse(p.Data) == nil && h.Type == header.Handshake {
-			assert.Equal(t, header.HandshakeIXHybrid, h.Subtype, "a handshake message travelled as fragments")
+			assert.Equal(t, header.HandshakeIX1MLKEM, h.Subtype, "a handshake message travelled as fragments")
 			seen[h.MessageCounter]++
 		}
 		return router.KeepRouting
@@ -898,7 +898,7 @@ func TestHybridCookieUnderLoad(t *testing.T) {
 	t.Log("Flood them with the first fragment of msg1s nobody will finish")
 	for i := range 512 {
 		from := netip.AddrPortFrom(netip.AddrFrom4([4]byte{198, 18, byte(i >> 8), byte(i)}), 4242)
-		pkt := header.Encode(make([]byte, header.Len, header.Len+2000), header.Version, header.Handshake, header.HandshakeIXHybrid, 0, 1)
+		pkt := header.Encode(make([]byte, header.Len, header.Len+2000), header.Version, header.Handshake, header.HandshakeIX1MLKEM, 0, 1)
 		s, err := fragment.NewSender(append(pkt, make([]byte, 2000)...), uint32(i+1))
 		require.NoError(t, err)
 		pkts, _, err := s.Attempt(0)
@@ -932,7 +932,7 @@ func TestHybridCookieUnderLoad(t *testing.T) {
 	theirControl.Stop()
 }
 
-// TestHybridCrossingHandshakes has both peers initiate ix_hybrid simultaneously. Both must converge on a working
+// TestHybridCrossingHandshakes has both peers initiate ix1_mlkem simultaneously. Both must converge on a working
 // hybrid tunnel with no pending indexes left behind on either side.
 func TestHybridCrossingHandshakes(t *testing.T) {
 	t.Parallel()
@@ -1190,7 +1190,7 @@ func TestHybridAmplificationBounds(t *testing.T) {
 					// Inject a forged cookie reply from an off-path bystander IP while msg1 is in flight.
 					checkedCookie = true
 					cookie := make([]byte, header.Len, header.Len+fragment.CookieLen)
-					header.Encode(cookie, header.Version, header.Handshake, header.HandshakeIXHybridFragmented, initiatorIdx, 0)
+					header.Encode(cookie, header.Version, header.Handshake, header.HandshakeIX1MLKEMFragmented, initiatorIdx, 0)
 					cookie = append(cookie, make([]byte, fragment.CookieLen)...)
 					myControl.InjectUDPPacket(&udp.Packet{From: bystanderUdp, To: myUdp, Data: cookie})
 				}
@@ -1251,7 +1251,7 @@ func TestHybridAmplificationBounds(t *testing.T) {
 
 	// Garbage packet targeting the responder's index must draw zero bytes.
 	garbage := make([]byte, header.Len+128)
-	header.Encode(garbage, header.Version, header.Handshake, header.HandshakeIXHybrid, responderIdx, 3)
+	header.Encode(garbage, header.Version, header.Handshake, header.HandshakeIX1MLKEM, responderIdx, 3)
 	var garbageTx int
 	theirControl.InjectUDPPacket(&udp.Packet{From: bystanderUdp, To: theirUdp, Data: garbage})
 	r.RouteForAllExitFuncOrTimeout(100*time.Millisecond, func(p *udp.Packet, receiver *nebula.Control) router.ExitType {

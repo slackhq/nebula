@@ -7,7 +7,7 @@ import (
 
 	"github.com/slackhq/nebula/pkclient"
 
-	"github.com/DefinedNet/noise"
+	"github.com/flynn/noise"
 )
 
 // DHP256PKCS11 is the NIST P-256 ECDH function

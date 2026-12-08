@@ -30,8 +30,8 @@ how long repair fragments trail the data fragments; unset, it is a tenth of
 `handshakes.try_interval` (10ms by default). Both settings reload. With message metrics on
 (`stats.message_metrics`), fragment packets and cookie replies are counted in
 `messages.{tx,rx}.handshake_ixpsk0_fragmented` (and `handshake_xxpsk0_fragmented`), apart from
-the single-packet `handshake_ixpsk0`, and hybrid handshakes in `handshake_ixhybrid_fragmented` and
-`handshake_ixhybrid` likewise.
+the single-packet `handshake_ixpsk0`, and hybrid handshakes in `handshake_ix1mlkem_fragmented` and
+`handshake_ix1mlkem` likewise.
 
 `handshakes.fragment` governs hybrid handshakes as it does classical ones. Their first two messages
 are several kilobytes, so under `auto` they always travel as fragments, and under `never` each
@@ -48,7 +48,7 @@ was working.
 Each handshake pattern has a fragmented subtype of its own, its value with 0x80 added:
 `header.HandshakeIXPSK0Fragmented` (0x80, shown as `ix_psk0_fragmented`) for classical IX,
 `header.HandshakeXXPSK0Fragmented` (0x81) reserved alongside XX, and
-`header.HandshakeIXHybridFragmented` (0x83, `ix_hybrid_fragmented`) for hybrid IX. Every packet of
+`header.HandshakeIX1MLKEMFragmented` (0x83, `ix1_mlkem_fragmented`) for hybrid IX1. Every packet of
 a fragmented message is:
 
 ```
