@@ -19,7 +19,7 @@ messages are always several packets long, and works the same for classical ones.
 - `auto` (the default): a message too big for one packet (over 1200 bytes) goes as fragments,
   and so does a response to a msg1 that came as fragments, since its sender can reassemble them.
   Every other message goes as one packet, as before, so today's certificates see no change.
-- `always`: every handshake message goes as fragments.
+- `always`: every handshake message (except fixed-size confirmation messages) goes as fragments.
 - `never`: every message goes as one packet however big, and fragments from others are dropped
   unread: the node has no fragment support, as before this change. A node whose certificate is on
   a curve with a handshake message bigger than any packet nebula reads refuses to start with

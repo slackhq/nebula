@@ -931,28 +931,18 @@ func TestHybridResponderMsg4(t *testing.T) {
 		assert.Empty(t, conn.take(), "ix_psk0 schedules no extra copies or timers")
 	})
 
-	t.Run("fragment always sends three copies and respects confirmWanted", func(t *testing.T) {
+	t.Run("fragment always keeps msg4 unfragmented and respects confirmWanted", func(t *testing.T) {
 		t.Parallel()
 
-		decodeFragMsg4 := func(t *testing.T, pkt []byte) ([]byte, uint8) {
+		assertUnfragMsg4 := func(t *testing.T, pkt []byte) []byte {
 			t.Helper()
 			var h header.H
 			require.NoError(t, h.Parse(pkt))
 			assert.Equal(t, header.Handshake, h.Type)
-			assert.Equal(t, header.HandshakeIX1MLKEMFragmented, h.Subtype)
+			assert.Equal(t, header.HandshakeIX1MLKEM, h.Subtype)
 			assert.Equal(t, uint64(4), h.MessageCounter)
 			assert.Equal(t, uint32(777), h.RemoteIndex)
-
-			fh, sym, err := fragment.Parse(pkt[header.Len:])
-			require.NoError(t, err)
-			a, err := fragment.NewAssembly(fh)
-			require.NoError(t, err)
-			ready, err := a.Add(fh, sym)
-			require.NoError(t, err)
-			require.True(t, ready)
-			raw, err := a.Decode(make([]byte, header.Len))
-			require.NoError(t, err)
-			return reassembled(&h, raw), fh.Index
+			return pkt
 		}
 
 		completeAlways := func(t *testing.T, repairDelay time.Duration) (*HandshakeManager, *timedRecordingConn, *HostInfo, *handshake.Machine, []byte, time.Time) {
@@ -986,34 +976,32 @@ func TestHybridResponderMsg4(t *testing.T) {
 			return hm, tconn, hi, im, msg3, doneAt
 		}
 
-		t.Run("default schedule sends exactly 3 fragmented copies", func(t *testing.T) {
+		t.Run("default schedule sends exactly 3 unfragmented copies", func(t *testing.T) {
 			t.Parallel()
 			const delay = 20 * time.Millisecond
 			_, tconn, _, im, _, doneAt := completeAlways(t, delay)
 
 			p1 := <-tconn.ch
 			assert.False(t, p1.at.After(doneAt))
-			m1, idx1 := decodeFragMsg4(t, p1.data)
+			m1 := assertUnfragMsg4(t, p1.data)
 
 			var p2, p3 timedPacket
 			select {
 			case p2 = <-tconn.ch:
 			case <-time.After(time.Second):
-				t.Fatal("timed out waiting for second fragmented msg4")
+				t.Fatal("timed out waiting for second msg4")
 			}
-			m2, idx2 := decodeFragMsg4(t, p2.data)
+			m2 := assertUnfragMsg4(t, p2.data)
 			assert.Equal(t, m1, m2)
-			assert.NotEqual(t, idx1, idx2)
 			assert.GreaterOrEqual(t, p2.at.Sub(p1.at), delay)
 
 			select {
 			case p3 = <-tconn.ch:
 			case <-time.After(time.Second):
-				t.Fatal("timed out waiting for third fragmented msg4")
+				t.Fatal("timed out waiting for third msg4")
 			}
-			m3, idx3 := decodeFragMsg4(t, p3.data)
+			m3 := assertUnfragMsg4(t, p3.data)
 			assert.Equal(t, m1, m3)
-			assert.NotEqual(t, idx2, idx3)
 			assert.GreaterOrEqual(t, p3.at.Sub(p2.at), 2*delay)
 
 			assert.Empty(t, drainFor(tconn.ch, 4*delay), "no extra repair or fourth copy should be sent")
@@ -1024,17 +1012,17 @@ func TestHybridResponderMsg4(t *testing.T) {
 			require.NotNil(t, res)
 		})
 
-		t.Run("no repair or followups once initiator is heard", func(t *testing.T) {
+		t.Run("no followups once initiator is heard", func(t *testing.T) {
 			t.Parallel()
 			const delay = 50 * time.Millisecond
 			_, tconn, hi, im, _, doneAt := completeAlways(t, delay)
 
 			p1 := <-tconn.ch
 			assert.False(t, p1.at.After(doneAt))
-			m1, _ := decodeFragMsg4(t, p1.data)
+			m1 := assertUnfragMsg4(t, p1.data)
 
 			completeInitiatorAndSend(t, im, m1, hi)
-			assert.Empty(t, drainFor(tconn.ch, 4*delay), "no follow-up or repair fragments may fire after initiator is heard")
+			assert.Empty(t, drainFor(tconn.ch, 4*delay), "no follow-up copies may fire after initiator is heard")
 		})
 
 		t.Run("repair_delay 0 sends 3 copies and repeat msg3 sends 1", func(t *testing.T) {
@@ -1042,9 +1030,9 @@ func TestHybridResponderMsg4(t *testing.T) {
 			hm, tconn, _, im, msg3, _ := completeAlways(t, 0)
 
 			require.Len(t, tconn.ch, 3)
-			m1, _ := decodeFragMsg4(t, (<-tconn.ch).data)
-			m2, _ := decodeFragMsg4(t, (<-tconn.ch).data)
-			m3, _ := decodeFragMsg4(t, (<-tconn.ch).data)
+			m1 := assertUnfragMsg4(t, (<-tconn.ch).data)
+			m2 := assertUnfragMsg4(t, (<-tconn.ch).data)
+			m3 := assertUnfragMsg4(t, (<-tconn.ch).data)
 			assert.Equal(t, m1, m2)
 			assert.Equal(t, m1, m3)
 			assert.Empty(t, drainFor(tconn.ch, 30*time.Millisecond))
@@ -1052,8 +1040,8 @@ func TestHybridResponderMsg4(t *testing.T) {
 			var h3 header.H
 			require.NoError(t, h3.Parse(msg3))
 			hm.HandleIncoming(via, msg3, &h3)
-			require.Len(t, tconn.ch, 1, "repeated msg3 sends exactly one fragmented msg4")
-			m4, _ := decodeFragMsg4(t, (<-tconn.ch).data)
+			require.Len(t, tconn.ch, 1, "repeated msg3 sends exactly one unfragmented msg4")
+			m4 := assertUnfragMsg4(t, (<-tconn.ch).data)
 			assert.Equal(t, m1, m4)
 			assert.Empty(t, drainFor(tconn.ch, 30*time.Millisecond))
 

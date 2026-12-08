@@ -1219,12 +1219,12 @@ func (hm *HandshakeManager) continueAsResponder(via ViaSender, hh *HandshakeHost
 		"durationNs", time.Since(hh.startTime).Nanoseconds(),
 	)
 
-	// Send msg4 immediately without FEC repair (follow-ups are scheduled explicitly below
-	// and gated on confirmWanted) so a single lost packet does not stall the initiator until
-	// its msg3 retry.
+	// Send msg4 immediately as a single unfragmented packet and schedule two spaced
+	// follow-up copies below (gated on confirmWanted) so a single lost packet does not
+	// stall the initiator until its msg3 retry.
 	if response != nil {
 		hostinfo.lastConfirmSentAt.Store(time.Now().UnixNano())
-		if hm.sendResponse(via, response, hostinfo, false, inboundInfo{validated: true}, false) {
+		if hm.sendConfirm(via, response, hostinfo, false) {
 			hm.scheduleConfirmFollowups(via, response, hostinfo, result.MessageIndex)
 		}
 	}
@@ -1486,7 +1486,14 @@ func (hm *HandshakeManager) sendHandshakeResponse(via ViaSender, msg []byte, hos
 	hm.sendResponse(via, msg, hostinfo, cached, in, true)
 }
 
-func (hm *HandshakeManager) sendResponse(via ViaSender, msg []byte, hostinfo *HostInfo, cached bool, in inboundInfo, withRepair bool) bool {
+// sendConfirm sends a responder's confirmation message (e.g., msg4) as a single
+// unfragmented packet. Confirmation messages are a fixed 32 bytes and have their own
+// spaced follow-up schedule, so they are never fragmented even under fragment: always.
+func (hm *HandshakeManager) sendConfirm(via ViaSender, msg []byte, hostinfo *HostInfo, cached bool) bool {
+	return hm.sendResponse(via, msg, hostinfo, cached, inboundInfo{}, false)
+}
+
+func (hm *HandshakeManager) sendResponse(via ViaSender, msg []byte, hostinfo *HostInfo, cached bool, in inboundInfo, allowFragment bool) bool {
 	if msg == nil {
 		return false
 	}
@@ -1532,7 +1539,13 @@ func (hm *HandshakeManager) sendResponse(via ViaSender, msg []byte, hostinfo *Ho
 		hostinfo.relayState.InsertRelayTo(via.relayHI.vpnAddrs[0])
 		via.relayHI.relayState.UpdateRelayForByIdxState(via.relay.LocalIndex, Established)
 	}
-	cookieSent, err := hm.transmitResponse(via, msg, hostinfo, send, in, withRepair)
+	var cookieSent bool
+	if allowFragment {
+		cookieSent, err = hm.transmitResponse(via, msg, hostinfo, send, in)
+	} else {
+		hm.countSent([][]byte{msg})
+		err = send(msg)
+	}
 	if err != nil {
 		f.l.Error("Failed to send handshake message", append(logFields, "error", err)...)
 		return false
@@ -1600,7 +1613,7 @@ func (hm *HandshakeManager) answerRepeatMsg3(via ViaSender, remoteIndex uint32, 
 	if msg4 == nil || !bytes.Equal(cachedMsg3, msg3) {
 		return
 	}
-	hm.sendResponse(via, msg4, existing, true, inboundInfo{validated: true}, false)
+	hm.sendConfirm(via, msg4, existing, true)
 }
 
 // handleCheckAndCompleteError handles errors from CheckAndComplete.
