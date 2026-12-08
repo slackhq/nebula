@@ -24,6 +24,7 @@ jobs:
 
     - uses: actions/setup-go@v7
       with:
+        # Pin to the go.mod version so our compilation is stable and doesn't change with patch releases.
         go-version-file: go.mod
 
     - name: Install protoc
