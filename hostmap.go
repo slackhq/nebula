@@ -269,6 +269,11 @@ type HostInfo struct {
 	// handshake response, so every resend carries symbols it has not sent before.
 	handshakeNextSymbol atomic.Uint32
 
+	// lastConfirmSentAt holds the UnixNano timestamp of the last confirmation handshake message
+	// (e.g., msg4) sent for this tunnel, used to suppress trailing repair fragments of a msg3
+	// burst without requiring every fragment of a retry to arrive.
+	lastConfirmSentAt atomic.Int64
+
 	// nextLHQuery is the earliest we can ask the lighthouse for new information.
 	// This is used to limit lighthouse re-queries in chatty clients
 	nextLHQuery atomic.Int64

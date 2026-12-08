@@ -858,8 +858,8 @@ func TestHybridResponderMsg4(t *testing.T) {
 		hm.HandleIncoming(via, bad, &h3)
 		assert.Empty(t, tconn.ch)
 
-		// Fragmented repeat: switch back to fragmentAuto; a full attempt's worth of fragments
-		// (K + default repair) draws one cached msg4, while fewer fragments draw nothing.
+		// Fragmented repeat: switch back to fragmentAuto. Trailing fragments arriving within
+		// the cooldown window after msg4 was sent draw nothing.
 		hm.frag.Store(&fragmentConfig{mode: fragmentAuto})
 		s3, err := fragment.NewSender(msg3, 777)
 		require.NoError(t, err)
@@ -867,19 +867,17 @@ func TestHybridResponderMsg4(t *testing.T) {
 		require.NoError(t, err)
 		all := append(data, repair...)
 		require.GreaterOrEqual(t, len(all), 2)
-		for i, p := range all {
+		for _, p := range all {
 			var ph header.H
 			require.NoError(t, ph.Parse(p))
 			hm.HandleIncoming(via, p, &ph)
-			if i < len(all)-1 {
-				assert.Empty(t, tconn.ch, "fewer than a full attempt's fragments must draw nothing")
-			}
 		}
-		require.Len(t, tconn.ch, 1)
-		got := (<-tconn.ch).data
-		assert.Equal(t, wantMsg4, got)
+		assert.Empty(t, tconn.ch, "trailing msg3 fragments within cooldown must draw nothing")
 
-		// Spoofed/garbage msg3 fragment targeting responder index draws nothing.
+		// Age past the cooldown so a retry burst is eligible.
+		hi.lastConfirmSentAt.Store(time.Now().Add(-2 * hm.confirmCooldown()).UnixNano())
+
+		// A spoofed/garbage msg3 fragment draws nothing and does not reset the cooldown.
 		badFrag := append([]byte(nil), all[0]...)
 		badFrag[len(badFrag)-1] ^= 1
 		var bh header.H
@@ -887,9 +885,30 @@ func TestHybridResponderMsg4(t *testing.T) {
 		hm.HandleIncoming(via, badFrag, &bh)
 		assert.Empty(t, tconn.ch)
 
-		// Once the initiator completes and sends traffic, repeated msg3 draws nothing.
+		// Once the cooldown has elapsed, a single matching fragment (e.g. a retry that lost
+		// its other fragments) immediately draws one cached msg4, and the rest of the burst
+		// is suppressed by the refreshed cooldown.
+		var got []byte
+		for i, p := range all {
+			var ph header.H
+			require.NoError(t, ph.Parse(p))
+			hm.HandleIncoming(via, p, &ph)
+			if i == 0 {
+				require.Len(t, tconn.ch, 1, "first matching retry fragment must draw cached msg4")
+				got = (<-tconn.ch).data
+				assert.Equal(t, wantMsg4, got)
+			} else {
+				assert.Empty(t, tconn.ch, "remaining fragments in the same retry burst must draw nothing")
+			}
+		}
+
+		// Once the initiator completes and sends traffic, repeated msg3 draws nothing even past cooldown.
 		completeInitiatorAndSend(t, im, got, hi)
+		hi.lastConfirmSentAt.Store(time.Now().Add(-2 * hm.confirmCooldown()).UnixNano())
 		hm.HandleIncoming(via, msg3, &h3)
+		var ph0 header.H
+		require.NoError(t, ph0.Parse(all[0]))
+		hm.HandleIncoming(via, all[0], &ph0)
 		assert.Empty(t, tconn.ch, "repeated msg3 after initiator is heard draws nothing")
 	})
 

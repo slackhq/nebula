@@ -1231,6 +1231,7 @@ func (hm *HandshakeManager) continueAsResponder(via ViaSender, hh *HandshakeHost
 	// and gated on confirmWanted) so a single lost packet does not stall the initiator until
 	// its msg3 retry.
 	if response != nil {
+		hostinfo.lastConfirmSentAt.Store(time.Now().UnixNano())
 		if hm.sendResponse(via, response, hostinfo, false, inboundInfo{validated: true}, false) {
 			hm.scheduleConfirmFollowups(via, response, hostinfo, result.MessageIndex)
 		}

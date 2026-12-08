@@ -368,13 +368,11 @@ func (hh *HandshakeHostInfo) dropSlot(a *fragment.Assembly) {
 	}
 }
 
-// fragKey identifies one message's fragments in fragTable. stage separates
-// msg1 (0) from continuation repeats like msg3 (3) sharing the same FragID.
+// fragKey identifies one msg1 being reassembled.
 type fragKey struct {
 	addr   netip.AddrPort
 	relay  uint32
 	fragID uint32
-	stage  uint8
 }
 
 // fragSource groups msg1 reassemblies for the per-source quota: an IPv4 /32, an IPv6 /64, or one relay channel, and
@@ -512,18 +510,34 @@ func (hm *HandshakeManager) reassemble(via ViaSender, packet []byte, h *header.H
 		}
 		// A completed responder may receive fragments of a repeated msg3 if msg4 was lost.
 		if h.MessageCounter == 3 {
-			hm.answerRepeatContinuation(via, h, fh, sym, len(packet), time.Now())
+			hm.answerRepeatContinuation(via, h, fh, sym, time.Now())
 		}
 		return nil, in, false
 	}
 }
 
+// confirmCooldown returns how long a responder suppresses fragmented msg3 repeats
+// after sending msg4, covering trailing repair fragments from the same burst without
+// blocking a retry at tryInterval.
+func (hm *HandshakeManager) confirmCooldown() time.Duration {
+	tryInterval := hm.config.tryInterval
+	delay := hm.fragConfig().repairDelay
+	if tryInterval <= 0 {
+		return 2 * delay
+	}
+	cooldown := max(2*delay, tryInterval/2)
+	if cap := tryInterval * 3 / 4; cooldown > cap {
+		cooldown = cap
+	}
+	return cooldown
+}
+
 // answerRepeatContinuation handles a fragment of a repeated msg3 for a responder tunnel
-// that already completed. Like answerRepeat for msg1, fragments are matched against the
-// cached msg3 without reassembling and counted per path; every full attempt's worth of
-// fragments (K + default repair) resends cached msg4 once, so trailing repair from the
-// completing attempt draws nothing and each retry draws one msg4.
-func (hm *HandshakeManager) answerRepeatContinuation(via ViaSender, h *header.H, fh fragment.Header, sym []byte, received int, now time.Time) {
+// that already completed. Matching fragments are suppressed during the cooldown window
+// after msg4 was last sent (so trailing repair from the same burst draws nothing); once
+// the cooldown elapses, any single matching fragment resends cached msg4 once, even if
+// other fragments of that retry were lost.
+func (hm *HandshakeManager) answerRepeatContinuation(via ViaSender, h *header.H, fh fragment.Header, sym []byte, now time.Time) {
 	hostinfo := hm.mainHostMap.QueryIndex(h.RemoteIndex)
 	if hostinfo == nil || hostinfo.remoteIndexId != fh.FragID {
 		return
@@ -533,20 +547,24 @@ func (hm *HandshakeManager) answerRepeatContinuation(via ViaSender, h *header.H,
 	if msg3 == nil || msg4 == nil || hostinfo.ConnectionState == nil || hostinfo.ConnectionState.heardFromPeer(handshakeStage(msg4)) {
 		return
 	}
+	cooldown := hm.confirmCooldown()
+	nowNs := now.UnixNano()
+	last := hostinfo.lastConfirmSentAt.Load()
+	if elapsed := nowNs - last; elapsed >= 0 && elapsed < int64(cooldown) {
+		return
+	}
+	if !via.IsRelayed && !hm.lightHouse.GetRemoteAllowList().AllowAll(hostinfo.vpnAddrs, via.UdpAddr.Addr()) {
+		hm.f.l.Debug("lighthouse.remote_allow_list denied incoming handshake",
+			"vpnAddrs", hostinfo.vpnAddrs, "from", via)
+		return
+	}
 	if !fragment.Matches(msg3, fh, sym) {
 		return
 	}
-	l, err := fh.Layout()
-	if err != nil {
+	if !hostinfo.lastConfirmSentAt.CompareAndSwap(last, nowNs) {
 		return
 	}
-	key, _ := fragKeyFor(via, fh.FragID)
-	key.stage = 3
-	stride := l.K + fragment.DefaultRepair(l.K)
-	if _, answer := hm.fragTable.Repeat(key, now, received, stride); !answer {
-		return
-	}
-	hm.answerRepeatMsg3(via, hostinfo)
+	hm.sendResponse(via, msg4, hostinfo, true, inboundInfo{validated: true}, false)
 }
 
 // answerRepeat takes a msg1 fragment of a handshake this node already answered as responder: one matching the msg1
