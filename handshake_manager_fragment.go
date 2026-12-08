@@ -522,8 +522,8 @@ func (hm *HandshakeManager) answerRepeatContinuation(via ViaSender, h *header.H,
 	if hostinfo == nil || hostinfo.remoteIndexId != fh.FragID {
 		return
 	}
-	msg3 := hostinfo.HandshakePacket[handshakePacketStage3]
-	msg4 := hostinfo.HandshakePacket[handshakePacketStage4]
+	msg3 := hostinfo.HandshakePacket[handshakePacketMsg3]
+	msg4 := hostinfo.HandshakePacket[handshakePacketMsg4]
 	if msg3 == nil || msg4 == nil || hostinfo.ConnectionState == nil || hostinfo.ConnectionState.heardFromPeer(handshakeStage(msg4)) {
 		return
 	}
@@ -571,8 +571,8 @@ func (hm *HandshakeManager) answerRepeat(via ViaSender, key fragKey, fh fragment
 // pending responder waiting for its follow-up message), matched by FragID and symbol content.
 func (hm *HandshakeManager) answeredMsg1(fh fragment.Header, sym []byte) *HostInfo {
 	answered := func(hostinfo *HostInfo) bool {
-		return hostinfo != nil && hostinfo.HandshakePacket[handshakePacketStage2] != nil &&
-			fragment.Matches(hostinfo.HandshakePacket[handshakePacketStage0], fh, sym)
+		return hostinfo != nil && hostinfo.HandshakePacket[handshakePacketMsg2] != nil &&
+			fragment.Matches(hostinfo.HandshakePacket[handshakePacketMsg1], fh, sym)
 	}
 	if hostinfo := hm.mainHostMap.QueryReverseIndex(fh.FragID); answered(hostinfo) {
 		return hostinfo

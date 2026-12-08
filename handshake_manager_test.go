@@ -374,11 +374,10 @@ func newRemotesRaceFixture(t *testing.T, vpnAddr netip.Addr) (*HandshakeManager,
 	hm.f = f
 
 	established := &HostInfo{
-		vpnAddrs:        []netip.Addr{vpnAddr},
-		localIndexId:    1,
-		remoteIndexId:   101,
-		remotes:         lh.QueryCache([]netip.Addr{vpnAddr}),
-		HandshakePacket: map[uint8][]byte{},
+		vpnAddrs:      []netip.Addr{vpnAddr},
+		localIndexId:  1,
+		remoteIndexId: 101,
+		remotes:       lh.QueryCache([]netip.Addr{vpnAddr}),
 	}
 	mainHM.Lock()
 	mainHM.unlockedAddHostInfo(established, f)
@@ -583,7 +582,7 @@ func TestContinueAsResponderRemoteAllowList(t *testing.T) {
 		remoteIndexId:   11,
 		vpnAddrs:        []netip.Addr{peer},
 		remotes:         hm.lightHouse.QueryCache([]netip.Addr{peer}),
-		HandshakePacket: map[uint8][]byte{handshakePacketStage0: msg1[header.Len:]},
+		HandshakePacket: [handshakePacketCount][]byte{handshakePacketMsg1: msg1[header.Len:]},
 	}
 	hostinfo.SetRemote(initialRemote)
 

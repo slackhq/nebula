@@ -6,6 +6,8 @@ import (
 	"crypto/mlkem"
 	"encoding/binary"
 	"net/netip"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -363,7 +365,7 @@ func TestHybridInitiates(t *testing.T) {
 	ca, responder, _ := newHybridPeers(t)
 	hm, _ := newHybridTestManager(t, ca, responder)
 	newAttempt := func() *HandshakeHostInfo {
-		hh := &HandshakeHostInfo{hostinfo: &HostInfo{vpnAddrs: []netip.Addr{netip.MustParseAddr("10.0.0.2")}, HandshakePacket: map[uint8][]byte{}}}
+		hh := &HandshakeHostInfo{hostinfo: &HostInfo{vpnAddrs: []netip.Addr{netip.MustParseAddr("10.0.0.2")}}}
 		require.True(t, hm.buildInitialPacket(hh))
 		assert.Equal(t, header.HandshakeIXHybrid, hh.machine.Subtype())
 		return hh
@@ -936,4 +938,59 @@ func TestHybridResponderMsg4(t *testing.T) {
 		time.Sleep(4 * delay)
 		assert.Empty(t, conn.take(), "ix_psk0 schedules no extra copies or timers")
 	})
+}
+
+// TestHybridResponderConcurrentMsg1Lookup verifies that completing a pending responder on msg3
+// does not race with concurrent msg1 repeat lookups reading HandshakePacket from hm.indexes.
+func TestHybridResponderConcurrentMsg1Lookup(t *testing.T) {
+	ca, responder, initiator := newHybridPeers(t)
+	via := ViaSender{UdpAddr: netip.MustParseAddrPort("192.0.2.2:4242")}
+	initAddr := netip.MustParseAddr("10.0.0.2")
+
+	for range 20 {
+		hm, conn := newHybridTestManager(t, ca, responder)
+		hm.frag.Store(&fragmentConfig{mode: fragmentNever})
+
+		msg1, im := hybridMsg1(t, ca, initiator)
+		var h1 header.H
+		require.NoError(t, h1.Parse(msg1))
+		hm.beginHandshake(via, msg1, &h1, inboundInfo{validated: true})
+
+		sentMsg2 := conn.take()
+		require.Len(t, sentMsg2, 1)
+		msg3, res, err := im.ProcessPacket(nil, sentMsg2[0])
+		require.NoError(t, err)
+		require.Nil(t, res)
+
+		s1, err := fragment.NewSender(msg1, 777)
+		require.NoError(t, err)
+		frags, _, err := s1.Attempt(0)
+		require.NoError(t, err)
+		fh1, sym1, err := fragment.Parse(frags[0][header.Len:])
+		require.NoError(t, err)
+
+		var done atomic.Bool
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			for !done.Load() {
+				hm.alreadyAnswered(initAddr, msg1[header.Len:])
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			for !done.Load() {
+				hm.answeredMsg1(fh1, sym1)
+			}
+		}()
+
+		var h3 header.H
+		require.NoError(t, h3.Parse(msg3))
+		hm.HandleIncoming(via, msg3, &h3)
+		done.Store(true)
+		wg.Wait()
+
+		require.NotNil(t, hm.mainHostMap.QueryVpnAddr(initAddr))
+	}
 }

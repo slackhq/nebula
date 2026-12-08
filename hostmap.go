@@ -263,7 +263,7 @@ type HostInfo struct {
 
 	// HandshakePacket records the packets used to create this hostinfo
 	// We need these to avoid replayed handshake packets creating new hostinfos which causes churn
-	HandshakePacket map[uint8][]byte
+	HandshakePacket [handshakePacketCount][]byte
 
 	// handshakeNextSymbol is the next fragment symbol index a responder offers when it resends a fragmented
 	// handshake response, so every resend carries symbols it has not sent before.
