@@ -739,10 +739,15 @@ func newFragCookies(now time.Time) *fragCookies {
 }
 
 func (c *fragCookies) rotate(now time.Time) {
-	if now.Sub(c.rotatedAt) < fragCookieRotate {
+	elapsed := now.Sub(c.rotatedAt)
+	if elapsed < fragCookieRotate {
 		return
 	}
-	c.secrets[1] = c.secrets[0]
+	if elapsed >= 2*fragCookieRotate {
+		_, _ = rand.Read(c.secrets[1][:])
+	} else {
+		c.secrets[1] = c.secrets[0]
+	}
 	_, _ = rand.Read(c.secrets[0][:])
 	c.rotatedAt = now
 }
