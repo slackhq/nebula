@@ -42,7 +42,7 @@ type hybridTally struct {
 }
 
 func (ht *hybridTally) observe(p *udp.Packet) {
-	h, _, _ := handshakeOf(p)
+	h, _ := handshakeOf(p)
 	if h == nil {
 		return
 	}
@@ -219,7 +219,7 @@ func TestHybridAndClassicalNeverMeet(t *testing.T) {
 	route := func(to *nebula.Control) bool {
 		return routeUntilTunnelData(t, r, to, time.Second, func(p *udp.Packet, _ *nebula.Control) router.ExitType {
 			tally.observe(p)
-			if h, _, _ := handshakeOf(p); h != nil && h.MessageCounter >= 2 {
+			if h, _ := handshakeOf(p); h != nil && h.MessageCounter >= 2 {
 				msg2++
 			}
 			return router.KeepRouting
@@ -296,7 +296,7 @@ func TestHybridNeverConfirmed(t *testing.T) {
 	var recvErrors, dropped int
 	myControl.InjectTunPacket(BuildTunUDPPacket(theirVpn[0].Addr(), 80, myVpn[0].Addr(), 80, []byte("Hi from me")))
 	r.RouteForAllExitFuncOrTimeout(2500*time.Millisecond, func(p *udp.Packet, receiver *nebula.Control) router.ExitType {
-		if h, fh, _ := handshakeOf(p); fh != nil && h.MessageCounter == 3 {
+		if h, fh := handshakeOf(p); fh != nil && h.MessageCounter == 3 {
 			dropped++
 			return router.Drop
 		}
@@ -343,7 +343,7 @@ func TestHybridRelays(t *testing.T) {
 	myControl.InjectTunPacket(BuildTunUDPPacket(theirVpnIpNet[0].Addr(), 80, myVpnIpNet[0].Addr(), 80, []byte("Hi from me")))
 	require.True(t, routeUntilTunnelData(t, r, theirControl, 10*time.Second, func(p *udp.Packet, _ *nebula.Control) router.ExitType {
 		if isRelayed(p) {
-			if h, fh, _ := handshakeOf(p); isHybrid(h) && fh != nil {
+			if h, fh := handshakeOf(p); isHybrid(h) && fh != nil {
 				assert.LessOrEqual(t, len(p.Data), fragment.MaxPacketLen+32, "a relayed fragment fits the IPv6 minimum MTU")
 				if h.MessageCounter == 3 {
 					relayedMsg3++
@@ -418,7 +418,7 @@ func TestHybridWrongResponder(t *testing.T) {
 	var classical []string
 	myControl.InjectTunPacket(BuildTunUDPPacket(theirVpn[0].Addr(), 80, myVpn[0].Addr(), 80, []byte("Hi from me")))
 	observe := func(p *udp.Packet, receiver *nebula.Control) {
-		if h, fh, _ := handshakeOf(p); h != nil {
+		if h, fh := handshakeOf(p); h != nil {
 			switch {
 			case !isHybrid(h):
 				classical = append(classical, fmt.Sprintf("counter=%d to=%s", h.MessageCounter, p.To))
@@ -500,7 +500,7 @@ func TestHybridMsg2LostDirect(t *testing.T) {
 	var relayedMsg1, directMsg2, relayedMsg2 int
 	myControl.InjectTunPacket(BuildTunUDPPacket(theirVpn[0].Addr(), 80, myVpn[0].Addr(), 80, []byte("Hi from me")))
 	require.True(t, routeUntilTunnelData(t, r, theirControl, 10*time.Second, func(p *udp.Packet, receiver *nebula.Control) router.ExitType {
-		h, fh, _ := handshakeOf(p)
+		h, fh := handshakeOf(p)
 		if !isHybrid(h) || fh == nil {
 			return router.KeepRouting
 		}
@@ -581,7 +581,7 @@ func TestHybridRelayPromotion(t *testing.T) {
 
 	myControl.InjectTunPacket(BuildTunUDPPacket(theirVpn[0].Addr(), 80, myVpn[0].Addr(), 80, []byte("first")))
 	require.True(t, routeUntilTunnelData(t, r, theirControl, 10*time.Second, func(p *udp.Packet, receiver *nebula.Control) router.ExitType {
-		if h, fh, _ := handshakeOf(p); isHybrid(h) && fh != nil && h.MessageCounter == 2 && !isRelayed(p) && p.From == theirUdp && receiver == myControl {
+		if h, fh := handshakeOf(p); isHybrid(h) && fh != nil && h.MessageCounter == 2 && !isRelayed(p) && p.From == theirUdp && receiver == myControl {
 			return router.Drop
 		}
 		return router.KeepRouting
@@ -626,7 +626,7 @@ func TestHybridHandshakeLoss(t *testing.T) {
 	dropped := 0
 	myControl.InjectTunPacket(BuildTunUDPPacket(theirVpn[0].Addr(), 80, myVpn[0].Addr(), 80, []byte("Hi from me")))
 	require.True(t, routeUntilTunnelData(t, r, theirControl, 5*time.Second, func(p *udp.Packet, _ *nebula.Control) router.ExitType {
-		if h, fh, _ := handshakeOf(p); isHybrid(h) && fh != nil {
+		if h, fh := handshakeOf(p); isHybrid(h) && fh != nil {
 			// Two data fragments of msg1, and the first of msg2.
 			if (h.MessageCounter == 1 && int(fh.Index) < 2) || (h.MessageCounter == 2 && fh.Index == 0) {
 				dropped++
@@ -659,7 +659,7 @@ func TestHybridResendFreshSymbols(t *testing.T) {
 	fragIDs := map[uint32]bool{}
 	myControl.InjectTunPacket(BuildTunUDPPacket(theirVpn[0].Addr(), 80, myVpn[0].Addr(), 80, []byte("Hi from me")))
 	require.True(t, routeUntilTunnelData(t, r, theirControl, 10*time.Second, func(p *udp.Packet, _ *nebula.Control) router.ExitType {
-		h, fh, _ := handshakeOf(p)
+		h, fh := handshakeOf(p)
 		switch {
 		case fh != nil && h.MessageCounter == 2 && fh.Index < 10:
 			fragIDs[fh.FragID] = true
@@ -739,7 +739,7 @@ func TestHybridCookieUnderLoad(t *testing.T) {
 	var cookieReplies, msg2, withCookie int
 	myControl.InjectTunPacket(BuildTunUDPPacket(theirVpn[0].Addr(), 80, myVpn[0].Addr(), 80, []byte("Hi from me")))
 	require.True(t, routeUntilTunnelData(t, r, theirControl, 5*time.Second, func(p *udp.Packet, _ *nebula.Control) router.ExitType {
-		if h, fh, _ := handshakeOf(p); isHybrid(h) {
+		if h, fh := handshakeOf(p); isHybrid(h) {
 			switch {
 			case h.MessageCounter == 0:
 				cookieReplies++
@@ -845,11 +845,11 @@ func TestHybridWrongResponderPreservesTunnel(t *testing.T) {
 			if isType(p, header.CloseTunnel) {
 				closeToOther++
 			}
-			if h, _, _ := handshakeOf(p); h != nil && h.MessageCounter == 3 {
+			if h, _ := handshakeOf(p); h != nil && h.MessageCounter == 3 {
 				msg3ToOther++
 			}
 		}
-		if h, _, _ := handshakeOf(p); h != nil && h.MessageCounter == 2 && p.From == theirUdp && !droppedFirstThemMsg2 {
+		if h, _ := handshakeOf(p); h != nil && h.MessageCounter == 2 && p.From == theirUdp && !droppedFirstThemMsg2 {
 			droppedFirstThemMsg2 = true
 			return router.Drop
 		}
@@ -886,7 +886,7 @@ func TestHybridResponderExpiresWhileConfirming(t *testing.T) {
 	var recvErrors int
 	myControl.InjectTunPacket(BuildTunUDPPacket(theirVpn[0].Addr(), 80, myVpn[0].Addr(), 80, []byte("Hi from me")))
 	r.RouteForAllExitFuncOrTimeout(1500*time.Millisecond, func(p *udp.Packet, _ *nebula.Control) router.ExitType {
-		if h, _, _ := handshakeOf(p); h != nil && h.MessageCounter == 3 {
+		if h, _ := handshakeOf(p); h != nil && h.MessageCounter == 3 {
 			return router.Drop
 		}
 		if isType(p, header.RecvError) {
@@ -919,7 +919,7 @@ func TestHybridLateFragments(t *testing.T) {
 
 	myControl.InjectTunPacket(BuildTunUDPPacket(theirVpn[0].Addr(), 80, myVpn[0].Addr(), 80, []byte("Hi from me")))
 	require.True(t, routeUntilTunnelData(t, r, theirControl, 5*time.Second, func(p *udp.Packet, _ *nebula.Control) router.ExitType {
-		if h, fh, _ := handshakeOf(p); fh != nil {
+		if h, fh := handshakeOf(p); fh != nil {
 			switch {
 			case h.MessageCounter == 1 && lateMsg1 == nil:
 				lateMsg1 = clonePkt(p)
@@ -1006,7 +1006,7 @@ func TestHybridAmplificationBounds(t *testing.T) {
 			toVictimBytes += len(p.Data)
 			return router.Drop
 		}
-		if h, fh, _ := handshakeOf(p); fh != nil {
+		if h, fh := handshakeOf(p); fh != nil {
 			switch h.MessageCounter {
 			case 1:
 				msg1RxBytes += len(p.Data)
@@ -1035,7 +1035,7 @@ func TestHybridAmplificationBounds(t *testing.T) {
 			toVictimBytes += len(p.Data)
 			return router.Drop
 		}
-		if h, fh, _ := handshakeOf(p); fh != nil && h.MessageCounter == 2 {
+		if h, fh := handshakeOf(p); fh != nil && h.MessageCounter == 2 {
 			msg2TxBytes += len(p.Data)
 		}
 		return router.KeepRouting
