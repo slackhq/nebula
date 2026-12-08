@@ -56,6 +56,7 @@ func newHybridTestManager(t *testing.T, ca cert.Certificate, cs *CertState) (*Ha
 	require.NoError(t, err)
 	hm.f.connectionManager = cm
 	hm.f.connectionManager.intf = hm.f
+	hm.f.relayManager = NewRelayManager(t.Context(), test.NewLogger(), hm.mainHostMap, conf)
 	hm.f.writers = []udp.Conn{conn}
 	return hm, conn
 }
@@ -858,5 +859,148 @@ func TestHybridResponderConcurrentMsg1Lookup(t *testing.T) {
 		wg.Wait()
 
 		require.NotNil(t, hm.mainHostMap.QueryVpnAddr(initAddr))
+	}
+}
+
+// TestHybridMsg1DoesNotPoisonRemoteList verifies that an unauthenticated hybrid msg1 does not
+// call LearnRemote or create/mutate entries in the shared lighthouse RemoteList before msg3
+// proves possession of the peer's static key.
+func TestHybridMsg1DoesNotPoisonRemoteList(t *testing.T) {
+	ca, responder, initiator := newHybridPeers(t)
+	hm, conn := newHybridTestManager(t, ca, responder)
+	hm.frag.Store(&fragmentConfig{mode: fragmentNever})
+
+	initAddr := netip.MustParseAddr("10.0.0.2")
+	realRemote := netip.MustParseAddrPort("192.0.2.10:4242")
+	attackerRemote := netip.MustParseAddrPort("198.51.100.99:4242")
+
+	// Pre-populate the lighthouse cache with the peer's real learned remote.
+	rl := hm.lightHouse.QueryCache([]netip.Addr{initAddr})
+	rl.LearnRemote(initAddr, realRemote)
+	require.Equal(t, []netip.AddrPort{realRemote}, rl.CopyAddrs(nil))
+
+	// Deliver an unauthenticated msg1 from attackerRemote claiming initAddr.
+	msg1, im := hybridMsg1(t, ca, initiator)
+	var h1 header.H
+	require.NoError(t, h1.Parse(msg1))
+	hm.beginHandshake(ViaSender{UdpAddr: attackerRemote}, msg1, &h1, inboundInfo{validated: true})
+
+	require.Equal(t, 1, pendingResponders(hm))
+	for _, hh := range hm.indexes {
+		assert.Nil(t, hh.hostinfo.remotes, "pending responder must not attach shared RemoteList on unauthenticated msg1")
+	}
+	assert.Equal(t, []netip.AddrPort{realRemote}, rl.CopyAddrs(nil), "unauthenticated msg1 must not poison learned remotes")
+
+	// Complete the handshake with an authenticated msg3 from a new real path; only now should
+	// the remote be learned on the shared RemoteList.
+	sentMsg2 := conn.take()
+	require.Len(t, sentMsg2, 1)
+	msg3, res, err := im.ProcessPacket(nil, sentMsg2[0])
+	require.NoError(t, err)
+	require.Nil(t, res)
+
+	newRealRemote := netip.MustParseAddrPort("192.0.2.20:4242")
+	var h3 header.H
+	require.NoError(t, h3.Parse(msg3))
+	hm.HandleIncoming(ViaSender{UdpAddr: newRealRemote}, msg3, &h3)
+
+	require.NotNil(t, hm.mainHostMap.QueryVpnAddr(initAddr))
+	assert.Contains(t, rl.CopyAddrs(nil), newRealRemote, "authenticated msg3 should learn the peer's remote")
+	assert.NotContains(t, rl.CopyAddrs(nil), attackerRemote, "unauthenticated msg1 remote must never enter RemoteList")
+}
+
+// TestHybridUnauthenticatedMsg2DoesNotBlockRemote verifies that an unauthenticated IX1+MLKEM
+// msg2 carrying a wrong peer's cert or this node's own cert never permanently blocks via on the
+// shared RemoteList and never drops queued packets: instead it restarts the handshake with via
+// ignored only for that attempt.
+func TestHybridUnauthenticatedMsg2DoesNotBlockRemote(t *testing.T) {
+	ca, _, caKey, _ := cert_test.NewTestCaCert(cert.Version2, cert.Curve_Ed25519_MLKEM768_MLDSA65, time.Time{}, time.Time{}, nil, nil, nil)
+	mk := func(name, network string) *CertState {
+		c, _, keyPEM, _ := cert_test.NewTestCert(cert.Version2, cert.Curve_Ed25519_MLKEM768_MLDSA65, ca, caKey, name, time.Time{}, time.Time{}, []netip.Prefix{netip.MustParsePrefix(network)}, nil, nil)
+		key, _, curve, err := cert.UnmarshalPrivateKeyFromPEM(keyPEM)
+		require.NoError(t, err)
+		cs, err := newCertState(cert.Version2, nil, c, false, curve, key, "aes")
+		require.NoError(t, err)
+		return cs
+	}
+	initCS := mk("initiator", "10.0.0.2/24")
+	otherCS := mk("other", "10.0.0.3/24")
+	respAddr := netip.MustParseAddr("10.0.0.1")
+	peerVia := ViaSender{UdpAddr: netip.MustParseAddrPort("192.0.2.1:4242")}
+	altVia := ViaSender{UdpAddr: netip.MustParseAddrPort("192.0.2.2:4242")}
+
+	pool := cert.NewCAPool()
+	require.NoError(t, pool.AddCA(ca))
+	verifier := func(c cert.Certificate) (*cert.CachedCertificate, error) {
+		return pool.VerifyCertificate(time.Now(), c)
+	}
+
+	buildMsg2 := func(t *testing.T, responderCS *CertState, msg1 []byte) []byte {
+		t.Helper()
+		rm, err := handshake.NewMachine(cert.Version2, responderCS.GetCredential, verifier, func() (uint32, error) { return 888, nil }, false, header.HandshakeIX1MLKEM)
+		require.NoError(t, err)
+		msg2, res, err := rm.ProcessPacket(nil, msg1)
+		require.NoError(t, err)
+		require.Nil(t, res)
+		return msg2
+	}
+
+	for _, tc := range []struct {
+		name        string
+		responderCS *CertState
+	}{
+		{"wrong host cert", otherCS},
+		{"self cert", initCS},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			hm, conn := newHybridTestManager(t, ca, initCS)
+			hm.frag.Store(&fragmentConfig{mode: fragmentNever})
+
+			rl := hm.lightHouse.QueryCache([]netip.Addr{respAddr})
+			rl.LearnRemote(respAddr, peerVia.UdpAddr)
+			rl.LearnRemote(netip.MustParseAddr("10.0.0.254"), altVia.UdpAddr)
+
+			hm.StartHandshake(respAddr, func(hh *HandshakeHostInfo) {
+				hh.packetStore = append(hh.packetStore, &cachedPacket{packet: []byte("queued")})
+			})
+			origHH := hm.queryVpnIp(respAddr)
+			require.NotNil(t, origHH)
+			require.True(t, hm.buildInitialPacket(origHH))
+
+			msg2 := buildMsg2(t, tc.responderCS, origHH.outbound.msg)
+			hm.continueAsInitiator(peerVia, origHH, msg2)
+
+			newHH := hm.queryVpnIp(respAddr)
+			require.NotNil(t, newHH, "handshake must restart instead of dropping queued traffic")
+			require.NotSame(t, origHH, newHH)
+			assert.Len(t, newHH.packetStore, 1, "queued packets must be preserved across restart")
+			assert.Contains(t, newHH.ignoredRemotes, peerVia.UdpAddr, "offending remote ignored for restarted attempt")
+			assert.Empty(t, rl.CopyBlockedRemotes(), "shared RemoteList must not permanently block remote on unauthenticated msg2")
+
+			// Broadcasting on the restarted attempt skips peerVia and still sends to altVia.
+			require.True(t, hm.buildInitialPacket(newHH))
+			var sentAddrs []netip.AddrPort
+			require.NoError(t, hm.sendOutboundBroadcast(newHH, respAddr, func(addr netip.AddrPort, err error) {
+				require.NoError(t, err)
+				sentAddrs = append(sentAddrs, addr)
+			}))
+			assert.NotContains(t, sentAddrs, peerVia.UdpAddr)
+			assert.Contains(t, sentAddrs, altVia.UdpAddr)
+			_ = conn.take()
+
+			// Once the restarted attempt ends, a new handshake starts clean and can reach peerVia again.
+			hm.DeleteHostInfo(newHH.hostinfo)
+			hm.StartHandshake(respAddr, nil)
+			freshHH := hm.queryVpnIp(respAddr)
+			require.NotNil(t, freshHH)
+			assert.Empty(t, freshHH.ignoredRemotes)
+			require.True(t, hm.buildInitialPacket(freshHH))
+			sentAddrs = nil
+			require.NoError(t, hm.sendOutboundBroadcast(freshHH, respAddr, func(addr netip.AddrPort, err error) {
+				require.NoError(t, err)
+				sentAddrs = append(sentAddrs, addr)
+			}))
+			assert.Contains(t, sentAddrs, peerVia.UdpAddr, "peerVia must not remain blocked after attempt ends")
+		})
 	}
 }

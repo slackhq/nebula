@@ -163,6 +163,9 @@ func (hm *HandshakeManager) sendOutboundBroadcast(hh *HandshakeHostInfo, vpnIp n
 		return err
 	}
 	hh.hostinfo.remotes.ForEach(hm.mainHostMap.GetPreferredRanges(), func(addr netip.AddrPort, _ bool) {
+		if slices.Contains(hh.ignoredRemotes, addr) {
+			return
+		}
 		err := hm.sendFragmented(now, later, func(p []byte) error {
 			return hm.outside.WriteTo(p, addr)
 		}, hh.repairOwner())

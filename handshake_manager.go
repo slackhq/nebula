@@ -148,7 +148,14 @@ type HandshakeHostInfo struct {
 	counter                   int64            // Number of times the current outbound message has been tried
 	lastRemotes               []netip.AddrPort // Remotes sent to during the previous broadcast attempt
 	lastRelays                []netip.Addr     // Relays attempted during the previous broadcast attempt
-	packetStore               []*cachedPacket  // Packets buffered until the handshake completes
+	// ignoredRemotes are UDP addresses skipped for this handshake attempt after an
+	// unauthenticated wrong-host or self-cert msg2 (e.g., IX1+MLKEM before msg4 proves
+	// possession of the responder's static key). Kept per-attempt rather than calling
+	// RemoteList.BlockRemote so a spoofed msg2 cannot permanently blackhole a real peer's
+	// address in the shared RemoteList. (Could be removed if flynn/noise gains Rollback/Clone
+	// so bad msg2s do not advance the Machine.)
+	ignoredRemotes []netip.AddrPort
+	packetStore    []*cachedPacket // Packets buffered until the handshake completes
 
 	hostinfo *HostInfo
 	// machine is attached before hh is placed in hm.indexes and never replaced,
@@ -1055,7 +1062,6 @@ func (hm *HandshakeManager) beginHandshake(via ViaSender, packet []byte, h *head
 		remoteIndexId:     machine.RemoteIndex(),
 		lastHandshakeTime: machine.HandshakeTime(),
 		vpnAddrs:          vpnAddrs,
-		remotes:           f.lightHouse.QueryCache(vpnAddrs),
 		relayState: RelayState{
 			relays:         nil,
 			relayForByAddr: map[netip.Addr]*Relay{},
@@ -1064,7 +1070,12 @@ func (hm *HandshakeManager) beginHandshake(via ViaSender, packet []byte, h *head
 	}
 	hostinfo.setHandshakeExchange(msg1, response)
 	if !via.IsRelayed {
-		hostinfo.SetRemote(via.UdpAddr)
+		// Record the source address locally for inspection without calling SetRemote/LearnRemote
+		// or QueryCache yet: for multi-message patterns (e.g., IX1+MLKEM) msg1 has not proven
+		// possession of the peer's static key, so we must not mutate shared lighthouse/RemoteList
+		// state until finishResponder completes.
+		addr := via.UdpAddr
+		hostinfo.remote.Store(&addr)
 	}
 
 	msg := "Handshake message received"
@@ -1181,6 +1192,9 @@ func (hm *HandshakeManager) finishResponder(via ViaSender, hostinfo *HostInfo, r
 	hostinfo.ConnectionState = connState
 	hostinfo.lastHandshakeTime = result.HandshakeTime
 	hostinfo.buildNetworks(f.myVpnNetworksTable, result.RemoteCert.Certificate)
+	if hostinfo.remotes == nil {
+		hostinfo.remotes = hm.lightHouse.QueryCache(hostinfo.vpnAddrs)
+	}
 
 	existing, err := hm.CheckAndComplete(hostinfo, f)
 	if err != nil {
@@ -1188,6 +1202,9 @@ func (hm *HandshakeManager) finishResponder(via ViaSender, hostinfo *HostInfo, r
 		return false
 	}
 
+	if !via.IsRelayed {
+		hostinfo.remotes.LearnRemote(hostinfo.vpnAddrs[0], via.UdpAddr)
+	}
 	hostinfo.remotes.RefreshFromHandshake(hostinfo.vpnAddrs)
 	// Don't wait for UpdateWorker
 	if f.lightHouse.IsAnyLighthouseAddr(hostinfo.vpnAddrs) {
@@ -1216,6 +1233,9 @@ func (hm *HandshakeManager) continueAsResponder(via ViaSender, hh *HandshakeHost
 
 	hostinfo := hh.hostinfo
 	if !hm.allowRemote(via, hostinfo.vpnAddrs) {
+		return
+	}
+	if !via.IsRelayed && slices.Contains(hh.ignoredRemotes, via.UdpAddr) {
 		return
 	}
 
@@ -1247,7 +1267,8 @@ func (hm *HandshakeManager) continueAsResponder(via ViaSender, hh *HandshakeHost
 	// The initiator sent this message on the path msg2 got through, so use that path.
 	// If relayed, clear any direct remote learned from msg1 so traffic goes via the relay.
 	if !via.IsRelayed {
-		hostinfo.SetRemote(via.UdpAddr)
+		addr := via.UdpAddr
+		hostinfo.remote.Store(&addr)
 	} else {
 		hostinfo.remote.Store(nil)
 		hostinfo.relayState.InsertRelayTo(via.relayHI.vpnAddrs[0])
@@ -1300,6 +1321,9 @@ func (hm *HandshakeManager) continueAsInitiator(via ViaSender, hh *HandshakeHost
 
 	hostinfo := hh.hostinfo
 	if !hm.allowRemote(via, hostinfo.vpnAddrs) {
+		return
+	}
+	if !via.IsRelayed && slices.Contains(hh.ignoredRemotes, via.UdpAddr) {
 		return
 	}
 
@@ -1471,15 +1495,44 @@ func (hm *HandshakeManager) extractPeerVpnAddrs(via ViaSender, remoteCert *cert.
 }
 
 // checkInitiatorPeerCert verifies that remoteCert does not belong to this node and matches
-// the VPN address we initiated to. If the wrong host responded, it blocks via, starts a
-// fresh handshake carrying hh.packetStore, and sends CloseTunnel when peerHasTunnel is true.
-func (hm *HandshakeManager) checkInitiatorPeerCert(via ViaSender, hh *HandshakeHostInfo, machine *handshake.Machine, remoteCert *cert.CachedCertificate, peerHasTunnel bool) ([]netip.Addr, bool, bool) {
+// the VPN address we initiated to.
+//
+// authenticated is true once the responder has proven possession of remoteCert's static key
+// (result != nil: classical IX msg2, or IX1+MLKEM msg4) and therefore has a live tunnel:
+// a wrong-host response permanently blocks via on the shared RemoteList and sends CloseTunnel.
+//
+// When authenticated is false (result == nil, e.g. IX1+MLKEM msg2 before msg4), remoteCert is
+// an unverified claim: we must not mutate the shared RemoteList (a spoofed msg2 carrying another
+// node's public cert would permanently blackhole the real peer's address) or drop queued packets
+// on a spoofed self-cert. Instead, because ReadMessage has already advanced hh.machine, we
+// restart the handshake carrying hh.packetStore and ignore via only for the new attempt.
+func (hm *HandshakeManager) checkInitiatorPeerCert(via ViaSender, hh *HandshakeHostInfo, machine *handshake.Machine, remoteCert *cert.CachedCertificate, authenticated bool) ([]netip.Addr, bool, bool) {
 	f := hm.f
 	hostinfo := hh.hostinfo
 	hsField := m{"stage": uint64(machine.MessageIndex()), "style": header.SubTypeName(header.Handshake, machine.Subtype())}
+	restartIgnoring := func() {
+		hm.DeleteHostInfo(hostinfo)
+		hm.StartHandshake(hostinfo.vpnAddrs[0], func(newHH *HandshakeHostInfo) {
+			if authenticated {
+				newHH.hostinfo.remotes.BlockRemote(via)
+			} else {
+				newHH.ignoredRemotes = slices.Clone(hh.ignoredRemotes)
+				if !via.IsRelayed && !slices.Contains(newHH.ignoredRemotes, via.UdpAddr) {
+					newHH.ignoredRemotes = append(newHH.ignoredRemotes, via.UdpAddr)
+				}
+			}
+			newHH.packetStore = hh.packetStore
+			hh.packetStore = []*cachedPacket{}
+		})
+	}
+
 	vpnAddrs, anyVpnAddrsInCommon, ok := hm.extractPeerVpnAddrs(via, remoteCert, "handshake", hsField)
 	if !ok {
-		hm.DeleteHostInfo(hostinfo)
+		if !authenticated {
+			restartIgnoring()
+		} else {
+			hm.DeleteHostInfo(hostinfo)
+		}
 		return nil, false, false
 	}
 
@@ -1495,13 +1548,8 @@ func (hm *HandshakeManager) checkInitiatorPeerCert(via ViaSender, hh *HandshakeH
 			"handshake", hsField,
 		)
 
-		hm.DeleteHostInfo(hostinfo)
-		hm.StartHandshake(hostinfo.vpnAddrs[0], func(newHH *HandshakeHostInfo) {
-			newHH.hostinfo.remotes.BlockRemote(via)
-			newHH.packetStore = hh.packetStore
-			hh.packetStore = []*cachedPacket{}
-		})
-		if peerHasTunnel {
+		restartIgnoring()
+		if authenticated {
 			// sendCloseTunnel may take the hostmap lock, so run it outside StartHandshake's lock.
 			hostinfo.vpnAddrs = vpnAddrs
 			f.sendCloseTunnel(hostinfo)
