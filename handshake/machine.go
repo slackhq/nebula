@@ -130,7 +130,7 @@ func (m *Machine) Complete() bool {
 
 // NeedsConfirmation reports whether this Machine is an initiator that completed
 // the handshake by writing the final message (an odd-length pattern such as
-// ix_hybrid), so the peer has not yet acknowledged it.
+// ix1_mlkem), so the peer has not yet acknowledged it.
 func (m *Machine) NeedsConfirmation() bool {
 	return m.Complete() && m.result.Initiator && len(m.msgs)%2 == 1
 }

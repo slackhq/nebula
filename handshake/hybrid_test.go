@@ -49,7 +49,7 @@ func newHybridMachine(t *testing.T, cs *testCertState, verifier CertVerifier, in
 	m, err := NewMachine(
 		cert.Version2, cs.getCredential,
 		verifier, func() (uint32, error) { return localIndex, nil },
-		initiator, header.HandshakeIXHybrid,
+		initiator, header.HandshakeIX1MLKEM,
 	)
 	require.NoError(t, err)
 	return m
@@ -100,7 +100,7 @@ func TestHybridIX(t *testing.T) {
 	for i, msg := range [][]byte{msg1, msg2, msg3} {
 		h := &header.H{}
 		require.NoError(t, h.Parse(msg))
-		assert.Equal(t, header.HandshakeIXHybrid, h.Subtype)
+		assert.Equal(t, header.HandshakeIX1MLKEM, h.Subtype)
 		assert.Equal(t, uint64(i+1), h.MessageCounter)
 	}
 
@@ -134,7 +134,7 @@ func TestHybridIX_Curves(t *testing.T) {
 
 	ca, _, caKey, _ := ct.NewTestCaCert(cert.Version2, cert.Curve_CURVE25519, time.Now().Add(-time.Hour), time.Now().Add(time.Hour), nil, nil, nil)
 	classical := newTestCertState(t, ca, caKey, "classical", []netip.Prefix{netip.MustParsePrefix("10.0.0.3/24")})
-	_, err = NewMachine(cert.Version2, classical.getCredential, v, func() (uint32, error) { return 1, nil }, true, header.HandshakeIXHybrid)
+	_, err = NewMachine(cert.Version2, classical.getCredential, v, func() (uint32, error) { return 1, nil }, true, header.HandshakeIX1MLKEM)
 	require.ErrorIs(t, err, ErrCurveMismatch)
 }
 

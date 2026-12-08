@@ -49,7 +49,7 @@ var subtypeInfos = map[header.MessageSubType]subtypeInfo{
 	// certificate lays its halves out in another order. The responder
 	// authenticates the initiator when msg3 decrypts, and the initiator the
 	// responder when the first packet under the new keys does.
-	header.HandshakeIXHybrid: {
+	header.HandshakeIX1MLKEM: {
 		withKEM:    true,
 		kemPattern: noise.MLKEMPatternIX1,
 		msgs: []msgFlags{

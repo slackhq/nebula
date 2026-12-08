@@ -986,7 +986,7 @@ func TestSetOutboundUnsendable(t *testing.T) {
 	hh := &HandshakeHostInfo{outbound: msg1, counter: 4, hostinfo: &HostInfo{localIndexId: 42}}
 
 	msg3 := make([]byte, header.Len, header.Len+100)
-	header.Encode(msg3, header.Version, header.Handshake, header.HandshakeIXHybrid, 7, 3)
+	header.Encode(msg3, header.Version, header.Handshake, header.HandshakeIX1MLKEM, 7, 3)
 	msg3 = append(msg3, make([]byte, 100)...)
 
 	require.Error(t, hm.setOutbound(hh, msg3, ViaSender{IsRelayed: true}, true))
@@ -1011,7 +1011,7 @@ func TestSetOutboundUnsendable(t *testing.T) {
 	for _, p := range sent {
 		var h header.H
 		require.NoError(t, h.Parse(p))
-		assert.Equal(t, header.HandshakeIXHybridFragmented, h.Subtype)
+		assert.Equal(t, header.HandshakeIX1MLKEMFragmented, h.Subtype)
 	}
 }
 
