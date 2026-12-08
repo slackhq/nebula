@@ -6,7 +6,7 @@ import (
 	"fmt"
 	"io"
 
-	"github.com/DefinedNet/noise"
+	"github.com/flynn/noise"
 )
 
 // DHP256 is the NIST P-256 ECDH function

@@ -33,8 +33,8 @@ import (
 // ML-DSA-65 signs M' with the label as its context, Ed25519 signs M' directly. A signature is valid only if both parts
 // verify. M is the same v2 signing input as on other curves.
 //
-// The handshake needs the X25519 and ML-KEM keys separately. splitPublicKey, joinPublicKey and splitPrivateKey convert
-// between the certificate layout and the separate keys.
+// The host keys are also the layout of the hybrid KEM keys of github.com/flynn/noise, so the handshake uses them as
+// they are.
 
 func init() {
 	curves[Curve_Ed25519_MLKEM768_MLDSA65] = &curveInfo{
@@ -65,17 +65,6 @@ func init() {
 		checkPublicKey:         x25519MLKEM768CheckPublicKey,
 		generateKeypair:        x25519MLKEM768GenerateKeypair,
 		generateSigningKeypair: mldsa65Ed25519GenerateSigningKeypair,
-
-		// The certificate puts ML-KEM first, as X25519MLKEM768 does; noise and the DH function want X25519 alone.
-		splitPublicKey: func(pk []byte) (dh, ek []byte) {
-			return pk[mlkem.EncapsulationKeySize768:], pk[:mlkem.EncapsulationKeySize768]
-		},
-		joinPublicKey: func(dh, ek []byte) []byte {
-			return append(append(make([]byte, 0, len(ek)+len(dh)), ek...), dh...)
-		},
-		splitPrivateKey: func(sk []byte) (dh, seed []byte) {
-			return sk[mlkem.SeedSize:], sk[:mlkem.SeedSize]
-		},
 	}
 }
 
