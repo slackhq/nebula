@@ -1201,7 +1201,7 @@ func (hm *HandshakeManager) finishResponder(via ViaSender, hostinfo *HostInfo, r
 		return false
 	}
 
-	hostinfo.remotes.RefreshFromHandshake(hostinfo.vpnAddrs)
+	f.lightHouse.RefreshFromHandshake(hostinfo.remotes, hostinfo.vpnAddrs)
 	// Don't wait for UpdateWorker
 	if f.lightHouse.IsAnyLighthouseAddr(hostinfo.vpnAddrs) {
 		f.lightHouse.TriggerUpdate()
@@ -1501,7 +1501,7 @@ func (hm *HandshakeManager) continueAsInitiator(via ViaSender, hh *HandshakeHost
 		f.cachedPacketMetrics.sent.Inc(int64(len(hh.packetStore)))
 	}
 
-	hostinfo.remotes.RefreshFromHandshake(vpnAddrs)
+	f.lightHouse.RefreshFromHandshake(hostinfo.remotes, vpnAddrs)
 	f.metricHandshakes.Update(duration)
 
 	// Don't wait for UpdateWorker

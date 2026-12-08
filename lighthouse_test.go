@@ -1188,3 +1188,26 @@ func TestLighthouse_HostUpdateIndexesEveryVpnAddr(t *testing.T) {
 	require.NotNil(t, r.msg, "lighthouse gave no answer for %s", second)
 	require.NotEmpty(t, r.msg.Details.V4AddrPorts, "lighthouse answered %s with no underlay address", second)
 }
+
+// A host that is itself a lighthouse never sends a HostUpdateNotification. A completed handshake must be enough
+// for another lighthouse to answer for every vpn address of its certificate.
+func TestLighthouse_HandshakeIndexesEveryVpnAddr(t *testing.T) {
+	lh, lhh := newMultiAddrLighthouseForTest(t)
+	first := netip.MustParseAddr("10.128.0.20")
+	second := netip.MustParseAddr("10.129.0.20")
+	underlay := netip.MustParseAddrPort("203.0.113.2:4242")
+
+	// StartHandshake toward the first address creates a single address entry
+	rl := lh.QueryCache([]netip.Addr{first})
+	// The handshake completes: the underlay address is learned and the list refreshed with every cert address
+	rl.LearnRemote(first, underlay)
+	lh.RefreshFromHandshake(rl, []netip.Addr{first, second})
+
+	r := newLHHostRequest(netip.MustParseAddrPort("198.51.100.1:4242"), netip.MustParseAddr("10.128.0.5"), second, lhh)
+	require.NotNil(t, r.msg, "lighthouse gave no answer for %s", second)
+	require.Contains(t, r.msg.Details.V4AddrPorts, netAddrToProtoV4AddrPort(underlay.Addr(), underlay.Port()),
+		"lighthouse answered %s without the learned underlay address", second)
+
+	r = newLHHostRequest(netip.MustParseAddrPort("198.51.100.1:4242"), netip.MustParseAddr("10.128.0.5"), first, lhh)
+	require.NotNil(t, r.msg, "lighthouse gave no answer for %s", first)
+}
