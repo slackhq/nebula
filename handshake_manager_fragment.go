@@ -522,11 +522,12 @@ func (hm *HandshakeManager) answerRepeatContinuation(via ViaSender, h *header.H,
 	if hostinfo == nil || hostinfo.remoteIndexId != fh.FragID {
 		return
 	}
-	if hostinfo.ConnectionState == nil || hostinfo.ConnectionState.heardFromPeer(4) {
+	msg3 := hostinfo.HandshakePacket[handshakePacketStage3]
+	msg4 := hostinfo.HandshakePacket[handshakePacketStage4]
+	if msg3 == nil || msg4 == nil || hostinfo.ConnectionState == nil || hostinfo.ConnectionState.heardFromPeer(handshakeStage(msg4)) {
 		return
 	}
-	msg3 := hostinfo.HandshakePacket[handshakePacketStage3]
-	if msg3 == nil || hostinfo.HandshakePacket[handshakePacketStage4] == nil || !fragment.Matches(msg3, fh, sym) {
+	if !fragment.Matches(msg3, fh, sym) {
 		return
 	}
 	l, err := fh.Layout()
@@ -691,64 +692,24 @@ func (hm *HandshakeManager) confirmWanted(hostinfo *HostInfo, handshakeMessages 
 	return cs != nil && !cs.heardFromPeer(handshakeMessages)
 }
 
-// sendFinalResponse sends a responder's final confirmation handshake message (e.g., msg4 of
-// ix_hybrid) immediately, followed by two spaced copies at repair_delay and 3*repair_delay
+// scheduleConfirmFollowups sends two spaced follow-up copies of a responder's final
+// confirmation message (e.g., msg4 of ix_hybrid) at repair_delay and 3*repair_delay
 // (10ms and 30ms by default). Later copies are skipped if the tunnel is no longer current for
 // its index in mainHostMap, if anything from the initiator has already decrypted on it, or if
-// the manager has stopped. When repair_delay <= 0, all three copies go out at once.
-func (hm *HandshakeManager) sendFinalResponse(via ViaSender, msg []byte, hostinfo *HostInfo, handshakeMessages uint64) {
-	f := hm.f
-	subtype := header.MessageSubType(msg[1])
-	stage := binary.BigEndian.Uint64(msg[8:16])
-
-	logFields := []any{
-		"vpnAddrs", hostinfo.vpnAddrs,
-		"handshake", m{"stage": stage, "style": header.SubTypeName(header.Handshake, subtype)},
-		"cached", false,
-		"initiatorIndex", hostinfo.remoteIndexId,
-		"responderIndex", hostinfo.localIndexId,
-	}
-	if cs := hostinfo.ConnectionState; cs != nil && cs.peerCert != nil {
-		peerCert := cs.peerCert
-		logFields = append(logFields,
-			"certName", peerCert.Certificate.Name(),
-			"certVersion", peerCert.Certificate.Version(),
-			"fingerprint", peerCert.Fingerprint,
-			"issuer", peerCert.Certificate.Issuer(),
-		)
-	}
-
+// the manager has stopped. When repair_delay <= 0, both follow-ups go out immediately.
+func (hm *HandshakeManager) scheduleConfirmFollowups(via ViaSender, msg []byte, hostinfo *HostInfo, handshakeMessages uint64) {
 	send, err := hm.sendTo(via)
 	if err != nil {
-		f.l.Error("Failed to send handshake message", append(logFields, "error", err)...)
 		return
 	}
-	if via.IsRelayed {
-		logFields = append(logFields, "relay", via.relayHI.vpnAddrs[0])
-		hostinfo.relayState.InsertRelayTo(via.relayHI.vpnAddrs[0])
-		via.relayHI.relayState.UpdateRelayForByIdxState(via.relay.LocalIndex, Established)
-	} else {
-		logFields = append(logFields, "from", via)
-	}
-
 	pkts := [][]byte{msg}
 	if hm.shouldFragment(len(msg), false) {
 		now, _, err := fragmentResponse(msg, hostinfo, -1)
 		if err != nil {
-			f.l.Error("Failed to send handshake message", append(logFields, "error", err)...)
 			return
 		}
 		pkts = now
 	}
-
-	hm.countSent(pkts)
-	for _, p := range pkts {
-		if err := send(p); err != nil {
-			f.l.Error("Failed to send handshake message", append(logFields, "error", err)...)
-			return
-		}
-	}
-	f.l.Info("Handshake message sent", logFields...)
 
 	delay := hm.fragConfig().repairDelay
 	if delay <= 0 {

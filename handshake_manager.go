@@ -1226,10 +1226,11 @@ func (hm *HandshakeManager) continueAsResponder(via ViaSender, hh *HandshakeHost
 		"durationNs", time.Since(hh.startTime).Nanoseconds(),
 	)
 
-	// Send msg4 immediately with spaced follow-up copies so a single lost packet does not
-	// stall the initiator until its msg3 retry.
+	// Send msg4 immediately via sendHandshakeResponse and schedule two spaced follow-up
+	// copies so a single lost packet does not stall the initiator until its msg3 retry.
 	if response != nil {
-		hm.sendFinalResponse(via, response, hostinfo, result.MessageIndex)
+		hm.sendHandshakeResponse(via, response, hostinfo, false, inboundInfo{validated: true})
+		hm.scheduleConfirmFollowups(via, response, hostinfo, result.MessageIndex)
 	}
 }
 
@@ -1510,7 +1511,7 @@ func (hm *HandshakeManager) sendHandshakeResponse(via ViaSender, msg []byte, hos
 
 	f := hm.f
 	subtype := header.MessageSubType(msg[1])
-	stage := binary.BigEndian.Uint64(msg[8:16])
+	stage := handshakeStage(msg)
 
 	// Common log fields. peerCert may be nil during intermediate
 	// multi-message flows (handshake hasn't completed yet); skip the cert
@@ -1582,10 +1583,19 @@ func (hm *HandshakeManager) answerAlreadySeen(via ViaSender, existing *HostInfo,
 	}
 }
 
+// handshakeStage returns the handshake message counter from a raw handshake packet header.
+func handshakeStage(msg []byte) uint64 {
+	if len(msg) < header.Len {
+		return 0
+	}
+	return binary.BigEndian.Uint64(msg[8:16])
+}
+
 // answerRepeatMsg3 resends cached msg4 on via for a responder tunnel whose msg3 was repeated,
 // unless the initiator has already been heard on the tunnel.
 func (hm *HandshakeManager) answerRepeatMsg3(via ViaSender, existing *HostInfo) {
-	if existing.ConnectionState == nil || existing.ConnectionState.heardFromPeer(4) {
+	msg := existing.HandshakePacket[handshakePacketStage4]
+	if msg == nil || existing.ConnectionState == nil || existing.ConnectionState.heardFromPeer(handshakeStage(msg)) {
 		return
 	}
 	if !via.IsRelayed && !hm.lightHouse.GetRemoteAllowList().AllowAll(existing.vpnAddrs, via.UdpAddr.Addr()) {
@@ -1593,9 +1603,7 @@ func (hm *HandshakeManager) answerRepeatMsg3(via ViaSender, existing *HostInfo) 
 			"vpnAddrs", existing.vpnAddrs, "from", via)
 		return
 	}
-	if msg := existing.HandshakePacket[handshakePacketStage4]; msg != nil {
-		hm.sendHandshakeResponse(via, msg, existing, true, inboundInfo{validated: true})
-	}
+	hm.sendHandshakeResponse(via, msg, existing, true, inboundInfo{validated: true})
 }
 
 // handleCheckAndCompleteError handles errors from CheckAndComplete.
