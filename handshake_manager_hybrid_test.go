@@ -690,48 +690,31 @@ func TestHybridResponderMsg4(t *testing.T) {
 		wantMsg4 := sent[0]
 		assertMsg4Header(t, wantMsg4)
 
-		// Unfragmented repeat within cooldown draws nothing; past cooldown it draws cached msg4.
+		// Unfragmented repeat draws cached msg4.
 		var h3 header.H
 		require.NoError(t, h3.Parse(msg3))
-		hm.HandleIncoming(via, msg3, &h3)
-		assert.Empty(t, conn.take(), "repeat within cooldown must be suppressed")
-
-		hi.lastConfirmSentAt.Store(time.Now().Add(-2 * hm.confirmCooldown()).UnixNano())
 		hm.HandleIncoming(via, msg3, &h3)
 		sent = conn.take()
 		require.Len(t, sent, 1)
 		assert.Equal(t, wantMsg4, sent[0])
 
-		// Garbage unfragmented msg3 draws nothing even past cooldown.
-		hi.lastConfirmSentAt.Store(time.Now().Add(-2 * hm.confirmCooldown()).UnixNano())
+		// Garbage unfragmented msg3 draws nothing.
 		bad := append([]byte(nil), msg3...)
 		bad[header.Len+5] ^= 1
 		hm.HandleIncoming(via, bad, &h3)
 		assert.Empty(t, conn.take())
 
-		// Restore cooldown so the fragmented repeat check below sees a fresh msg4 send.
-		hi.lastConfirmSentAt.Store(time.Now().UnixNano())
-
-		// Fragmented repeat: switch back to fragmentAuto. Trailing fragments arriving within
-		// the cooldown window after msg4 was sent draw nothing.
+		// Fragmented repeat: switch back to fragmentAuto. Every K matching fragments draws cached msg4.
 		hm.frag.Store(&fragmentConfig{mode: fragmentAuto})
 		s3, err := fragment.NewSender(msg3, 777)
 		require.NoError(t, err)
-		data, repair, err := s3.Attempt(fragment.DefaultRepair(s3.Layout().K))
+		k := s3.Layout().K
+		data, repair, err := s3.Attempt(fragment.DefaultRepair(k))
 		require.NoError(t, err)
 		all := append(data, repair...)
-		require.GreaterOrEqual(t, len(all), 2)
-		for _, p := range all {
-			var ph header.H
-			require.NoError(t, ph.Parse(p))
-			hm.HandleIncoming(via, p, &ph)
-		}
-		assert.Empty(t, conn.take(), "trailing msg3 fragments within cooldown must draw nothing")
+		require.GreaterOrEqual(t, len(all), k)
 
-		// Age past the cooldown so a retry burst is eligible.
-		hi.lastConfirmSentAt.Store(time.Now().Add(-2 * hm.confirmCooldown()).UnixNano())
-
-		// A spoofed/garbage msg3 fragment draws nothing and does not reset the cooldown.
+		// A spoofed/garbage msg3 fragment draws nothing.
 		badFrag := append([]byte(nil), all[0]...)
 		badFrag[len(badFrag)-1] ^= 1
 		var bh header.H
@@ -739,31 +722,26 @@ func TestHybridResponderMsg4(t *testing.T) {
 		hm.HandleIncoming(via, badFrag, &bh)
 		assert.Empty(t, conn.take())
 
-		// Once the cooldown has elapsed, a single matching fragment (e.g. a retry that lost
-		// its other fragments) immediately draws one cached msg4, and the rest of the burst
-		// is suppressed by the refreshed cooldown.
+		// K matching fragments draw one cached msg4.
 		var got []byte
-		for i, p := range all {
+		for _, p := range data {
 			var ph header.H
 			require.NoError(t, ph.Parse(p))
 			hm.HandleIncoming(via, p, &ph)
-			sent = conn.take()
-			if i == 0 {
-				require.Len(t, sent, 1, "first matching retry fragment must draw cached msg4")
-				got = sent[0]
-				assert.Equal(t, wantMsg4, got)
-			} else {
-				assert.Empty(t, sent, "remaining fragments in the same retry burst must draw nothing")
-			}
 		}
+		sent = conn.take()
+		require.Len(t, sent, 1, "K matching msg3 fragments must draw cached msg4")
+		got = sent[0]
+		assert.Equal(t, wantMsg4, got)
 
-		// Once the initiator completes and sends traffic, repeated msg3 draws nothing even past cooldown.
+		// Once the initiator completes and sends traffic, repeated msg3 (whole or fragmented) draws nothing.
 		completeInitiatorAndSend(t, im, got, hi)
-		hi.lastConfirmSentAt.Store(time.Now().Add(-2 * hm.confirmCooldown()).UnixNano())
 		hm.HandleIncoming(via, msg3, &h3)
-		var ph0 header.H
-		require.NoError(t, ph0.Parse(all[0]))
-		hm.HandleIncoming(via, all[0], &ph0)
+		for _, p := range data {
+			var ph header.H
+			require.NoError(t, ph.Parse(p))
+			hm.HandleIncoming(via, p, &ph)
+		}
 		assert.Empty(t, conn.take(), "repeated msg3 after initiator is heard draws nothing")
 	})
 

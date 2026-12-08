@@ -362,11 +362,13 @@ func (hh *HandshakeHostInfo) dropSlot(a *fragment.Assembly) {
 	}
 }
 
-// fragKey identifies one msg1 being reassembled.
+// fragKey identifies one message's fragments in fragTable. stage separates
+// msg1 (0) from msg3 repeats (3) sharing the same FragID.
 type fragKey struct {
 	addr   netip.AddrPort
 	relay  uint32
 	fragID uint32
+	stage  uint8
 }
 
 // fragSource groups msg1 reassemblies for the per-source quota: an IPv4 /32, an IPv6 /64, or one relay channel, and
@@ -503,31 +505,24 @@ func (hm *HandshakeManager) reassemble(via ViaSender, packet []byte, h *header.H
 			return msg, inboundInfo{fragmented: true}, ok
 		}
 		// A completed responder may receive fragments of a repeated msg3 if msg4 was lost.
+		// Count matching fragments per path via fragTable.Repeat, resending cached msg4
+		// every K fragments, the same way answerRepeat handles msg1 repeats.
 		if h.MessageCounter == 3 {
-			if hostinfo := hm.mainHostMap.QueryIndex(h.RemoteIndex); hostinfo != nil && hostinfo.remoteIndexId == fh.FragID {
-				hm.answerRepeatMsg3(via, hostinfo, time.Now(), func(cached []byte) bool {
-					return fragment.Matches(cached, fh, sym)
-				})
+			if hostinfo := hm.mainHostMap.QueryIndex(h.RemoteIndex); hostinfo != nil &&
+				hostinfo.remoteIndexId == fh.FragID &&
+				len(hostinfo.HandshakePacket[handshakePacketMsg3]) > 0 &&
+				fragment.Matches(hostinfo.HandshakePacket[handshakePacketMsg3], fh, sym) {
+				if l, err := fh.Layout(); err == nil {
+					key, _ := fragKeyFor(via, fh.FragID)
+					key.stage = 3
+					if _, answer := hm.fragTable.Repeat(key, time.Now(), len(packet), l.K); answer {
+						hm.answerRepeatMsg3(via, hostinfo)
+					}
+				}
 			}
 		}
 		return nil, in, false
 	}
-}
-
-// confirmCooldown returns how long a responder suppresses fragmented msg3 repeats
-// after sending msg4, covering trailing repair fragments from the same burst without
-// blocking a retry at tryInterval.
-func (hm *HandshakeManager) confirmCooldown() time.Duration {
-	tryInterval := hm.config.tryInterval
-	delay := hm.fragConfig().repairDelay
-	if tryInterval <= 0 {
-		return 2 * delay
-	}
-	cooldown := max(2*delay, tryInterval/2)
-	if cap := tryInterval * 3 / 4; cooldown > cap {
-		cooldown = cap
-	}
-	return cooldown
 }
 
 // answerRepeat takes a msg1 fragment of a handshake this node already answered as responder: one matching the msg1
