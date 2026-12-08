@@ -491,6 +491,12 @@ func (hm *HandshakeManager) reassemble(via ViaSender, packet []byte, h *header.H
 		if res == nil {
 			return nil, in, false
 		}
+		// Drop late or replayed msg1 copies for a tunnel that already progressed past msg2
+		// before handing the message to beginHandshake (avoiding ML-DSA / ML-KEM crypto).
+		if hi := hm.mainHostMap.QueryReverseIndex(fh.FragID); hi != nil &&
+			hi.handshakeExchange.Load().matchesDroppedMsg1(res.Packet[header.Len:]) {
+			return nil, in, false
+		}
 		// Fragments of this msg1 that follow find the tunnel it makes, answerRepeat. That holds for this path's next
 		// fragment because a path's packets are read in order by one reader, and the caller has beginHandshake make
 		// the tunnel before it reads another. Were it not so, a fragment would only start a second reassembly, which

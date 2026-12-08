@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/binary"
 	"errors"
 	"log/slog"
@@ -34,10 +35,14 @@ const (
 // handshakeExchange holds the most recent initiator handshake message a responder
 // answered (stripped of header) and the reply sent for it. Instances are immutable
 // once stored on a HostInfo so concurrent readers observe a consistent (req, resp) pair.
+// When a later stage (e.g., msg3) replaces msg1, msg1Hash retains msg1's SHA-256 digest
+// so late or replayed msg1 copies can be dropped without paying handshake crypto.
 // An initiator's hostinfo stores none; the message an initiator resends lives in HandshakeHostInfo.outbound.
 type handshakeExchange struct {
-	req  []byte
-	resp []byte
+	req         []byte
+	resp        []byte
+	msg1Hash    [sha256.Size]byte
+	hasMsg1Hash bool
 }
 
 // matchesStage reports whether this cached request/reply pair answers an incoming
@@ -50,8 +55,24 @@ func (e *handshakeExchange) matchesStage(counter uint64) bool {
 	return respStage > 1 && counter == respStage-1
 }
 
+// matchesDroppedMsg1 reports whether msg1 (stripped of header) matches the SHA-256
+// of a msg1 that was replaced when this handshake progressed to a later stage.
+func (e *handshakeExchange) matchesDroppedMsg1(msg1 []byte) bool {
+	return e != nil && e.hasMsg1Hash && sha256.Sum256(msg1) == e.msg1Hash
+}
+
 func (i *HostInfo) setHandshakeExchange(req, resp []byte) {
-	i.handshakeExchange.Store(&handshakeExchange{req: req, resp: resp})
+	ex := &handshakeExchange{req: req, resp: resp}
+	if prev := i.handshakeExchange.Load(); prev != nil {
+		if prev.matchesStage(1) {
+			ex.msg1Hash = sha256.Sum256(prev.req)
+			ex.hasMsg1Hash = true
+		} else if prev.hasMsg1Hash {
+			ex.msg1Hash = prev.msg1Hash
+			ex.hasMsg1Hash = true
+		}
+	}
+	i.handshakeExchange.Store(ex)
 }
 
 var (
@@ -1014,9 +1035,12 @@ func (hm *HandshakeManager) beginHandshake(via ViaSender, packet []byte, h *head
 		return
 	}
 
-	// An initiator repeats msg1 until msg2 arrives; answer repeats with the original msg2.
-	if existing, resp := hm.alreadyAnswered(vpnAddrs[0], packet[header.Len:]); existing != nil {
-		hm.answerAlreadySeen(via, existing, resp, in)
+	// An initiator repeats msg1 until msg2 arrives; answer repeats with the original msg2,
+	// and drop repeats for handshakes that have already progressed past msg2.
+	if existing, resp, found := hm.alreadyAnswered(vpnAddrs[0], packet[header.Len:]); found {
+		if resp != nil {
+			hm.answerAlreadySeen(via, existing, resp, in)
+		}
 		return
 	}
 
@@ -1111,8 +1135,13 @@ func (hm *HandshakeManager) registerPendingResponder(hh *HandshakeHostInfo) (*Ho
 
 	if existingHostInfo, found := hm.mainHostMap.Hosts[hostinfo.vpnAddrs[0]]; found && existingHostInfo != nil {
 		for _, existing := range hm.mainHostMap.unlockedGetHostList(hostinfo.vpnAddrs[0]) {
-			if ex := existing.handshakeExchange.Load(); ex.matchesStage(1) && bytes.Equal(ex.req, msg1) {
-				return existing, ex.resp, ErrAlreadySeen
+			if ex := existing.handshakeExchange.Load(); ex != nil {
+				if ex.matchesStage(1) && bytes.Equal(ex.req, msg1) {
+					return existing, ex.resp, ErrAlreadySeen
+				}
+				if ex.matchesDroppedMsg1(msg1) {
+					return existing, nil, ErrAlreadySeen
+				}
 			}
 		}
 		if existingHostInfo.lastHandshakeTime >= hostinfo.lastHandshakeTime && !existingHostInfo.ConnectionState.initiator {
@@ -1718,14 +1747,22 @@ func (hm *HandshakeManager) answersPattern(via ViaSender, subtype header.Message
 	return false
 }
 
-// alreadyAnswered returns the responder HostInfo and cached reply that already answered msg1
-// (either a live tunnel in mainHostMap or a pending responder in hm.indexes), or nil.
-func (hm *HandshakeManager) alreadyAnswered(addr netip.Addr, msg1 []byte) (*HostInfo, []byte) {
+// alreadyAnswered reports whether msg1 was already answered by a live tunnel in mainHostMap
+// or a pending responder in hm.indexes. When found is true and resp is non-nil, resp is the
+// cached msg2 to resend; when found is true and resp is nil, msg1 belonged to a handshake that
+// has already progressed past msg2 and should be dropped.
+func (hm *HandshakeManager) alreadyAnswered(addr netip.Addr, msg1 []byte) (*HostInfo, []byte, bool) {
 	hm.mainHostMap.RLock()
 	for _, hostinfo := range hm.mainHostMap.unlockedGetHostList(addr) {
-		if ex := hostinfo.handshakeExchange.Load(); ex.matchesStage(1) && bytes.Equal(ex.req, msg1) {
-			hm.mainHostMap.RUnlock()
-			return hostinfo, ex.resp
+		if ex := hostinfo.handshakeExchange.Load(); ex != nil {
+			if ex.matchesStage(1) && bytes.Equal(ex.req, msg1) {
+				hm.mainHostMap.RUnlock()
+				return hostinfo, ex.resp, true
+			}
+			if ex.matchesDroppedMsg1(msg1) {
+				hm.mainHostMap.RUnlock()
+				return hostinfo, nil, true
+			}
 		}
 	}
 	hm.mainHostMap.RUnlock()
@@ -1735,11 +1772,11 @@ func (hm *HandshakeManager) alreadyAnswered(addr netip.Addr, msg1 []byte) (*Host
 	for _, hh := range hm.indexes {
 		if !hh.machine.Initiator() {
 			if ex := hh.hostinfo.handshakeExchange.Load(); ex.matchesStage(1) && bytes.Equal(ex.req, msg1) {
-				return hh.hostinfo, ex.resp
+				return hh.hostinfo, ex.resp, true
 			}
 		}
 	}
-	return nil, nil
+	return nil, nil, false
 }
 
 // expirePendingResponders drops pending responders that never received their follow-up message.

@@ -467,11 +467,22 @@ func TestHybridRepeatFragments(t *testing.T) {
 	require.Zero(t, pendingResponders(hm), "msg3 completed the responder")
 	require.NotNil(t, hm.mainHostMap.QueryVpnAddr(netip.MustParseAddr("10.0.0.2")))
 
-	// msg3 completes the tunnel; a stale msg1 retry still in flight is dropped without
-	// starting a new pending responder or resending msg2.
+	// msg3 completes the tunnel; a stale msg1 retry still in flight is dropped inside reassemble
+	// via msg1Hash (never reaching beginHandshake) and draws no msg2 resend.
 	answers, _ = feed(direct, attempt())
 	assert.Zero(t, answers)
 	assert.Zero(t, pendingIndexes(hm), "a repeat after completion starts nothing")
+
+	// Verify reassemble itself drops the replayed msg1 before beginHandshake runs any crypto.
+	var reassembledAny bool
+	for _, p := range attempt() {
+		var h header.H
+		require.NoError(t, h.Parse(p))
+		if _, _, ok := hm.reassemble(direct, p, &h); ok {
+			reassembledAny = true
+		}
+	}
+	assert.False(t, reassembledAny, "replayed msg1 after msg3 completion must be dropped in reassemble before beginHandshake")
 }
 
 // TestHybridForgedMsg2 simulates an active attacker who broke X25519 DH
@@ -826,7 +837,7 @@ func TestHybridResponderConcurrentMsg1Lookup(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			for !done.Load() {
-				if hi, resp := hm.alreadyAnswered(initAddr, msg1[header.Len:]); hi != nil {
+				if _, resp, found := hm.alreadyAnswered(initAddr, msg1[header.Len:]); found && resp != nil {
 					assert.Equal(t, uint64(2), handshakeStage(resp), "msg1 repeat must always snapshot msg2, never msg4")
 				}
 			}
