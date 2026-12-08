@@ -4,6 +4,7 @@ package nebula
 
 import (
 	"net/netip"
+	"time"
 
 	"github.com/slackhq/nebula/header"
 	"github.com/slackhq/nebula/overlay"
@@ -176,4 +177,13 @@ func (c *Control) GetCertState() *CertState {
 
 func (c *Control) ReHandshake(vpnIp netip.Addr) {
 	c.f.handshakeManager.StartHandshake(vpnIp, nil)
+}
+
+func (c *Control) CheckTunnelTraffic(vpnAddr netip.Addr) bool {
+	hostinfo := c.f.hostMap.QueryVpnAddr(vpnAddr)
+	if hostinfo == nil {
+		return false
+	}
+	c.f.connectionManager.doTrafficCheck(hostinfo.localIndexId, nil, make([]byte, 12), make([]byte, mtu), time.Now())
+	return true
 }
