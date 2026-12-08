@@ -338,11 +338,7 @@ func (hm *HandshakeManager) handleMessage(via ViaSender, packet []byte, h *heade
 		return
 	}
 	if h.MessageCounter == 3 {
-		if existing := hm.mainHostMap.QueryIndex(h.RemoteIndex); existing != nil &&
-			len(existing.HandshakePacket[handshakePacketMsg3]) > 0 &&
-			bytes.Equal(existing.HandshakePacket[handshakePacketMsg3], packet[header.Len:]) {
-			hm.answerRepeatMsg3(via, existing)
-		}
+		hm.answerRepeatMsg3(via, h.RemoteIndex, packet[header.Len:])
 	}
 }
 
@@ -1589,12 +1585,22 @@ func (hm *HandshakeManager) cachedConfirm(via ViaSender, existing *HostInfo) []b
 	return msg
 }
 
-// answerRepeatMsg3 resends cached msg4 on via for a responder tunnel whose msg3 was repeated,
-// unless the initiator has already been heard on the tunnel.
-func (hm *HandshakeManager) answerRepeatMsg3(via ViaSender, existing *HostInfo) {
-	if msg := hm.cachedConfirm(via, existing); msg != nil {
-		hm.sendResponse(via, msg, existing, true, inboundInfo{validated: true}, false)
+// answerRepeatMsg3 resends cached msg4 on via for a completed responder tunnel
+// whose msg3 was repeated, unless the initiator has already been heard on the tunnel.
+func (hm *HandshakeManager) answerRepeatMsg3(via ViaSender, remoteIndex uint32, msg3 []byte) {
+	existing := hm.mainHostMap.QueryIndex(remoteIndex)
+	if existing == nil {
+		return
 	}
+	cachedMsg3 := existing.HandshakePacket[handshakePacketMsg3]
+	if len(cachedMsg3) == 0 {
+		return
+	}
+	msg4 := hm.cachedConfirm(via, existing)
+	if msg4 == nil || !bytes.Equal(cachedMsg3, msg3) {
+		return
+	}
+	hm.sendResponse(via, msg4, existing, true, inboundInfo{validated: true}, false)
 }
 
 // handleCheckAndCompleteError handles errors from CheckAndComplete.
