@@ -48,6 +48,12 @@ func TestGF(t *testing.T) {
 		for i := range src {
 			require.Equal(t, gfMul(byte(c), src[i]), dst[i])
 		}
+
+		scaled := append([]byte(nil), src...)
+		mulScale(scaled, byte(c))
+		for i := range src {
+			require.Equal(t, gfMul(byte(c), src[i]), scaled[i])
+		}
 	}
 }
 
@@ -367,6 +373,83 @@ func TestMatchesAllocs(t *testing.T) {
 	require.NoError(t, err)
 	scratch := make([]byte, 1000)
 	assert.Zero(t, testing.AllocsPerRun(100, func() { Matches(msg, 1000, 200, sym, scratch) }))
+}
+
+func TestEncoderSymbolAllocs(t *testing.T) {
+	msg := randMsg(rand.New(rand.NewPCG(9, 10)), 4321)
+	enc, err := NewEncoder(msg, 1000)
+	require.NoError(t, err)
+	l := enc.Layout()
+
+	buf := make([]byte, 4, 4+l.SymbolSize)
+	for _, idx := range []int{0, l.K - 1, l.K, 200, MaxSymbols - 1} {
+		want, err := enc.Symbol(nil, idx)
+		require.NoError(t, err)
+
+		for i := range buf[:cap(buf)] {
+			buf[:cap(buf)][i] = 0xa5
+		}
+		got, err := enc.Symbol(buf[:4], idx)
+		require.NoError(t, err)
+		require.Equal(t, []byte{0xa5, 0xa5, 0xa5, 0xa5}, got[:4])
+		require.Equal(t, want, got[4:])
+		require.Equal(t, &buf[0], &got[0])
+
+		allocs := testing.AllocsPerRun(100, func() {
+			var err error
+			buf, err = enc.Symbol(buf[:4], idx)
+			if err != nil {
+				t.Fatal(err)
+			}
+		})
+		assert.Zero(t, allocs, "symbol %d", idx)
+	}
+}
+
+func TestDecoderDecodeAllocs(t *testing.T) {
+	msg := randMsg(rand.New(rand.NewPCG(11, 12)), 9800)
+	enc, err := NewEncoder(msg, 1176)
+	require.NoError(t, err)
+	l := enc.Layout()
+
+	cases := []struct {
+		name string
+		idx  []int
+	}{
+		{"no loss", []int{0, 1, 2, 3, 4, 5, 6, 7, 8}},
+		{"1 missing", []int{0, 1, 2, 3, 5, 6, 7, 8, 9}},
+		{"3 missing", []int{0, 1, 2, 3, 5, 6, 9, 10, 11}},
+		{"all repair", []int{9, 10, 11, 12, 13, 14, 15, 16, 17}},
+	}
+	for _, tc := range cases {
+		dec, err := NewDecoder(len(msg), 1176)
+		require.NoError(t, err)
+		for _, idx := range tc.idx {
+			sym, err := enc.Symbol(nil, idx)
+			require.NoError(t, err)
+			_, err = dec.Add(idx, sym)
+			require.NoError(t, err)
+		}
+
+		buf := make([]byte, 4, 4+l.K*l.SymbolSize)
+		for i := range buf[:cap(buf)] {
+			buf[:cap(buf)][i] = 0xa5
+		}
+		got, err := dec.Decode(buf[:4])
+		require.NoError(t, err)
+		require.Equal(t, []byte{0xa5, 0xa5, 0xa5, 0xa5}, got[:4])
+		require.Equal(t, msg, got[4:])
+		require.Equal(t, &buf[0], &got[0])
+
+		allocs := testing.AllocsPerRun(100, func() {
+			var err error
+			buf, err = dec.Decode(buf[:4])
+			if err != nil {
+				t.Fatal(err)
+			}
+		})
+		assert.Zero(t, allocs, tc.name)
+	}
 }
 
 // FuzzMatches checks Matches agrees with the encoder on every symbol it makes.
