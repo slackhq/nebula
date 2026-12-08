@@ -153,7 +153,7 @@ func TestHybridIX_UntrustedCA(t *testing.T) {
 	require.ErrorIs(t, err, cert.ErrCaNotFound)
 }
 
-// A corrupted msg3 kills the responder: noise discards a handshake once processing a message fails.
+// A corrupted msg3 fails but does not kill the responder.
 func TestHybridIX_CorruptMsg3(t *testing.T) {
 	p := newHybridPeers(t)
 	v := testVerifier(p.pool)
@@ -172,10 +172,10 @@ func TestHybridIX_CorruptMsg3(t *testing.T) {
 	_, res, err := respM.ProcessPacket(nil, bad)
 	require.Error(t, err)
 	require.Nil(t, res)
-	require.True(t, respM.Failed())
+	require.False(t, respM.Failed())
 
 	_, _, err = respM.ProcessPacket(nil, msg3)
-	require.ErrorIs(t, err, ErrMachineFailed)
+	require.NoError(t, err)
 }
 
 // withKEMKey returns a peer holding c and its X25519 private key, but some other ML-KEM key: someone who broke the

@@ -104,7 +104,7 @@ func TestMachineProcessPacketErrors(t *testing.T) {
 		assert.False(t, m.Failed(), "short packet should not kill machine")
 	})
 
-	t.Run("noise decryption failure is fatal", func(t *testing.T) {
+	t.Run("noise decryption failure is not fatal", func(t *testing.T) {
 		initCS := newTestCertState(t, ca, caKey, "init", []netip.Prefix{netip.MustParsePrefix("10.0.0.1/24")})
 		initM := newTestMachine(t, initCS, v, true, 100)
 		msg1, err := initM.Initiate(nil)
@@ -121,11 +121,10 @@ func TestMachineProcessPacketErrors(t *testing.T) {
 		}
 		_, _, err = initM.ProcessPacket(nil, corrupted)
 		require.Error(t, err)
-		// noise discards a handshake once processing a message fails.
-		assert.True(t, initM.Failed(), "noise processing failure should be fatal")
+		assert.False(t, initM.Failed())
 
 		_, _, err = initM.ProcessPacket(nil, resp)
-		require.ErrorIs(t, err, ErrMachineFailed)
+		require.NoError(t, err)
 	})
 
 	t.Run("noise short message is recoverable", func(t *testing.T) {
