@@ -158,25 +158,20 @@ func TestParse(t *testing.T) {
 }
 
 // TestOtherSymbolSizes receives messages from senders that chose another
-// symbol size than this one, smaller or larger than MaxSymbolSize, balanced or
-// not. Each reassembles from a mix of data and repair symbols, and every
-// fragment is recognised as a copy of the message by Matches.
+// symbol size than this one, smaller or larger than MaxSymbolSize. Each
+// reassembles from a mix of data and repair symbols, and every fragment is
+// recognised as a copy of the message by Matches.
 func TestOtherSymbolSizes(t *testing.T) {
-	r := rand.New(rand.NewPCG(3, 4))
-	msg := make([]byte, 5000)
-	for i := range msg {
-		msg[i] = byte(r.Uint32())
-	}
+	msg := randMsg(rand.New(rand.NewPCG(3, 4)), 5000)
 	for _, tc := range []struct {
 		name string
-		enc  []byte // what the sender encodes: msg, or msg zero padded to unbalanced symbols
 		max  int
 	}{
-		{"smaller", msg, 500},
-		{"larger", msg, 1400},
+		{"smaller", 500},
+		{"larger", 1400},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			enc, err := fec.NewEncoder(tc.enc, tc.max)
+			enc, err := fec.NewEncoder(msg, tc.max)
 			require.NoError(t, err)
 			k := enc.Layout().K
 			tb := NewTable[testKey, string](testConfig())
