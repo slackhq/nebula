@@ -45,6 +45,13 @@ const (
 	// otherwise raise to the 255 data symbols the code allows. The largest MsgLen
 	// takes 57 at MaxSymbolSize.
 	MaxDataSymbols = 64
+
+	// MinSymbolSize is the smallest symbol a receiver accepts, unless the whole
+	// message is shorter. Most of the cost of a fragment from a sender that has
+	// not authenticated is per packet, and smaller symbols would let it send up
+	// to MaxDataSymbols packets for a message a few would carry. A sender at
+	// MaxSymbolSize never uses symbols under 581 bytes.
+	MinSymbolSize = 512
 )
 
 var (
@@ -52,7 +59,7 @@ var (
 	ErrFragID        = errors.New("fragment has a zero FragID")
 	ErrMsgLen        = errors.New("fragment has a zero MsgLen")
 	ErrNoCookie      = errors.New("fragment is too short for its cookie")
-	ErrSymbolSize    = errors.New("fragment symbol size does not fit its MsgLen")
+	ErrSymbolSize    = errors.New("fragment has an invalid symbol size")
 	ErrSubtype       = errors.New("handshake subtype has no fragmented form")
 )
 
@@ -87,12 +94,14 @@ func (h Header) Encode(b []byte) []byte {
 // carried in symbols of symbolSize bytes, or ErrSymbolSize if a receiver does
 // not accept it. A receiver accepts only a balanced layout of at most
 // MaxDataSymbols, as fec.LayoutFromMaxSymbol makes for any largest symbol: the
-// symbols are as even as K allows, so the padding is less than K bytes. That leaves a sender one choice, K, and rules out a symbol bigger than
-// the message or one padded out past what its K needs.
+// symbols are as even as K allows, so the padding is less than K bytes. That
+// leaves a sender one choice, K, and rules out a symbol bigger than the message
+// or one padded out past what its K needs. Symbols must also be at least
+// MinSymbolSize, or the whole message when it is shorter.
 func (h Header) AcceptLayout(symbolSize int) (fec.Layout, error) {
 	// A sender whose largest symbol is symbolSize uses exactly that size only when it is balanced.
 	l, err := fec.LayoutFromMaxSymbol(int(h.MsgLen), symbolSize)
-	if err != nil || l.SymbolSize != symbolSize || l.K > MaxDataSymbols {
+	if err != nil || l.SymbolSize != symbolSize || l.K > MaxDataSymbols || l.SymbolSize < min(l.MsgLen, MinSymbolSize) {
 		return fec.Layout{}, ErrSymbolSize
 	}
 	return l, nil

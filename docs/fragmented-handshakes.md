@@ -63,15 +63,16 @@ Symbol               SymbolSize bytes
 - `FragID` is the sender's local index (random, non-zero).
 - `MsgLen` is the length of the whole message. Being a u16, it bounds every message a node
   reassembles to 65535 bytes; there is no other size limit.
-- `SymbolSize` is the sender's choice and is not sent. A receiver takes it from the first
-  fragment of a message and derives `K = ceil(MsgLen / SymbolSize)`. It accepts a size only if
-  `K` is at most 64, which bounds the work of decoding an unauthenticated msg1, and the layout is
-  balanced, `SymbolSize = ceil(MsgLen / K)`, so the sender's one choice is `K`. Every fragment
-  of a message carries a symbol of the same size; one that does not ends the reassembly,
-  as a different `MsgLen` does. This sender balances its symbols, `K = ceil(MsgLen / 1160)` and
-  `SymbolSize = ceil(MsgLen / K)`, and reserves room for a cookie, so a packet is at most
-  16 + 8 + 16 + 1160 = 1200 bytes with or without one, and 1232 relayed (a 16 byte header and a
-  16 byte tag), the IPv6 minimum MTU budget also used by DNS Flag Day 2020.
+- `SymbolSize` is the sender's choice and is not sent. A receiver takes it from the first fragment
+  of a message and derives `K = ceil(MsgLen / SymbolSize)`. `K` can't be larger than 64; symbols
+  must be at least 512 bytes (or the entire message, if it's smaller), and the symbol size must be
+  chosen so that the fragmented data is balanced across symbols. This means each `K` has exactly
+  one accepted symbol size, `ceil(MsgLen / K)`.
+
+  This sender balances its symbols, `K = ceil(MsgLen / 1160)` and `SymbolSize = ceil(MsgLen / K)`,
+  and reserves room for a cookie, so a packet is at most 16 + 8 + 16 + 1160 = 1200 bytes with or
+  without one, and 1232 relayed (a 16 byte header and a 16 byte tag), the IPv6 minimum MTU budget
+  also used by DNS Flag Day 2020.
 - `Index < K` is a data symbol (a slice of the message, the last one zero padded);
   `Index >= K` is a repair symbol.
 - `Flags` bit 0x01 means a cookie follows the fragment header. Other bits are sent as zero and ignored when received.

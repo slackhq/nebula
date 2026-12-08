@@ -91,8 +91,9 @@ func TestParse(t *testing.T) {
 	require.ErrorIs(t, err, ErrShortFragment)
 
 	// The symbol size is the sender's choice of K: any balanced layout, the
-	// padding less than K bytes, of at most MaxDataSymbols.
-	for _, size := range []int{3000, 1500, 1000, 750, 47} {
+	// padding less than K bytes, of at most MaxDataSymbols and with symbols of
+	// at least MinSymbolSize.
+	for _, size := range []int{3000, 1500, 1000, 750, 600} {
 		_, sym, err = Parse(append(h.Encode(nil), make([]byte, size)...))
 		require.NoError(t, err, "size %d", size)
 		assert.Len(t, sym, size)
@@ -102,7 +103,8 @@ func TestParse(t *testing.T) {
 		why  string
 	}{
 		{0, "an empty symbol"},
-		{46, "more than MaxDataSymbols"},
+		{500, "balanced, but smaller than MinSymbolSize"},
+		{47, "K = 64, but smaller than MinSymbolSize"},
 		{1001, "padded past what K = 3 needs"},
 		{999, "K = 4, padded past what it needs"},
 		{1160, "this sender's largest symbol, unbalanced"},
@@ -112,6 +114,21 @@ func TestParse(t *testing.T) {
 		_, _, err = Parse(append(h.Encode(nil), make([]byte, tc.size)...))
 		require.ErrorIs(t, err, ErrSymbolSize, tc.why)
 	}
+
+	// MaxDataSymbols binds only on messages long enough that its symbols clear
+	// MinSymbolSize.
+	long := Header{FragID: 1, MsgLen: 40000}.Encode(nil)
+	_, _, err = Parse(append(long, make([]byte, 625)...))
+	require.NoError(t, err, "K = 64")
+	_, _, err = Parse(append(long, make([]byte, 616)...))
+	require.ErrorIs(t, err, ErrSymbolSize, "K = 65, more than MaxDataSymbols")
+
+	// A message shorter than MinSymbolSize travels as one symbol of its own size.
+	short := Header{FragID: 1, MsgLen: 100}.Encode(nil)
+	_, _, err = Parse(append(short, make([]byte, 100)...))
+	require.NoError(t, err, "a short message in one symbol")
+	_, _, err = Parse(append(short, make([]byte, 50)...))
+	require.ErrorIs(t, err, ErrSymbolSize, "a short message split")
 
 	bad := Header{FragID: 0, MsgLen: 3000}.Encode(nil)
 	_, _, err = Parse(append(bad, make([]byte, 1000)...))
@@ -167,7 +184,7 @@ func TestOtherSymbolSizes(t *testing.T) {
 		name string
 		max  int
 	}{
-		{"smaller", 500},
+		{"smaller", 600},
 		{"larger", 1400},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -649,13 +666,17 @@ func FuzzTable(f *testing.F) {
 			ops = ops[4:]
 
 			h := Header{FragID: fragID, MsgLen: msgLen, Index: index}
-			// Mostly the layout a Sender would use; sometimes another, whose
-			// symbols a message already assembling at this key does not take.
+			// Mostly the layout a Sender would use; sometimes another a receiver
+			// accepts, whose symbols a message already assembling at this key
+			// does not take.
 			l, err := fec.LayoutFromMaxSymbol(int(msgLen), MaxSymbolSize)
 			require.NoError(t, err)
 			if index%11 == 0 {
-				l, err = fec.LayoutFromMaxSymbol(int(msgLen), l.SymbolSize/2+1)
+				alt, err := fec.LayoutFromMaxSymbol(int(msgLen), l.SymbolSize/2+1)
 				require.NoError(t, err)
+				if _, err := h.AcceptLayout(alt.SymbolSize); err == nil {
+					l = alt
+				}
 			}
 			l, err = h.AcceptLayout(l.SymbolSize)
 			require.NoError(t, err)
