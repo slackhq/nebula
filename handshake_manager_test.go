@@ -578,12 +578,12 @@ func TestContinueAsResponderRemoteAllowList(t *testing.T) {
 	allowedVia := ViaSender{UdpAddr: netip.MustParseAddrPort("192.0.2.9:4242")}
 
 	hostinfo := &HostInfo{
-		localIndexId:    22,
-		remoteIndexId:   11,
-		vpnAddrs:        []netip.Addr{peer},
-		remotes:         hm.lightHouse.QueryCache([]netip.Addr{peer}),
-		HandshakePacket: [handshakePacketCount][]byte{handshakePacketReq: msg1[header.Len:]},
+		localIndexId:  22,
+		remoteIndexId: 11,
+		vpnAddrs:      []netip.Addr{peer},
+		remotes:       hm.lightHouse.QueryCache([]netip.Addr{peer}),
 	}
+	hostinfo.setHandshakeExchange(msg1[header.Len:], nil)
 	hostinfo.SetRemote(initialRemote)
 
 	hh := &HandshakeHostInfo{

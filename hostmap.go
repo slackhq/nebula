@@ -261,9 +261,9 @@ type HostInfo struct {
 	networks   *bart.Table[NetworkType]
 	relayState RelayState
 
-	// HandshakePacket records the packets used to create this hostinfo
-	// We need these to avoid replayed handshake packets creating new hostinfos which causes churn
-	HandshakePacket [handshakePacketCount][]byte
+	// handshakeExchange records the most recent request/reply pair answered by this
+	// responder hostinfo, used to detect and re-answer repeated initiator messages.
+	handshakeExchange atomic.Pointer[handshakeExchange]
 
 	// handshakeNextSymbol is the next fragment symbol index a responder offers when it resends a fragmented
 	// handshake response, so every resend carries symbols it has not sent before.

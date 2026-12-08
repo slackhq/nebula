@@ -265,7 +265,8 @@ func TestResponseOverBudgetAsksForCookie(t *testing.T) {
 	hm, conn := newFragTestManager(t)
 	via := ViaSender{UdpAddr: netip.MustParseAddrPort("192.0.2.1:4242")}
 	msg1 := []byte("a small msg1")
-	hostinfo := &HostInfo{localIndexId: 77, remoteIndexId: 1234, HandshakePacket: [handshakePacketCount][]byte{handshakePacketReq: msg1}, ConnectionState: &ConnectionState{}}
+	hostinfo := &HostInfo{localIndexId: 77, remoteIndexId: 1234, ConnectionState: &ConnectionState{}}
+	hostinfo.setHandshakeExchange(msg1, nil)
 	msg2 := testMsg2(4000, 2)
 
 	hm.sendHandshakeResponse(via, msg2, hostinfo, false, inboundInfo{received: 300})
@@ -307,10 +308,10 @@ func TestAnswerRepeat(t *testing.T) {
 		localIndexId:    77,
 		remoteIndexId:   initiator,
 		vpnAddrs:        []netip.Addr{netip.MustParseAddr("10.0.0.2")},
-		HandshakePacket: [handshakePacketCount][]byte{handshakePacketReq: msg1, handshakePacketResp: msg2},
 		ConnectionState: &ConnectionState{},
 		remotes:         NewRemoteList([]netip.Addr{netip.MustParseAddr("10.0.0.2")}, nil),
 	}
+	hostinfo.setHandshakeExchange(msg1, msg2)
 	hm.mainHostMap.unlockedAddHostInfo(hostinfo, hm.f)
 
 	s, err := fragment.NewSender(testMsg1(msg1), initiator)
@@ -363,6 +364,55 @@ func TestAnswerRepeat(t *testing.T) {
 	assert.Equal(t, 1, hm.fragTable.Len(), "a fragment that does not match is assembled")
 }
 
+// TestAnswerRepeatMigratesInProgressMsg1 verifies that when a msg1 is partially assembled on one path
+// before completing on another, subsequent fragments on the first path share the same fragTable key
+// (stage 0), removing the stale assembly entry and carrying over its accumulated fragment count.
+func TestAnswerRepeatMigratesInProgressMsg1(t *testing.T) {
+	hm, conn := newFragTestManager(t)
+	other := ViaSender{UdpAddr: netip.MustParseAddrPort("192.0.2.2:4242")}
+
+	msg1 := make([]byte, 3000)
+	for i := range msg1 {
+		msg1[i] = byte(i)
+	}
+	const initiator = 4321
+	s, err := fragment.NewSender(testMsg1(msg1), initiator)
+	require.NoError(t, err)
+	k := s.Layout().K
+	require.GreaterOrEqual(t, k, 2)
+
+	data, _, err := s.Attempt(0)
+	require.NoError(t, err)
+	feed := func(p []byte) int {
+		var h header.H
+		require.NoError(t, h.Parse(p))
+		hm.HandleIncoming(other, p, &h)
+		return len(conn.take())
+	}
+
+	// Feed K-1 fragments on other before the tunnel exists: they land in fragTable.entries under stage 0.
+	for _, p := range data[:k-1] {
+		assert.Zero(t, feed(p))
+	}
+	require.Equal(t, 1, hm.fragTable.Len(), "msg1 is assembling in fragTable")
+
+	// Tunnel now completes via another path.
+	hostinfo := &HostInfo{
+		localIndexId:    88,
+		remoteIndexId:   initiator,
+		vpnAddrs:        []netip.Addr{netip.MustParseAddr("10.0.0.2")},
+		ConnectionState: &ConnectionState{},
+		remotes:         NewRemoteList([]netip.Addr{netip.MustParseAddr("10.0.0.2")}, nil),
+	}
+	hostinfo.setHandshakeExchange(msg1, testMsg2(500, 4))
+	hm.mainHostMap.unlockedAddHostInfo(hostinfo, hm.f)
+
+	// The K-th fragment on other must match the existing stage-0 entry, remove it from fragTable.entries,
+	// and immediately reach K to resend msg2.
+	assert.Positive(t, feed(data[k-1]), "K-th fragment must carry over the K-1 assembling fragments and resend msg2")
+	assert.Zero(t, hm.fragTable.Len(), "in-progress msg1 entry must be removed from fragTable.entries on Repeat handoff")
+}
+
 // TestAnswerRepeatChecksPeer: a repeat recognised fragment by fragment is held to what an unfragmented repeat is, the
 // remote allow list for the peer's vpn addresses, and moves the tunnel to a preferred remote.
 func TestAnswerRepeatChecksPeer(t *testing.T) {
@@ -385,10 +435,10 @@ func TestAnswerRepeatChecksPeer(t *testing.T) {
 		localIndexId:    77,
 		remoteIndexId:   initiator,
 		vpnAddrs:        []netip.Addr{netip.MustParseAddr("10.0.0.2")},
-		HandshakePacket: [handshakePacketCount][]byte{handshakePacketReq: msg1, handshakePacketResp: testMsg2(500, 4)},
 		ConnectionState: &ConnectionState{},
 		remotes:         NewRemoteList([]netip.Addr{netip.MustParseAddr("10.0.0.2")}, nil),
 	}
+	hostinfo.setHandshakeExchange(msg1, testMsg2(500, 4))
 	hostinfo.SetRemote(public.UdpAddr)
 	hm.mainHostMap.unlockedAddHostInfo(hostinfo, hm.f)
 

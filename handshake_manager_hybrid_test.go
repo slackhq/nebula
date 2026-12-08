@@ -826,13 +826,17 @@ func TestHybridResponderConcurrentMsg1Lookup(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			for !done.Load() {
-				hm.alreadyAnswered(initAddr, msg1[header.Len:])
+				if hi, resp := hm.alreadyAnswered(initAddr, msg1[header.Len:]); hi != nil {
+					assert.Equal(t, uint64(2), handshakeStage(resp), "msg1 repeat must always snapshot msg2, never msg4")
+				}
 			}
 		}()
 		go func() {
 			defer wg.Done()
 			for !done.Load() {
-				hm.answeredRequest(&h1, fh1, sym1)
+				if hi, resp := hm.answeredRequest(&h1, fh1, sym1); hi != nil {
+					assert.Equal(t, uint64(2), handshakeStage(resp), "msg1 fragment repeat must always snapshot msg2, never msg4")
+				}
 			}
 		}()
 
