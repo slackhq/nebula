@@ -1227,11 +1227,13 @@ func (hm *HandshakeManager) continueAsResponder(via ViaSender, hh *HandshakeHost
 		"durationNs", time.Since(hh.startTime).Nanoseconds(),
 	)
 
-	// Send msg4 immediately via sendHandshakeResponse and schedule two spaced follow-up
-	// copies so a single lost packet does not stall the initiator until its msg3 retry.
+	// Send msg4 immediately without FEC repair (follow-ups are scheduled explicitly below
+	// and gated on confirmWanted) so a single lost packet does not stall the initiator until
+	// its msg3 retry.
 	if response != nil {
-		hm.sendHandshakeResponse(via, response, hostinfo, false, inboundInfo{validated: true})
-		hm.scheduleConfirmFollowups(via, response, hostinfo, result.MessageIndex)
+		if hm.sendResponse(via, response, hostinfo, false, inboundInfo{validated: true}, false) {
+			hm.scheduleConfirmFollowups(via, response, hostinfo, result.MessageIndex)
+		}
 	}
 }
 
@@ -1506,8 +1508,12 @@ func (hm *HandshakeManager) validatePeerCert(via ViaSender, remoteCert *cert.Cac
 // becomes a cookie reply, and the initiator's fragmented retry with the cookie
 // gets the response.
 func (hm *HandshakeManager) sendHandshakeResponse(via ViaSender, msg []byte, hostinfo *HostInfo, cached bool, in inboundInfo) {
+	hm.sendResponse(via, msg, hostinfo, cached, in, true)
+}
+
+func (hm *HandshakeManager) sendResponse(via ViaSender, msg []byte, hostinfo *HostInfo, cached bool, in inboundInfo, withRepair bool) bool {
 	if msg == nil {
-		return
+		return false
 	}
 
 	f := hm.f
@@ -1537,7 +1543,7 @@ func (hm *HandshakeManager) sendHandshakeResponse(via ViaSender, msg []byte, hos
 	send, err := hm.sendTo(via)
 	if err != nil {
 		f.l.Error("Failed to send handshake message", append(logFields, "error", err)...)
-		return
+		return false
 	}
 	if via.IsRelayed {
 		logFields = append(logFields, "relay", via.relayHI.vpnAddrs[0])
@@ -1551,16 +1557,17 @@ func (hm *HandshakeManager) sendHandshakeResponse(via ViaSender, msg []byte, hos
 		hostinfo.relayState.InsertRelayTo(via.relayHI.vpnAddrs[0])
 		via.relayHI.relayState.UpdateRelayForByIdxState(via.relay.LocalIndex, Established)
 	}
-	cookieSent, err := hm.transmitResponse(via, msg, hostinfo, send, in)
+	cookieSent, err := hm.transmitResponse(via, msg, hostinfo, send, in, withRepair)
 	if err != nil {
 		f.l.Error("Failed to send handshake message", append(logFields, "error", err)...)
-		return
+		return false
 	}
 	if cookieSent {
 		f.l.Debug("Handshake response exceeds the amplification budget, asking the initiator to show its address", logFields...)
-		return
+		return false
 	}
 	f.l.Info("Handshake message sent", logFields...)
+	return true
 }
 
 // answerAlreadySeen answers a repeat of the msg1 existing answered (either a live
@@ -1604,7 +1611,7 @@ func (hm *HandshakeManager) answerRepeatMsg3(via ViaSender, existing *HostInfo) 
 			"vpnAddrs", existing.vpnAddrs, "from", via)
 		return
 	}
-	hm.sendHandshakeResponse(via, msg, existing, true, inboundInfo{validated: true})
+	hm.sendResponse(via, msg, existing, true, inboundInfo{validated: true}, false)
 }
 
 // handleCheckAndCompleteError handles errors from CheckAndComplete.

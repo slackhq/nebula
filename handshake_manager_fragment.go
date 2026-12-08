@@ -174,10 +174,16 @@ func (hm *HandshakeManager) sendOutboundBroadcast(hh *HandshakeHostInfo, vpnIp n
 
 // transmitResponse sends a responder's handshake message, transparently fragmenting it and
 // falling back to a cookie reply if the response would exceed the amplification budget.
-func (hm *HandshakeManager) transmitResponse(via ViaSender, msg []byte, hostinfo *HostInfo, send func([]byte) error, in inboundInfo) (cookieSent bool, err error) {
+// When withRepair is false, fragmented messages are sent with K data symbols and no delayed
+// FEC repair (used for confirmation messages whose follow-ups are scheduled separately).
+func (hm *HandshakeManager) transmitResponse(via ViaSender, msg []byte, hostinfo *HostInfo, send func([]byte) error, in inboundInfo, withRepair bool) (cookieSent bool, err error) {
 	now, later := [][]byte{msg}, [][]byte(nil)
 	if hm.shouldFragment(len(msg), in.fragmented) {
-		now, later, err = fragmentResponse(msg, hostinfo, in.budget())
+		if withRepair {
+			now, later, err = fragmentResponse(msg, hostinfo, in.budget())
+		} else {
+			now, err = fragmentSingleResponse(msg, hostinfo)
+		}
 		if errors.Is(err, errOverBudget) {
 			subtype := header.MessageSubType(msg[1])
 			fragmented, _ := header.FragmentedSubtype(subtype)
@@ -702,29 +708,31 @@ func (hm *HandshakeManager) scheduleConfirmFollowups(via ViaSender, msg []byte, 
 	if err != nil {
 		return
 	}
-	pkts := [][]byte{msg}
-	if hm.shouldFragment(len(msg), false) {
-		now, _, err := fragmentResponse(msg, hostinfo, -1)
-		if err != nil {
-			return
+	nextPkts := func() [][]byte {
+		if hm.shouldFragment(len(msg), false) {
+			pkts, err := fragmentSingleResponse(msg, hostinfo)
+			if err != nil {
+				return nil
+			}
+			return pkts
 		}
-		pkts = now
+		return [][]byte{msg}
 	}
 
 	delay := hm.fragConfig().repairDelay
 	if delay <= 0 {
-		hm.sendRepair(pkts, send)
-		hm.sendRepair(pkts, send)
+		hm.sendRepair(nextPkts(), send)
+		hm.sendRepair(nextPkts(), send)
 		return
 	}
 	time.AfterFunc(delay, func() {
 		if !hm.confirmWanted(hostinfo, handshakeMessages) {
 			return
 		}
-		hm.sendRepair(pkts, send)
+		hm.sendRepair(nextPkts(), send)
 		time.AfterFunc(2*delay, func() {
 			if hm.confirmWanted(hostinfo, handshakeMessages) {
-				hm.sendRepair(pkts, send)
+				hm.sendRepair(nextPkts(), send)
 			}
 		})
 	})
@@ -790,6 +798,20 @@ func fragmentResponse(msg []byte, hostinfo *HostInfo, budget int) (now, later []
 	n := uint32(l.K + repair)
 	s.SetNext(int(hostinfo.handshakeNextSymbol.Add(n) - n))
 	return s.Attempt(repair)
+}
+
+// fragmentSingleResponse builds one fragmented copy of msg with no FEC repair symbols,
+// advancing hostinfo.handshakeNextSymbol by K. Used for confirmation responses (e.g., msg4)
+// whose follow-ups are scheduled explicitly and gated on confirmWanted.
+func fragmentSingleResponse(msg []byte, hostinfo *HostInfo) ([][]byte, error) {
+	s, err := fragment.NewSender(msg, hostinfo.localIndexId)
+	if err != nil {
+		return nil, err
+	}
+	k := uint32(s.Layout().K)
+	s.SetNext(int(hostinfo.handshakeNextSymbol.Add(k) - k))
+	now, _, err := s.Attempt(0)
+	return now, err
 }
 
 // A responder stops keeping state for senders that have not shown they receive at their address while its msg1 table
