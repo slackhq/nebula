@@ -11,19 +11,22 @@ import (
 	"testing"
 	"time"
 
+	"github.com/flynn/noise"
 	"github.com/rcrowley/go-metrics"
 	"github.com/slackhq/nebula/cert"
 	"github.com/slackhq/nebula/cert_test"
 	"github.com/slackhq/nebula/config"
 	"github.com/slackhq/nebula/header"
+	"github.com/slackhq/nebula/noiseutil"
 	"github.com/slackhq/nebula/udp"
 )
 
 type fuzzHybridEnv struct {
-	ca     cert.Certificate
-	pool   *cert.CAPool
-	respCS *CertState
-	initCS *CertState
+	ca      cert.Certificate
+	pool    *cert.CAPool
+	respCS  *CertState
+	initCS  *CertState
+	rogueCS *CertState
 }
 
 func newFuzzHybridEnv(tb testing.TB) fuzzHybridEnv {
@@ -56,10 +59,49 @@ func newFuzzHybridEnv(tb testing.TB) fuzzHybridEnv {
 		tb.Fatalf("AddCA: %v", err)
 	}
 	return fuzzHybridEnv{
-		ca:     ca,
-		pool:   pool,
-		respCS: mk("responder", "10.0.0.1/24"),
-		initCS: mk("initiator", "10.0.0.2/24"),
+		ca:      ca,
+		pool:    pool,
+		respCS:  mk("responder", "10.0.0.1/24"),
+		initCS:  mk("initiator", "10.0.0.2/24"),
+		rogueCS: mk("rogue", "10.0.0.99/24"),
+	}
+}
+
+func newFuzzRelayVia(hm *HandshakeManager, peerAddr netip.Addr) ViaSender {
+	var k [32]byte
+	cs := noise.NewCipherSuite(noise.DH25519, noise.CipherAESGCM, noise.HashSHA256)
+	c := noiseutil.NewCipherState(noise.UnsafeNewCipherState(cs, k, 1), noiseutil.CipherAESGCM)
+	relayVpn := netip.MustParseAddr("10.0.0.254")
+	relayAddr := netip.MustParseAddrPort("198.51.100.254:4242")
+	relayHI := &HostInfo{
+		localIndexId:  7001,
+		remoteIndexId: 7002,
+		vpnAddrs:      []netip.Addr{relayVpn},
+		remotes:       NewRemoteList([]netip.Addr{relayVpn}, nil),
+		relayState: RelayState{
+			relayForByAddr: map[netip.Addr]*Relay{},
+			relayForByIdx:  map[uint32]*Relay{},
+		},
+		ConnectionState: &ConnectionState{
+			eKey:   c,
+			dKey:   c,
+			window: NewBits(16),
+		},
+	}
+	relayHI.remote.Store(&relayAddr)
+	relay := &Relay{
+		LocalIndex:  55,
+		RemoteIndex: 66,
+		PeerAddr:    peerAddr,
+		Type:        ForwardingType,
+		State:       Established,
+	}
+	relayHI.relayState.InsertRelay(peerAddr, relay.LocalIndex, relay)
+	return ViaSender{
+		UdpAddr:   relayAddr,
+		IsRelayed: true,
+		relayHI:   relayHI,
+		relay:     relay,
 	}
 }
 
@@ -195,26 +237,37 @@ func FuzzHybridHandshakeNetwork(f *testing.F) {
 	// Clean delivery, loss, duplication, reordering, corruption, and retries.
 	f.Add(uint8(0), []byte{0, 0, 0, 0, 0, 0, 0, 0}, []byte{})
 	f.Add(uint8(1), []byte{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}, []byte{})
+	f.Add(uint8(2), []byte{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}, []byte{})
 	f.Add(uint8(1), []byte{1, 0, 2, 0, 5, 0, 3, 0, 4, 0, 0, 0}, []byte{0, 20, 0x01})
-	f.Add(uint8(0), []byte{0, 0, 0, 1, 1, 1, 5, 0, 0, 0}, []byte{1, 12})
-	f.Add(uint8(1), []byte{2, 3, 4, 5, 6, 7, 0, 0, 0, 0}, []byte{0x10, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3})
+	f.Add(uint8(4), []byte{8, 0, 9, 0, 10, 0, 0, 0, 0, 0}, []byte{1, 12})
+	f.Add(uint8(5), []byte{2, 3, 4, 5, 6, 7, 8, 9, 10, 0}, []byte{0x10, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3})
 
 	f.Fuzz(func(t *testing.T, flags uint8, ops []byte, inject []byte) {
-		fragMode := fragmentAuto
-		if flags&1 == 0 {
+		var fragMode fragmentMode
+		switch flags % 3 {
+		case 0:
 			fragMode = fragmentNever
+		case 1:
+			fragMode = fragmentAuto
+		default:
+			fragMode = fragmentAlways
 		}
 
 		respHM, respConn := newFuzzHybridManager(t, env.pool, env.respCS, fragMode)
 		defer respHM.stopFragmentTransport()
 		initHM, initConn := newFuzzHybridManager(t, env.pool, env.initCS, fragMode)
 		defer initHM.stopFragmentTransport()
+		rogueHM, rogueConn := newFuzzHybridManager(t, env.pool, env.rogueCS, fragMode)
+		defer rogueHM.stopFragmentTransport()
 
 		respVpn := netip.MustParseAddr("10.0.0.1")
 		initVpn := netip.MustParseAddr("10.0.0.2")
+		relayVpn := netip.MustParseAddr("10.0.0.254")
 		initVia := ViaSender{UdpAddr: netip.MustParseAddrPort("198.51.100.1:4242")}
 		respVia := ViaSender{UdpAddr: netip.MustParseAddrPort("198.51.100.2:4242")}
 		altVia := ViaSender{UdpAddr: netip.MustParseAddrPort("198.51.100.99:4242")}
+		rogueVia := ViaSender{UdpAddr: netip.MustParseAddrPort("198.51.100.88:4242")}
+		now := time.Now()
 
 		// Teach the initiator's lighthouse where the responder lives.
 		rl := NewRemoteList([]netip.Addr{respVpn}, nil)
@@ -224,7 +277,7 @@ func FuzzHybridHandshakeNetwork(f *testing.F) {
 		// Optionally pre-populate an existing tunnel in mainHostMap to verify
 		// that failed/forged/incomplete handshakes never clobber it.
 		var existingTunnel *HostInfo
-		if flags&2 != 0 {
+		if flags&4 != 0 {
 			existingTunnel = &HostInfo{
 				localIndexId:  999999,
 				remoteIndexId: 888888,
@@ -250,8 +303,7 @@ func FuzzHybridHandshakeNetwork(f *testing.F) {
 		if hh == nil {
 			t.Fatal("StartHandshake did not create pending entry")
 		}
-		initAttempt := hh.attempt
-		initHM.handleOutbound(outboundRetry{vpnAddr: respVpn, attempt: initAttempt}, false)
+		initHM.handleOutbound(outboundRetry{vpnAddr: respVpn, attempt: hh.attempt}, false)
 
 		type queuedPkt struct {
 			toResp bool
@@ -266,6 +318,9 @@ func FuzzHybridHandshakeNetwork(f *testing.F) {
 			for _, p := range respConn.take() {
 				queue = append(queue, queuedPkt{toResp: false, via: respVia, data: p})
 			}
+			for _, p := range rogueConn.take() {
+				queue = append(queue, queuedPkt{toResp: false, via: rogueVia, data: p})
+			}
 			// Cap queue size to keep fuzz iterations bounded.
 			if len(queue) > 64 {
 				queue = queue[len(queue)-64:]
@@ -276,7 +331,7 @@ func FuzzHybridHandshakeNetwork(f *testing.F) {
 		const maxSteps = 48
 		for step := 0; step < len(ops) && step < maxSteps; step++ {
 			op := ops[step]
-			switch op % 8 {
+			switch op % 11 {
 			case 0:
 				// Deliver next queued packet cleanly.
 				if len(queue) == 0 {
@@ -331,8 +386,10 @@ func FuzzHybridHandshakeNetwork(f *testing.F) {
 					fuzzDeliver(initHM, p.via, bad)
 				}
 			case 5:
-				// Trigger an initiator outbound retry.
-				initHM.handleOutbound(outboundRetry{vpnAddr: respVpn, attempt: initAttempt}, op&0x10 != 0)
+				// Trigger an initiator outbound retry on whatever handshake is currently pending.
+				if cur := initHM.queryVpnIp(respVpn); cur != nil {
+					initHM.handleOutbound(outboundRetry{vpnAddr: respVpn, attempt: cur.attempt}, op&0x10 != 0)
+				}
 			case 6:
 				// Inject fuzz-crafted bytes to responder or initiator, optionally from an alternate path.
 				if len(inject) == 0 {
@@ -359,6 +416,28 @@ func FuzzHybridHandshakeNetwork(f *testing.F) {
 				} else {
 					fuzzDeliver(initHM, altVia, p.data)
 				}
+			case 8:
+				// Route an initiator packet to a rogue responder (wrong VPN IP, valid CA)
+				// to exercise checkInitiatorPeerCert on msg2.
+				if len(queue) == 0 {
+					break
+				}
+				p := queue[0]
+				if p.toResp {
+					fuzzDeliver(rogueHM, initVia, p.data)
+				}
+			case 9:
+				// Advance simulated clock and run fragment/cookie/pending-responder maintenance ticks.
+				now = now.Add(time.Duration(1+int(op>>4)*5) * time.Second)
+				respHM.tickFragmentTransport(now)
+				respHM.expirePendingResponders(now)
+				initHM.tickFragmentTransport(now)
+			case 10:
+				// Trigger relayEstablished on the initiator so msg1 is sent via a relay callback.
+				initHM.relayEstablished(respVpn, relayVpn, func(p []byte) error {
+					queue = append(queue, queuedPkt{toResp: true, via: initVia, data: append([]byte(nil), p...)})
+					return nil
+				})
 			}
 			drain()
 
@@ -414,14 +493,22 @@ func FuzzHybridResponderPackets(f *testing.F) {
 	}
 
 	f.Fuzz(func(t *testing.T, state uint8, raw []byte) {
-		fragMode := fragmentAuto
-		if state&0x80 != 0 {
+		var fragMode fragmentMode
+		switch (state >> 6) % 3 {
+		case 0:
 			fragMode = fragmentNever
+		case 1:
+			fragMode = fragmentAuto
+		default:
+			fragMode = fragmentAlways
 		}
 		respHM, respConn := newFuzzHybridManager(t, env.pool, env.respCS, fragMode)
 		defer respHM.stopFragmentTransport()
 
 		via := ViaSender{UdpAddr: netip.MustParseAddrPort("198.51.100.10:4242")}
+		if state&0x20 != 0 {
+			via = newFuzzRelayVia(respHM, netip.MustParseAddr("10.0.0.2"))
+		}
 
 		// Advance responder to pending (state%3 == 1) or completed (state%3 == 2)
 		// using a real initiator HandshakeManager so target indexes exist.
