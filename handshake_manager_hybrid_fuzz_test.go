@@ -16,6 +16,7 @@ import (
 	"github.com/slackhq/nebula/cert"
 	"github.com/slackhq/nebula/cert_test"
 	"github.com/slackhq/nebula/config"
+	"github.com/slackhq/nebula/handshake/fragment"
 	"github.com/slackhq/nebula/header"
 	"github.com/slackhq/nebula/noiseutil"
 	"github.com/slackhq/nebula/udp"
@@ -241,6 +242,9 @@ func FuzzHybridHandshakeNetwork(f *testing.F) {
 	f.Add(uint8(1), []byte{1, 0, 2, 0, 5, 0, 3, 0, 4, 0, 0, 0}, []byte{0, 20, 0x01})
 	f.Add(uint8(4), []byte{8, 0, 9, 0, 10, 0, 0, 0, 0, 0}, []byte{1, 12})
 	f.Add(uint8(5), []byte{2, 3, 4, 5, 6, 7, 8, 9, 10, 0}, []byte{0x10, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3})
+	// Cookie pressure mode (flags&8 != 0) with fragmentAuto (flags%3 == 1 -> 10).
+	f.Add(uint8(10), []byte{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}, []byte{})
+	f.Add(uint8(10), []byte{0, 4, 0, 7, 0, 9, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}, []byte{0, 16, 0xff})
 
 	f.Fuzz(func(t *testing.T, flags uint8, ops []byte, inject []byte) {
 		var fragMode fragmentMode
@@ -255,6 +259,24 @@ func FuzzHybridHandshakeNetwork(f *testing.F) {
 
 		respHM, respConn := newFuzzHybridManager(t, env.pool, env.respCS, fragMode)
 		defer respHM.stopFragmentTransport()
+		if flags&8 != 0 {
+			// Put the responder's fragment table under load so unvalidated fragmented msg1
+			// packets trigger sendCookie -> handleCookie -> cookies.valid round-trips.
+			respHM.fragTable = fragment.NewTable[fragKey, fragSource](fragment.TableConfig{
+				MaxBytes:     64 * 1024,
+				MaxEntries:   2,
+				MaxPerSource: 1,
+				TTL:          10 * time.Second,
+			})
+			dummyHdr := fragment.Header{FragID: 0xdeadbeef, MsgLen: 2000, Index: 0}
+			if l, err := dummyHdr.Layout(); err == nil {
+				_, _ = respHM.fragTable.Add(
+					fragKey{addr: netip.MustParseAddrPort("198.51.100.200:4242"), fragID: dummyHdr.FragID},
+					fragSource{addr: netip.MustParseAddrPort("198.51.100.200:4242")},
+					time.Now(), dummyHdr, make([]byte, l.SymbolSize),
+				)
+			}
+		}
 		initHM, initConn := newFuzzHybridManager(t, env.pool, env.initCS, fragMode)
 		defer initHM.stopFragmentTransport()
 		rogueHM, rogueConn := newFuzzHybridManager(t, env.pool, env.rogueCS, fragMode)
