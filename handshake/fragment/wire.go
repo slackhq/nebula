@@ -83,14 +83,14 @@ func (h Header) Encode(b []byte) []byte {
 	return b
 }
 
-// Layout returns the symbol layout of a message with the header's MsgLen
-// carried in symbols of symbolSize bytes. A receiver accepts only a balanced
-// layout of at most MaxDataSymbols, as fec.NewLayout makes for any largest
-// symbol: the symbols are as even as K allows, so the padding is less than K
-// bytes. That leaves a sender one choice, K, and rules out a symbol bigger than
+// AcceptLayout returns the symbol layout of a message with the header's MsgLen
+// carried in symbols of symbolSize bytes, or ErrSymbolSize if a receiver does
+// not accept it. A receiver accepts only a balanced layout of at most
+// MaxDataSymbols, as fec.LayoutFromMaxSymbol makes for any largest symbol: the
+// symbols are as even as K allows, so the padding is less than K bytes. That leaves a sender one choice, K, and rules out a symbol bigger than
 // the message or one padded out past what its K needs.
-func (h Header) Layout(symbolSize int) (fec.Layout, error) {
-	l, err := fec.SymbolLayout(int(h.MsgLen), symbolSize)
+func (h Header) AcceptLayout(symbolSize int) (fec.Layout, error) {
+	l, err := fec.LayoutFromSymbol(int(h.MsgLen), symbolSize)
 	if err != nil {
 		return fec.Layout{}, ErrSymbolSize
 	}
@@ -127,7 +127,7 @@ func Parse(b []byte) (Header, []byte, error) {
 		b = b[CookieLen:]
 	}
 
-	if _, err := h.Layout(len(b)); err != nil {
+	if _, err := h.AcceptLayout(len(b)); err != nil {
 		return Header{}, nil, ErrSymbolSize
 	}
 	return h, b, nil

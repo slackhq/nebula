@@ -53,7 +53,7 @@ func TestGF(t *testing.T) {
 
 func TestLayout(t *testing.T) {
 	for msgLen := 1; msgLen <= 20000; msgLen++ {
-		l, err := NewLayout(msgLen, 1176)
+		l, err := LayoutFromMaxSymbol(msgLen, 1176)
 		require.NoError(t, err)
 		require.Equal(t, (msgLen+1175)/1176, l.K)
 		require.LessOrEqual(t, l.SymbolSize, 1176)
@@ -61,44 +61,44 @@ func TestLayout(t *testing.T) {
 		require.Less(t, l.K*l.SymbolSize-msgLen, l.K, "padding must be less than one byte per symbol")
 	}
 
-	l, err := NewLayout(65535, 1176)
+	l, err := LayoutFromMaxSymbol(65535, 1176)
 	require.NoError(t, err)
 	assert.Equal(t, 56, l.K)
 
-	_, err = NewLayout(0, 1176)
+	_, err = LayoutFromMaxSymbol(0, 1176)
 	require.ErrorIs(t, err, ErrInvalidLayout)
-	_, err = NewLayout(100, 0)
+	_, err = LayoutFromMaxSymbol(100, 0)
 	require.ErrorIs(t, err, ErrInvalidLayout)
-	_, err = NewLayout(256, 1)
+	_, err = LayoutFromMaxSymbol(256, 1)
 	require.ErrorIs(t, err, ErrInvalidLayout)
-	_, err = NewLayout(255, 1)
+	_, err = LayoutFromMaxSymbol(255, 1)
 	require.NoError(t, err)
 }
 
-// TestSymbolLayout checks a receiver deriving the layout from a symbol's size
+// TestLayoutFromSymbol checks a receiver deriving the layout from a symbol's size
 // gets the sender's for every message length, whatever its largest symbol.
-func TestSymbolLayout(t *testing.T) {
+func TestLayoutFromSymbol(t *testing.T) {
 	for _, maxSym := range []int{1, 2, 7, 1000, 1160, 1176, 9000} {
 		for msgLen := 1; msgLen <= 65535; msgLen++ {
-			want, err := NewLayout(msgLen, maxSym)
+			want, err := LayoutFromMaxSymbol(msgLen, maxSym)
 			if err != nil {
 				continue
 			}
-			got, err := SymbolLayout(msgLen, want.SymbolSize)
+			got, err := LayoutFromSymbol(msgLen, want.SymbolSize)
 			require.NoError(t, err)
 			require.Equal(t, want, got, "msgLen %d maxSym %d", msgLen, maxSym)
 		}
 	}
 
-	l, err := SymbolLayout(3000, 1176)
+	l, err := LayoutFromSymbol(3000, 1176)
 	require.NoError(t, err)
 	assert.Equal(t, Layout{MsgLen: 3000, K: 3, SymbolSize: 1176}, l, "symbols need not be balanced")
 
-	_, err = SymbolLayout(0, 1176)
+	_, err = LayoutFromSymbol(0, 1176)
 	require.ErrorIs(t, err, ErrInvalidLayout)
-	_, err = SymbolLayout(100, 0)
+	_, err = LayoutFromSymbol(100, 0)
 	require.ErrorIs(t, err, ErrInvalidLayout)
-	_, err = SymbolLayout(256, 1)
+	_, err = LayoutFromSymbol(256, 1)
 	require.ErrorIs(t, err, ErrInvalidLayout)
 }
 

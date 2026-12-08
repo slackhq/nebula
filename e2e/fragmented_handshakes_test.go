@@ -51,7 +51,7 @@ func handshakeOf(p *udp.Packet) (*header.H, *fragment.Header, fec.Layout) {
 	if err != nil {
 		return h, nil, fec.Layout{}
 	}
-	l, err := fh.Layout(len(sym))
+	l, err := fh.AcceptLayout(len(sym))
 	if err != nil {
 		return h, nil, fec.Layout{}
 	}

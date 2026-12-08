@@ -25,7 +25,7 @@ type Assembly struct {
 // NewAssembly starts an assembly for the message a fragment parsed by Parse
 // belongs to. The fragment itself still has to be passed to Add.
 func NewAssembly(h Header, sym []byte) (*Assembly, error) {
-	l, err := h.Layout(len(sym))
+	l, err := h.AcceptLayout(len(sym))
 	if err != nil {
 		return nil, err
 	}

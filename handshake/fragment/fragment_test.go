@@ -627,7 +627,7 @@ func FuzzParse(f *testing.F) {
 			return
 		}
 		require.Equal(t, b, append(h.Encode(nil), sym...))
-		l, err := h.Layout(len(sym))
+		l, err := h.AcceptLayout(len(sym))
 		require.NoError(t, err)
 		require.LessOrEqual(t, l.K, MaxDataSymbols)
 		require.GreaterOrEqual(t, l.K*l.SymbolSize, int(h.MsgLen))
@@ -656,13 +656,13 @@ func FuzzTable(f *testing.F) {
 			h := Header{FragID: fragID, MsgLen: msgLen, Index: index}
 			// Mostly the layout a Sender would use; sometimes another, whose
 			// symbols a message already assembling at this key does not take.
-			l, err := fec.NewLayout(int(msgLen), MaxSymbolSize)
+			l, err := fec.LayoutFromMaxSymbol(int(msgLen), MaxSymbolSize)
 			require.NoError(t, err)
 			if index%11 == 0 {
-				l, err = fec.NewLayout(int(msgLen), l.SymbolSize/2+1)
+				l, err = fec.LayoutFromMaxSymbol(int(msgLen), l.SymbolSize/2+1)
 				require.NoError(t, err)
 			}
-			l, err = h.Layout(l.SymbolSize)
+			l, err = h.AcceptLayout(l.SymbolSize)
 			require.NoError(t, err)
 			sym := make([]byte, l.SymbolSize)
 			if index%7 == 0 {

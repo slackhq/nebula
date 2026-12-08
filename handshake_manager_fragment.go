@@ -521,7 +521,7 @@ func (hm *HandshakeManager) answerRepeat(via ViaSender, key fragKey, fh fragment
 	if hostinfo == nil {
 		return false
 	}
-	l, err := fh.Layout(len(sym))
+	l, err := fh.AcceptLayout(len(sym))
 	if err != nil {
 		return false
 	}
