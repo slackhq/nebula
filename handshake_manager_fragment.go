@@ -504,7 +504,11 @@ func (hm *HandshakeManager) reassemble(via ViaSender, packet []byte, h *header.H
 		}
 		// A completed responder may receive fragments of a repeated msg3 if msg4 was lost.
 		if h.MessageCounter == 3 {
-			hm.answerRepeatContinuation(via, h, fh, sym, time.Now())
+			if hostinfo := hm.mainHostMap.QueryIndex(h.RemoteIndex); hostinfo != nil && hostinfo.remoteIndexId == fh.FragID {
+				hm.answerRepeatMsg3(via, hostinfo, time.Now(), func(cached []byte) bool {
+					return fragment.Matches(cached, fh, sym)
+				})
+			}
 		}
 		return nil, in, false
 	}
@@ -524,35 +528,6 @@ func (hm *HandshakeManager) confirmCooldown() time.Duration {
 		cooldown = cap
 	}
 	return cooldown
-}
-
-// answerRepeatContinuation handles a fragment of a repeated msg3 for a responder tunnel
-// that already completed. Matching fragments are suppressed during the cooldown window
-// after msg4 was last sent (so trailing repair from the same burst draws nothing); once
-// the cooldown elapses, any single matching fragment resends cached msg4 once, even if
-// other fragments of that retry were lost.
-func (hm *HandshakeManager) answerRepeatContinuation(via ViaSender, h *header.H, fh fragment.Header, sym []byte, now time.Time) {
-	hostinfo := hm.mainHostMap.QueryIndex(h.RemoteIndex)
-	if hostinfo == nil || hostinfo.remoteIndexId != fh.FragID {
-		return
-	}
-	msg3 := hostinfo.HandshakePacket[handshakePacketMsg3]
-	if msg3 == nil {
-		return
-	}
-	nowNs := now.UnixNano()
-	last := hostinfo.lastConfirmSentAt.Load()
-	if elapsed := nowNs - last; elapsed >= 0 && elapsed < int64(hm.confirmCooldown()) {
-		return
-	}
-	msg4 := hm.cachedConfirm(via, hostinfo)
-	if msg4 == nil || !fragment.Matches(msg3, fh, sym) {
-		return
-	}
-	if !hostinfo.lastConfirmSentAt.CompareAndSwap(last, nowNs) {
-		return
-	}
-	hm.sendConfirm(via, msg4, hostinfo, true)
 }
 
 // answerRepeat takes a msg1 fragment of a handshake this node already answered as responder: one matching the msg1

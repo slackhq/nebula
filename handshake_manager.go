@@ -338,7 +338,9 @@ func (hm *HandshakeManager) handleMessage(via ViaSender, packet []byte, h *heade
 		return
 	}
 	if h.MessageCounter == 3 {
-		hm.answerRepeatMsg3(via, h.RemoteIndex, packet[header.Len:])
+		hm.answerRepeatMsg3(via, hm.mainHostMap.QueryIndex(h.RemoteIndex), time.Now(), func(cached []byte) bool {
+			return bytes.Equal(cached, packet[header.Len:])
+		})
 	}
 }
 
@@ -1590,9 +1592,9 @@ func (hm *HandshakeManager) cachedConfirm(via ViaSender, existing *HostInfo) []b
 }
 
 // answerRepeatMsg3 resends cached msg4 on via for a completed responder tunnel
-// whose msg3 was repeated, unless the initiator has already been heard on the tunnel.
-func (hm *HandshakeManager) answerRepeatMsg3(via ViaSender, remoteIndex uint32, msg3 []byte) {
-	existing := hm.mainHostMap.QueryIndex(remoteIndex)
+// whose msg3 was repeated (whole or fragmented), subject to confirmCooldown so
+// trailing fragments or immediate duplicates from the same burst draw nothing.
+func (hm *HandshakeManager) answerRepeatMsg3(via ViaSender, existing *HostInfo, now time.Time, match func(cachedMsg3 []byte) bool) {
 	if existing == nil {
 		return
 	}
@@ -1600,8 +1602,16 @@ func (hm *HandshakeManager) answerRepeatMsg3(via ViaSender, remoteIndex uint32, 
 	if len(cachedMsg3) == 0 {
 		return
 	}
+	nowNs := now.UnixNano()
+	last := existing.lastConfirmSentAt.Load()
+	if elapsed := nowNs - last; elapsed >= 0 && elapsed < int64(hm.confirmCooldown()) {
+		return
+	}
 	msg4 := hm.cachedConfirm(via, existing)
-	if msg4 == nil || !bytes.Equal(cachedMsg3, msg3) {
+	if msg4 == nil || !match(cachedMsg3) {
+		return
+	}
+	if !existing.lastConfirmSentAt.CompareAndSwap(last, nowNs) {
 		return
 	}
 	hm.sendConfirm(via, msg4, existing, true)

@@ -690,19 +690,27 @@ func TestHybridResponderMsg4(t *testing.T) {
 		wantMsg4 := sent[0]
 		assertMsg4Header(t, wantMsg4)
 
-		// Unfragmented repeat draws cached msg4.
+		// Unfragmented repeat within cooldown draws nothing; past cooldown it draws cached msg4.
 		var h3 header.H
 		require.NoError(t, h3.Parse(msg3))
+		hm.HandleIncoming(via, msg3, &h3)
+		assert.Empty(t, conn.take(), "repeat within cooldown must be suppressed")
+
+		hi.lastConfirmSentAt.Store(time.Now().Add(-2 * hm.confirmCooldown()).UnixNano())
 		hm.HandleIncoming(via, msg3, &h3)
 		sent = conn.take()
 		require.Len(t, sent, 1)
 		assert.Equal(t, wantMsg4, sent[0])
 
-		// Garbage unfragmented msg3 draws nothing.
+		// Garbage unfragmented msg3 draws nothing even past cooldown.
+		hi.lastConfirmSentAt.Store(time.Now().Add(-2 * hm.confirmCooldown()).UnixNano())
 		bad := append([]byte(nil), msg3...)
 		bad[header.Len+5] ^= 1
 		hm.HandleIncoming(via, bad, &h3)
 		assert.Empty(t, conn.take())
+
+		// Restore cooldown so the fragmented repeat check below sees a fresh msg4 send.
+		hi.lastConfirmSentAt.Store(time.Now().UnixNano())
 
 		// Fragmented repeat: switch back to fragmentAuto. Trailing fragments arriving within
 		// the cooldown window after msg4 was sent draw nothing.
