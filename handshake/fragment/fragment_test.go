@@ -669,7 +669,7 @@ func FuzzTable(f *testing.F) {
 			// Mostly the layout a Sender would use; sometimes another a receiver
 			// accepts, whose symbols a message already assembling at this key
 			// does not take.
-			l, err := fec.LayoutFromMaxSymbol(int(msgLen), MaxSymbolSize)
+			l, err := SenderLayout(int(msgLen))
 			require.NoError(t, err)
 			if index%11 == 0 {
 				alt, err := fec.LayoutFromMaxSymbol(int(msgLen), l.SymbolSize/2+1)

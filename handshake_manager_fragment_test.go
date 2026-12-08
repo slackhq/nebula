@@ -354,6 +354,21 @@ func TestAnswerRepeat(t *testing.T) {
 	}
 	assert.Equal(t, 1, answers)
 
+	// A sender carrying the whole message in one symbol, K=1, is still counted as K=3, this node's own K for it, so its
+	// choice of symbol size can not draw more answers.
+	p := attempt()[0]
+	fh, _, err := fragment.Parse(p[header.Len:])
+	require.NoError(t, err)
+	fh.Index = 0 // the one data symbol
+	whole := fh.Encode(slices.Clone(p[:header.Len]))
+	whole = append(whole, msg1...)
+	third := ViaSender{UdpAddr: netip.MustParseAddrPort("203.0.113.1:4242")}
+	answers = 0
+	for range 3 {
+		answers += feed(third, whole)
+	}
+	assert.Equal(t, 1, answers)
+
 	// A fragment of another message with the same FragID does not match and is reassembled.
 	forged, err := fragment.NewSender(testMsg1(make([]byte, 3000)), initiator)
 	require.NoError(t, err)

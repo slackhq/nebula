@@ -513,9 +513,11 @@ func (hm *HandshakeManager) reassemble(via ViaSender, packet []byte, h *header.H
 // answerRepeat takes a msg1 fragment of a handshake this node already answered as responder: one matching the msg1
 // cached on the tunnel it made, found by its FragID, the initiator's index. Such fragments are never reassembled. They
 // are counted per path, and every K of them, a whole copy's worth, resend the cached response on that path, as an
-// unfragmented repeat of msg1 does. A copy sends K plus its repair fragments, and the repair beyond K counts toward the
-// next answer, so about repair of every K retries are answered twice, never one fewer than once. It returns false for
-// a fragment of any other message, which goes on to be reassembled.
+// unfragmented repeat of msg1 does. K is the larger of the fragment's own and the one this node would send the
+// message with, so a sender's choice of symbol size can make answers rarer but not more frequent. A copy sends K plus
+// its repair fragments, and the repair beyond K counts toward the next answer, so about repair of every K retries are
+// answered twice, never one fewer than once. It returns false for a fragment of any other message, which goes on to
+// be reassembled.
 func (hm *HandshakeManager) answerRepeat(via ViaSender, key fragKey, fh fragment.Header, sym []byte, received int, now time.Time) bool {
 	hostinfo := hm.answeredMsg1(fh, sym)
 	if hostinfo == nil {
@@ -525,7 +527,11 @@ func (hm *HandshakeManager) answerRepeat(via ViaSender, key fragKey, fh fragment
 	if err != nil {
 		return false
 	}
-	got, answer := hm.fragTable.Repeat(key, now, received, l.K)
+	own, err := fragment.SenderLayout(int(fh.MsgLen))
+	if err != nil {
+		return false
+	}
+	got, answer := hm.fragTable.Repeat(key, now, received, max(l.K, own.K))
 	if !answer {
 		return true
 	}

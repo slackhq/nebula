@@ -146,18 +146,16 @@ Implemented in `handshake/fragment` (`Sender`, `Assembly`, and the capped `Table
 
 ## Retransmission and amplification
 
-- Only timers cause transmission, with one reactive exception: the responder resends its cached
-  msg2 for every K fragments of an already handled msg1 that arrive on a path, a whole copy's
-  worth, as an unfragmented repeat of msg1 gets it, in symbols it has not sent before, on the
-  path the copy came by. An initiator sends msg1 to every address it knows and through its
-  relays, the responder counts each path separately, and each path is answered on its own, so a
-  path that only works one way is covered by the others in the same attempt. Counting never
-  misses a retry that delivers K fragments. A retry sends K+m, so the m beyond K carry into the
-  next count and a path gets about (K+m)/K answers per retry: with the default m about one retry
-  in three is answered twice, and a small message's trailing repair can reach K on its own. That
-  costs bandwidth within the amplification budget and nothing else: the initiator drops what it
-  no longer needs. Telling the two apart exactly would need the initiator to number its attempts
-  on the wire.
+- In addition to timers causing retransmits, the responder also resends its cached msg2 for every
+  K fragments of an already handled msg1 it receives, where K is the larger of how it would have
+  sent the msg1, or how the initiator actually sent it. An initiator sends msg1 to every address
+  it knows and through its relays, the responder counts each path separately, and each path is
+  answered separately. For each path, if the responder has received K fragments, it sends a
+  response. A retry sends K+m, so the m beyond K carry into the next count and a path gets about
+  (K+m)/K answers per retry: with the default m about one retry in three is answered twice, and a
+  small message's trailing repair can reach K on its own. That costs bandwidth within the
+  amplification budget and nothing else: the initiator drops what it no longer needs. Telling the
+  two apart exactly would need the initiator to number its attempts on the wire.
 - Before an address is validated, a responder sends at most 3x the bytes it received from it as
   fragments (QUIC's rule). Normal handshakes sit near 1x. A response that would need more, a
   responder whose certificate is several times the initiator's, is held back: the responder
