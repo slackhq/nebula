@@ -90,11 +90,9 @@ func (h Header) Encode(b []byte) []byte {
 // symbols are as even as K allows, so the padding is less than K bytes. That leaves a sender one choice, K, and rules out a symbol bigger than
 // the message or one padded out past what its K needs.
 func (h Header) AcceptLayout(symbolSize int) (fec.Layout, error) {
-	l, err := fec.LayoutFromSymbol(int(h.MsgLen), symbolSize)
-	if err != nil {
-		return fec.Layout{}, ErrSymbolSize
-	}
-	if l.K > MaxDataSymbols || l.K*l.SymbolSize-l.MsgLen >= l.K {
+	// A sender whose largest symbol is symbolSize uses exactly that size only when it is balanced.
+	l, err := fec.LayoutFromMaxSymbol(int(h.MsgLen), symbolSize)
+	if err != nil || l.SymbolSize != symbolSize || l.K > MaxDataSymbols {
 		return fec.Layout{}, ErrSymbolSize
 	}
 	return l, nil

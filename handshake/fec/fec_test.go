@@ -75,8 +75,8 @@ func TestLayout(t *testing.T) {
 	require.NoError(t, err)
 }
 
-// TestLayoutFromSymbol checks a receiver deriving the layout from a symbol's size
-// gets the sender's for every message length, whatever its largest symbol.
+// TestLayoutFromSymbol checks a receiver deriving the layout from a symbol's
+// size gets the sender's for every message length, whatever its largest symbol.
 func TestLayoutFromSymbol(t *testing.T) {
 	for _, maxSym := range []int{1, 2, 7, 1000, 1160, 1176, 9000} {
 		for msgLen := 1; msgLen <= 65535; msgLen++ {

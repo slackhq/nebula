@@ -44,13 +44,13 @@ func LayoutFromMaxSymbol(msgLen, maxSymbolSize int) (Layout, error) {
 	if msgLen <= 0 || maxSymbolSize <= 0 {
 		return Layout{}, ErrInvalidLayout
 	}
-	k := (msgLen + maxSymbolSize - 1) / maxSymbolSize
+	k := ceilDiv(msgLen, maxSymbolSize)
 	if k >= MaxSymbols {
 		return Layout{}, fmt.Errorf("%w: %d data symbols", ErrInvalidLayout, k)
 	}
 	// LayoutFromSymbol gives back the same k: with k-1 symbols of at most
 	// maxSymbolSize too short for the message, so are k-1 balanced ones.
-	return LayoutFromSymbol(msgLen, (msgLen+k-1)/k)
+	return LayoutFromSymbol(msgLen, ceilDiv(msgLen, k))
 }
 
 // LayoutFromSymbol returns the layout a receiver derives for a message of msgLen
@@ -60,11 +60,16 @@ func LayoutFromSymbol(msgLen, symbolSize int) (Layout, error) {
 	if msgLen <= 0 || symbolSize <= 0 {
 		return Layout{}, ErrInvalidLayout
 	}
-	k := (msgLen + symbolSize - 1) / symbolSize
+	k := ceilDiv(msgLen, symbolSize)
 	if k >= MaxSymbols {
 		return Layout{}, fmt.Errorf("%w: %d data symbols", ErrInvalidLayout, k)
 	}
 	return Layout{MsgLen: msgLen, K: k, SymbolSize: symbolSize}, nil
+}
+
+// ceilDiv returns a/b rounded up. a must be non-negative and b positive.
+func ceilDiv(a, b int) int {
+	return (a + b - 1) / b
 }
 
 // Encoder produces symbols for one message.
