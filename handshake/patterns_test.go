@@ -29,8 +29,6 @@ func TestSubtypeInfo(t *testing.T) {
 		info, err := subtypeInfoFor(header.HandshakeXXPSK0)
 		require.NoError(t, err)
 		assert.Equal(t, noise.HandshakeXX.Name, info.pattern.Name)
-		assert.Equal(t, noise.HandshakeXX.Name+"+confirm", info.noisePattern().Name)
-		assert.Len(t, info.noisePattern().Messages, 4)
 		require.Len(t, info.msgs, 4)
 		// msg1: payload only
 		assert.True(t, info.msgs[0].expectsPayload)

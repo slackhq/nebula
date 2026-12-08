@@ -2,7 +2,6 @@ package handshake
 
 import (
 	"fmt"
-	"slices"
 
 	"github.com/flynn/noise"
 	"github.com/slackhq/nebula/header"
@@ -30,17 +29,6 @@ type subtypeInfo struct {
 	// sides; every other pattern refuses them.
 	withKEM    bool
 	kemPattern noise.MLKEMPattern
-}
-
-// noisePattern returns the Noise HandshakePattern to drive, appending an empty
-// responder confirmation message when the final msgFlags entry sets confirm.
-func (info subtypeInfo) noisePattern() noise.HandshakePattern {
-	p := info.pattern
-	if len(info.msgs) > 0 && info.msgs[len(info.msgs)-1].confirm {
-		p.Name += "+confirm"
-		p.Messages = append(slices.Clone(p.Messages), []noise.MessagePattern{})
-	}
-	return p
 }
 
 // validate enforces that every handshake pattern ends on a responder message

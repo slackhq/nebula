@@ -543,22 +543,16 @@ func (hm *HandshakeManager) answerRepeatContinuation(via ViaSender, h *header.H,
 		return
 	}
 	msg3 := hostinfo.HandshakePacket[handshakePacketMsg3]
-	msg4 := hostinfo.HandshakePacket[handshakePacketMsg4]
-	if msg3 == nil || msg4 == nil || hostinfo.ConnectionState == nil || hostinfo.ConnectionState.heardFromPeer(handshakeStage(msg4)) {
+	if msg3 == nil {
 		return
 	}
-	cooldown := hm.confirmCooldown()
 	nowNs := now.UnixNano()
 	last := hostinfo.lastConfirmSentAt.Load()
-	if elapsed := nowNs - last; elapsed >= 0 && elapsed < int64(cooldown) {
+	if elapsed := nowNs - last; elapsed >= 0 && elapsed < int64(hm.confirmCooldown()) {
 		return
 	}
-	if !via.IsRelayed && !hm.lightHouse.GetRemoteAllowList().AllowAll(hostinfo.vpnAddrs, via.UdpAddr.Addr()) {
-		hm.f.l.Debug("lighthouse.remote_allow_list denied incoming handshake",
-			"vpnAddrs", hostinfo.vpnAddrs, "from", via)
-		return
-	}
-	if !fragment.Matches(msg3, fh, sym) {
+	msg4 := hm.cachedConfirm(via, hostinfo)
+	if msg4 == nil || !fragment.Matches(msg3, fh, sym) {
 		return
 	}
 	if !hostinfo.lastConfirmSentAt.CompareAndSwap(last, nowNs) {

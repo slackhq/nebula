@@ -1161,12 +1161,8 @@ func (hm *HandshakeManager) continueAsResponder(via ViaSender, hh *HandshakeHost
 	}
 
 	hostinfo := hh.hostinfo
-	if !via.IsRelayed {
-		if !hm.f.lightHouse.GetRemoteAllowList().AllowAll(hostinfo.vpnAddrs, via.UdpAddr.Addr()) {
-			hm.l.Debug("lighthouse.remote_allow_list denied incoming handshake",
-				"vpnAddrs", hostinfo.vpnAddrs, "from", via)
-			return
-		}
+	if !hm.allowRemote(via, hostinfo.vpnAddrs) {
+		return
 	}
 
 	response, result, err := hh.machine.ProcessPacket(nil, packet)
@@ -1259,12 +1255,8 @@ func (hm *HandshakeManager) continueAsInitiator(via ViaSender, hh *HandshakeHost
 	}
 
 	hostinfo := hh.hostinfo
-	if !via.IsRelayed {
-		if !f.lightHouse.GetRemoteAllowList().AllowAll(hostinfo.vpnAddrs, via.UdpAddr.Addr()) {
-			f.l.Debug("lighthouse.remote_allow_list denied incoming handshake",
-				"vpnAddrs", hostinfo.vpnAddrs, "from", via)
-			return
-		}
+	if !hm.allowRemote(via, hostinfo.vpnAddrs) {
+		return
 	}
 
 	machine := hh.machine
@@ -1390,49 +1382,73 @@ func (hm *HandshakeManager) continueAsInitiator(via ViaSender, hh *HandshakeHost
 	}
 }
 
-// checkInitiatorPeerCert verifies that remoteCert does not belong to this node and matches
-// the VPN address we initiated to. If the wrong host responded, it blocks via, starts a
-// fresh handshake carrying hh.packetStore, and sends CloseTunnel when peerHasTunnel is true.
-func (hm *HandshakeManager) checkInitiatorPeerCert(via ViaSender, hh *HandshakeHostInfo, machine *handshake.Machine, remoteCert *cert.CachedCertificate, peerHasTunnel bool) ([]netip.Addr, bool, bool) {
+// allowRemote reports whether a handshake packet from via is permitted by
+// lighthouse.remote_allow_list for vpnAddrs. Relayed packets bypass the check.
+func (hm *HandshakeManager) allowRemote(via ViaSender, vpnAddrs []netip.Addr) bool {
+	if via.IsRelayed || hm.f.lightHouse.GetRemoteAllowList().AllowAll(vpnAddrs, via.UdpAddr.Addr()) {
+		return true
+	}
+	hm.f.l.Debug("lighthouse.remote_allow_list denied incoming handshake",
+		"vpnAddrs", vpnAddrs, "from", via)
+	return false
+}
+
+// extractPeerVpnAddrs extracts the VPN addresses from remoteCert, refusing
+// certificates with no networks or containing any of this node's own VPN addresses.
+func (hm *HandshakeManager) extractPeerVpnAddrs(via ViaSender, remoteCert *cert.CachedCertificate, extraLog ...any) ([]netip.Addr, bool, bool) {
 	f := hm.f
-	hostinfo := hh.hostinfo
 	vpnNetworks := remoteCert.Certificate.Networks()
+	if len(vpnNetworks) == 0 {
+		f.l.Info("No networks in certificate", "from", via, "cert", remoteCert)
+		return nil, false, false
+	}
+
 	vpnAddrs := make([]netip.Addr, len(vpnNetworks))
-	correctHostResponded := false
 	anyVpnAddrsInCommon := false
 	for i, network := range vpnNetworks {
 		if f.myVpnAddrsTable.Contains(network.Addr()) {
-			f.l.Error("Refusing to handshake with myself",
+			fields := []any{
 				"vpnNetworks", vpnNetworks,
 				"from", via,
 				"certName", remoteCert.Certificate.Name(),
 				"certVersion", remoteCert.Certificate.Version(),
 				"fingerprint", remoteCert.Fingerprint,
 				"issuer", remoteCert.Certificate.Issuer(),
-				"handshake", m{"stage": uint64(machine.MessageIndex()), "style": header.SubTypeName(header.Handshake, machine.Subtype())},
-			)
-			hm.DeleteHostInfo(hostinfo)
+			}
+			f.l.Error("Refusing to handshake with myself", append(fields, extraLog...)...)
 			return nil, false, false
 		}
 		vpnAddrs[i] = network.Addr()
-		if hostinfo.vpnAddrs[0] == network.Addr() {
-			correctHostResponded = true
-		}
 		if f.myVpnNetworksTable.Contains(network.Addr()) {
 			anyVpnAddrsInCommon = true
 		}
 	}
+	return vpnAddrs, anyVpnAddrsInCommon, true
+}
 
-	if !correctHostResponded {
+// checkInitiatorPeerCert verifies that remoteCert does not belong to this node and matches
+// the VPN address we initiated to. If the wrong host responded, it blocks via, starts a
+// fresh handshake carrying hh.packetStore, and sends CloseTunnel when peerHasTunnel is true.
+func (hm *HandshakeManager) checkInitiatorPeerCert(via ViaSender, hh *HandshakeHostInfo, machine *handshake.Machine, remoteCert *cert.CachedCertificate, peerHasTunnel bool) ([]netip.Addr, bool, bool) {
+	f := hm.f
+	hostinfo := hh.hostinfo
+	hsField := m{"stage": uint64(machine.MessageIndex()), "style": header.SubTypeName(header.Handshake, machine.Subtype())}
+	vpnAddrs, anyVpnAddrsInCommon, ok := hm.extractPeerVpnAddrs(via, remoteCert, "handshake", hsField)
+	if !ok {
+		hm.DeleteHostInfo(hostinfo)
+		return nil, false, false
+	}
+
+	if !slices.Contains(vpnAddrs, hostinfo.vpnAddrs[0]) {
 		f.l.Info("Incorrect host responded to handshake",
 			"intendedVpnAddrs", hostinfo.vpnAddrs,
-			"haveVpnNetworks", vpnNetworks,
+			"haveVpnNetworks", remoteCert.Certificate.Networks(),
 			"from", via,
 			"certName", remoteCert.Certificate.Name(),
 			"certVersion", remoteCert.Certificate.Version(),
 			"fingerprint", remoteCert.Fingerprint,
 			"issuer", remoteCert.Certificate.Issuer(),
-			"handshake", m{"stage": uint64(machine.MessageIndex()), "style": header.SubTypeName(header.Handshake, machine.Subtype())},
+			"handshake", hsField,
 		)
 
 		hm.DeleteHostInfo(hostinfo)
@@ -1456,48 +1472,10 @@ func (hm *HandshakeManager) checkInitiatorPeerCert(via ViaSender, hh *HandshakeH
 // Returns the VPN addrs, whether any of them fall within one of our own VPN
 // networks, and true if valid; false if rejected.
 func (hm *HandshakeManager) validatePeerCert(via ViaSender, remoteCert *cert.CachedCertificate) ([]netip.Addr, bool, bool) {
-	f := hm.f
-	vpnNetworks := remoteCert.Certificate.Networks()
-
-	// The cert package rejects host certs with no networks at parse time, so
-	// reaching this state would mean an invariant was bypassed elsewhere.
-	// Refuse explicitly so downstream code (which indexes vpnAddrs[0]) can't
-	// panic if that invariant ever changes.
-	if len(vpnNetworks) == 0 {
-		f.l.Info("No networks in certificate",
-			"from", via, "cert", remoteCert)
+	vpnAddrs, anyVpnAddrsInCommon, ok := hm.extractPeerVpnAddrs(via, remoteCert)
+	if !ok || !hm.allowRemote(via, vpnAddrs) {
 		return nil, false, false
 	}
-
-	vpnAddrs := make([]netip.Addr, len(vpnNetworks))
-	anyVpnAddrsInCommon := false
-
-	for i, network := range vpnNetworks {
-		if f.myVpnAddrsTable.Contains(network.Addr()) {
-			f.l.Error("Refusing to handshake with myself",
-				"vpnNetworks", vpnNetworks,
-				"from", via,
-				"certName", remoteCert.Certificate.Name(),
-				"certVersion", remoteCert.Certificate.Version(),
-				"fingerprint", remoteCert.Fingerprint,
-				"issuer", remoteCert.Certificate.Issuer(),
-			)
-			return nil, false, false
-		}
-		vpnAddrs[i] = network.Addr()
-		if f.myVpnNetworksTable.Contains(network.Addr()) {
-			anyVpnAddrsInCommon = true
-		}
-	}
-
-	if !via.IsRelayed {
-		if !f.lightHouse.GetRemoteAllowList().AllowAll(vpnAddrs, via.UdpAddr.Addr()) {
-			f.l.Debug("lighthouse.remote_allow_list denied incoming handshake",
-				"vpnAddrs", vpnAddrs, "from", via)
-			return nil, false, false
-		}
-	}
-
 	return vpnAddrs, anyVpnAddrsInCommon, true
 }
 
@@ -1575,9 +1553,7 @@ func (hm *HandshakeManager) sendResponse(via ViaSender, msg []byte, hostinfo *Ho
 // tunnel or a pending responder waiting for its follow-up message) arriving by via.
 func (hm *HandshakeManager) answerAlreadySeen(via ViaSender, existing *HostInfo, in inboundInfo) {
 	f := hm.f
-	if !via.IsRelayed && !hm.lightHouse.GetRemoteAllowList().AllowAll(existing.vpnAddrs, via.UdpAddr.Addr()) {
-		f.l.Debug("lighthouse.remote_allow_list denied incoming handshake",
-			"vpnAddrs", existing.vpnAddrs, "from", via)
+	if !hm.allowRemote(via, existing.vpnAddrs) {
 		return
 	}
 	// A pending responder still waiting for its follow-up message has no tunnel to move or test yet.
@@ -1600,19 +1576,25 @@ func handshakeStage(msg []byte) uint64 {
 	return binary.BigEndian.Uint64(msg[8:16])
 }
 
+// cachedConfirm returns existing's cached msg4 if the tunnel is still waiting to hear
+// from the initiator and via is allowed, or nil otherwise.
+func (hm *HandshakeManager) cachedConfirm(via ViaSender, existing *HostInfo) []byte {
+	msg := existing.HandshakePacket[handshakePacketMsg4]
+	if msg == nil || existing.ConnectionState == nil || existing.ConnectionState.heardFromPeer(handshakeStage(msg)) {
+		return nil
+	}
+	if !hm.allowRemote(via, existing.vpnAddrs) {
+		return nil
+	}
+	return msg
+}
+
 // answerRepeatMsg3 resends cached msg4 on via for a responder tunnel whose msg3 was repeated,
 // unless the initiator has already been heard on the tunnel.
 func (hm *HandshakeManager) answerRepeatMsg3(via ViaSender, existing *HostInfo) {
-	msg := existing.HandshakePacket[handshakePacketMsg4]
-	if msg == nil || existing.ConnectionState == nil || existing.ConnectionState.heardFromPeer(handshakeStage(msg)) {
-		return
+	if msg := hm.cachedConfirm(via, existing); msg != nil {
+		hm.sendResponse(via, msg, existing, true, inboundInfo{validated: true}, false)
 	}
-	if !via.IsRelayed && !hm.lightHouse.GetRemoteAllowList().AllowAll(existing.vpnAddrs, via.UdpAddr.Addr()) {
-		hm.f.l.Debug("lighthouse.remote_allow_list denied incoming handshake",
-			"vpnAddrs", existing.vpnAddrs, "from", via)
-		return
-	}
-	hm.sendResponse(via, msg, existing, true, inboundInfo{validated: true}, false)
 }
 
 // handleCheckAndCompleteError handles errors from CheckAndComplete.
