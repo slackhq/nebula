@@ -268,7 +268,7 @@ func (m *Machine) ProcessPacket(out, packet []byte) ([]byte, *Result, error) {
 		// noise leaves its state untouched when it rejects a message for its
 		// length, before processing it, so the caller can retry with a
 		// different packet. Any other failure leaves the noise state unusable.
-		if !errors.Is(err, noise.ErrShortMessage) && !errors.Is(err, noise.ErrMessageTooLong) {
+		if !errors.Is(err, noise.ErrHandshakeMessageRejected) {
 			m.failed = true
 		}
 		return nil, nil, fmt.Errorf("noise ReadMessage: %w", err)

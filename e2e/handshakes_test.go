@@ -120,14 +120,11 @@ func TestGoodHandshake(t *testing.T) {
 	t.Log("Get their stage 1 packet so that we can play with it")
 	stage1Packet := theirControl.GetFromUDP(true)
 
-	// TODO: Do we care about protecting from a corrupted or maliciously injected packet? This stopped working when
-	// flynn/noise made handshake processing failures terminal:
-	// https://github.com/flynn/noise/pull/66/changes/6c05082cdc7436cb76f98b6742260ee10b1c5ad5
-	//t.Log("I consume a garbage packet with a proper nebula header for our tunnel")
-	//// this should log a statement and get ignored, allowing the real handshake packet to complete the tunnel
-	//badPacket := stage1Packet.Copy()
-	//badPacket.Data = badPacket.Data[:len(badPacket.Data)-header.Len]
-	//myControl.InjectUDPPacket(badPacket)
+	t.Log("I consume a garbage packet with a proper nebula header for our tunnel")
+	// this should log a statement and get ignored, allowing the real handshake packet to complete the tunnel
+	badPacket := stage1Packet.Copy()
+	badPacket.Data = badPacket.Data[:len(badPacket.Data)-header.Len]
+	myControl.InjectUDPPacket(badPacket)
 
 	t.Log("Have me consume their real stage 1 packet. I have a tunnel now")
 	myControl.InjectUDPPacket(stage1Packet)
@@ -1570,14 +1567,11 @@ func TestGoodHandshakeUnsafeDest(t *testing.T) {
 	t.Log("Get their stage 1 packet so that we can play with it")
 	stage1Packet := theirControl.GetFromUDP(true)
 
-	// TODO: Do we care about protecting from a corrupted or maliciously injected packet? This stopped working when
-	// flynn/noise made handshake processing failures terminal:
-	// https://github.com/flynn/noise/pull/66/changes/6c05082cdc7436cb76f98b6742260ee10b1c5ad5
-	//t.Log("I consume a garbage packet with a proper nebula header for our tunnel")
-	//// this should log a statement and get ignored, allowing the real handshake packet to complete the tunnel
-	//badPacket := stage1Packet.Copy()
-	//badPacket.Data = badPacket.Data[:len(badPacket.Data)-header.Len]
-	//myControl.InjectUDPPacket(badPacket)
+	t.Log("I consume a garbage packet with a proper nebula header for our tunnel")
+	// this should log a statement and get ignored, allowing the real handshake packet to complete the tunnel
+	badPacket := stage1Packet.Copy()
+	badPacket.Data = badPacket.Data[:len(badPacket.Data)-header.Len]
+	myControl.InjectUDPPacket(badPacket)
 
 	t.Log("Have me consume their real stage 1 packet. I have a tunnel now")
 	myControl.InjectUDPPacket(stage1Packet)

@@ -140,7 +140,7 @@ func TestMachineProcessPacketErrors(t *testing.T) {
 
 		// noise rejects a message too short for the pattern before processing it.
 		_, _, err = initM.ProcessPacket(nil, resp[:header.Len+8])
-		require.ErrorIs(t, err, noise.ErrShortMessage)
+		require.ErrorIs(t, err, noise.ErrHandshakeMessageRejected)
 		assert.False(t, initM.Failed(), "short noise message should not kill machine")
 
 		_, result, err := initM.ProcessPacket(nil, resp)
