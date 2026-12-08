@@ -160,6 +160,11 @@ func (m *Machine) RemoteIndex() uint32 {
 	return m.result.RemoteIndex
 }
 
+// HandshakeTime returns the peer's handshake timestamp once a message carrying its payload has been read.
+func (m *Machine) HandshakeTime() uint64 {
+	return m.result.HandshakeTime
+}
+
 // MessageIndex returns the noise handshake message index, which equals the
 // wire counter of the most recently sent or received message.
 func (m *Machine) MessageIndex() int {

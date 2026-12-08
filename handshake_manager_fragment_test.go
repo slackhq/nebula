@@ -265,7 +265,7 @@ func TestResponseOverBudgetAsksForCookie(t *testing.T) {
 	hm, conn := newFragTestManager(t)
 	via := ViaSender{UdpAddr: netip.MustParseAddrPort("192.0.2.1:4242")}
 	msg1 := []byte("a small msg1")
-	hostinfo := &HostInfo{localIndexId: 77, remoteIndexId: 1234, HandshakePacket: [handshakePacketCount][]byte{handshakePacketMsg1: msg1}, ConnectionState: &ConnectionState{}}
+	hostinfo := &HostInfo{localIndexId: 77, remoteIndexId: 1234, HandshakePacket: [handshakePacketCount][]byte{handshakePacketReq: msg1}, ConnectionState: &ConnectionState{}}
 	msg2 := testMsg2(4000, 2)
 
 	hm.sendHandshakeResponse(via, msg2, hostinfo, false, inboundInfo{received: 300})
@@ -307,7 +307,7 @@ func TestAnswerRepeat(t *testing.T) {
 		localIndexId:    77,
 		remoteIndexId:   initiator,
 		vpnAddrs:        []netip.Addr{netip.MustParseAddr("10.0.0.2")},
-		HandshakePacket: [handshakePacketCount][]byte{handshakePacketMsg1: msg1, handshakePacketMsg2: msg2},
+		HandshakePacket: [handshakePacketCount][]byte{handshakePacketReq: msg1, handshakePacketResp: msg2},
 		ConnectionState: &ConnectionState{},
 		remotes:         NewRemoteList([]netip.Addr{netip.MustParseAddr("10.0.0.2")}, nil),
 	}
@@ -385,7 +385,7 @@ func TestAnswerRepeatChecksPeer(t *testing.T) {
 		localIndexId:    77,
 		remoteIndexId:   initiator,
 		vpnAddrs:        []netip.Addr{netip.MustParseAddr("10.0.0.2")},
-		HandshakePacket: [handshakePacketCount][]byte{handshakePacketMsg1: msg1, handshakePacketMsg2: testMsg2(500, 4)},
+		HandshakePacket: [handshakePacketCount][]byte{handshakePacketReq: msg1, handshakePacketResp: testMsg2(500, 4)},
 		ConnectionState: &ConnectionState{},
 		remotes:         NewRemoteList([]netip.Addr{netip.MustParseAddr("10.0.0.2")}, nil),
 	}

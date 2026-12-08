@@ -464,7 +464,7 @@ func (hm *HandshakeManager) reassemble(via ViaSender, packet []byte, h *header.H
 	case 1:
 		now := time.Now()
 		key, src := fragKeyFor(via, fh.FragID)
-		if hm.answerRepeat(via, key, fh, sym, len(packet), now) {
+		if hm.answerRepeat(via, h, fh, sym, len(packet), now) {
 			return nil, in, false
 		}
 		validated := via.IsRelayed || (fh.HasCookie() && hm.cookies.valid(key, fh.Cookie, now))
@@ -504,35 +504,18 @@ func (hm *HandshakeManager) reassemble(via ViaSender, packet []byte, h *header.H
 			msg, ok = hm.collectFragment(via, hh, h, fh, sym)
 			return msg, inboundInfo{fragmented: true}, ok
 		}
-		// A completed responder may receive fragments of a repeated msg3 if msg4 was lost.
-		// Count matching fragments per path via fragTable.Repeat, resending cached msg4
-		// every K fragments, the same way answerRepeat handles msg1 repeats.
-		if h.MessageCounter == 3 {
-			if hostinfo := hm.mainHostMap.QueryIndex(h.RemoteIndex); hostinfo != nil &&
-				hostinfo.remoteIndexId == fh.FragID &&
-				len(hostinfo.HandshakePacket[handshakePacketMsg3]) > 0 &&
-				fragment.Matches(hostinfo.HandshakePacket[handshakePacketMsg3], fh, sym) {
-				if l, err := fh.Layout(); err == nil {
-					key, _ := fragKeyFor(via, fh.FragID)
-					key.stage = 3
-					if _, answer := hm.fragTable.Repeat(key, time.Now(), len(packet), l.K); answer {
-						hm.answerRepeatMsg3(via, hostinfo)
-					}
-				}
-			}
-		}
+		// A completed responder may receive fragments of a repeat of the last initiator message it answered.
+		hm.answerRepeat(via, h, fh, sym, len(packet), time.Now())
 		return nil, in, false
 	}
 }
 
-// answerRepeat takes a msg1 fragment of a handshake this node already answered as responder: one matching the msg1
-// cached on the tunnel it made, found by its FragID, the initiator's index. Such fragments are never reassembled. They
-// are counted per path, and every K of them, a whole copy's worth, resend the cached response on that path, as an
-// unfragmented repeat of msg1 does. A copy sends K plus its repair fragments, and the repair beyond K counts toward the
-// next answer, so about repair of every K retries are answered twice, never one fewer than once. It returns false for
-// a fragment of any other message, which goes on to be reassembled.
-func (hm *HandshakeManager) answerRepeat(via ViaSender, key fragKey, fh fragment.Header, sym []byte, received int, now time.Time) bool {
-	hostinfo := hm.answeredMsg1(fh, sym)
+// answerRepeat takes a fragment of an initiator handshake message this node already answered as responder: one matching
+// the most recent request cached on the tunnel (or pending responder) it made. Such fragments are never reassembled.
+// They are counted per path in fragTable, and every K of them resends the cached response on that path, as an
+// unfragmented repeat does. It returns false for any other fragment, which goes on to be reassembled.
+func (hm *HandshakeManager) answerRepeat(via ViaSender, h *header.H, fh fragment.Header, sym []byte, received int, now time.Time) bool {
+	hostinfo := hm.answeredRequest(h, fh, sym)
 	if hostinfo == nil {
 		return false
 	}
@@ -540,31 +523,39 @@ func (hm *HandshakeManager) answerRepeat(via ViaSender, key fragKey, fh fragment
 	if err != nil {
 		return false
 	}
+	key, _ := fragKeyFor(via, fh.FragID)
+	key.stage = uint8(handshakeStage(hostinfo.HandshakePacket[handshakePacketResp]) - 1)
 	got, answer := hm.fragTable.Repeat(key, now, received, l.K)
 	if !answer {
 		return true
 	}
-	validated := via.IsRelayed || (fh.HasCookie() && hm.cookies.valid(key, fh.Cookie, now))
+	validated := via.IsRelayed || h.MessageCounter > 1 || (fh.HasCookie() && hm.cookies.valid(key, fh.Cookie, now))
 	hm.answerAlreadySeen(via, hostinfo, inboundInfo{fragmented: true, validated: validated, received: got})
 	return true
 }
 
-// answeredMsg1 returns the responder HostInfo whose msg1 a fragment is part of (either a live tunnel or a
-// pending responder waiting for its follow-up message), matched by FragID and symbol content.
-func (hm *HandshakeManager) answeredMsg1(fh fragment.Header, sym []byte) *HostInfo {
-	answered := func(hostinfo *HostInfo) bool {
-		return hostinfo != nil && hostinfo.HandshakePacket[handshakePacketMsg2] != nil &&
-			fragment.Matches(hostinfo.HandshakePacket[handshakePacketMsg1], fh, sym)
+// answeredRequest returns the responder HostInfo whose cached handshake request a fragment belongs to
+// (either a live tunnel or a pending responder), matched by stage, FragID, and symbol content.
+func (hm *HandshakeManager) answeredRequest(h *header.H, fh fragment.Header, sym []byte) *HostInfo {
+	matches := func(hostinfo *HostInfo) bool {
+		return matchesCachedStage(hostinfo, h.MessageCounter) &&
+			fragment.Matches(hostinfo.HandshakePacket[handshakePacketReq], fh, sym)
 	}
-	if hostinfo := hm.mainHostMap.QueryReverseIndex(fh.FragID); answered(hostinfo) {
-		return hostinfo
-	}
-	hm.RLock()
-	defer hm.RUnlock()
-	for _, hh := range hm.indexes {
-		if !hh.machine.Initiator() && hh.hostinfo.remoteIndexId == fh.FragID && answered(hh.hostinfo) {
-			return hh.hostinfo
+	if h.MessageCounter == 1 {
+		if hostinfo := hm.mainHostMap.QueryReverseIndex(fh.FragID); matches(hostinfo) {
+			return hostinfo
 		}
+		hm.RLock()
+		defer hm.RUnlock()
+		for _, hh := range hm.indexes {
+			if !hh.machine.Initiator() && hh.hostinfo.remoteIndexId == fh.FragID && matches(hh.hostinfo) {
+				return hh.hostinfo
+			}
+		}
+		return nil
+	}
+	if hostinfo := hm.mainHostMap.QueryIndex(h.RemoteIndex); hostinfo != nil && hostinfo.remoteIndexId == fh.FragID && matches(hostinfo) {
+		return hostinfo
 	}
 	return nil
 }

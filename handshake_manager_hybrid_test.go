@@ -241,8 +241,7 @@ func TestHybridRepeatAfterComplete(t *testing.T) {
 	hm.beginHandshake(via, msg1, &h, in)
 	assert.Zero(t, pendingResponders(hm), "a repeat after completion starts nothing")
 	assert.Zero(t, pendingIndexes(hm))
-	_, n := responderFragIDs(t, conn.take())
-	assert.Positive(t, n, "the cached msg2 is resent, as for a classical repeat")
+	assert.Empty(t, conn.take(), "a stale msg1 after msg3 completion draws no msg2 resend")
 }
 
 // A repeat answered by a pending responder, reassembled or recognised fragment by fragment, is held to the remote
@@ -468,10 +467,10 @@ func TestHybridRepeatFragments(t *testing.T) {
 	require.Zero(t, pendingResponders(hm), "msg3 completed the responder")
 	require.NotNil(t, hm.mainHostMap.QueryVpnAddr(netip.MustParseAddr("10.0.0.2")))
 
+	// msg3 completes the tunnel; a stale msg1 retry still in flight is dropped without
+	// starting a new pending responder or resending msg2.
 	answers, _ = feed(direct, attempt())
-	assert.GreaterOrEqual(t, answers, 1)
-	assert.LessOrEqual(t, answers, 2)
-	assert.Zero(t, hm.fragTable.Len())
+	assert.Zero(t, answers)
 	assert.Zero(t, pendingIndexes(hm), "a repeat after completion starts nothing")
 }
 
@@ -833,7 +832,7 @@ func TestHybridResponderConcurrentMsg1Lookup(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			for !done.Load() {
-				hm.answeredMsg1(fh1, sym1)
+				hm.answeredRequest(&h1, fh1, sym1)
 			}
 		}()
 

@@ -582,7 +582,7 @@ func TestContinueAsResponderRemoteAllowList(t *testing.T) {
 		remoteIndexId:   11,
 		vpnAddrs:        []netip.Addr{peer},
 		remotes:         hm.lightHouse.QueryCache([]netip.Addr{peer}),
-		HandshakePacket: [handshakePacketCount][]byte{handshakePacketMsg1: msg1[header.Len:]},
+		HandshakePacket: [handshakePacketCount][]byte{handshakePacketReq: msg1[header.Len:]},
 	}
 	hostinfo.SetRemote(initialRemote)
 

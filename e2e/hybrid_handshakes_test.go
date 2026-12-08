@@ -1183,7 +1183,7 @@ func TestHybridAmplificationBounds(t *testing.T) {
 	})
 	assert.Zero(t, spoofedTx, "fewer than K replayed msg1 fragments must draw zero bytes")
 
-	// Send the K-th fragment; the responder resends msg2 within the 3x budget.
+	// Send the K-th fragment; because msg3 already completed the handshake, a stale replayed msg1 draws zero bytes.
 	spoofedRx += len(msg1Frags[5])
 	theirControl.InjectUDPPacket(&udp.Packet{From: bystanderUdp, To: theirUdp, Data: msg1Frags[5]})
 	r.RouteForAllExitFuncOrTimeout(150*time.Millisecond, func(p *udp.Packet, receiver *nebula.Control) router.ExitType {
@@ -1193,8 +1193,7 @@ func TestHybridAmplificationBounds(t *testing.T) {
 		}
 		return router.KeepRouting
 	})
-	assert.Positive(t, spoofedTx, "K replayed fragments should get the cached msg2")
-	assert.LessOrEqual(t, spoofedTx, 3*spoofedRx, "replayed msg1 response must stay within 3x amplification budget")
+	assert.Zero(t, spoofedTx, "replayed msg1 after handshake completion must draw zero bytes")
 
 	// Garbage packet targeting the responder's index must draw zero bytes.
 	garbage := make([]byte, header.Len+128)
