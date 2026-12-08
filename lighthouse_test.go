@@ -1148,3 +1148,43 @@ func TestLighthouse_configTestSkipsAdvertiseAddrLookup(t *testing.T) {
 	_, err = newLightHouseFromConfig(t.Context(), l, c, cs, nil, nil, true)
 	require.ErrorContains(t, err, "Unable to lookup")
 }
+
+func newMultiAddrLighthouseForTest(t *testing.T) (*LightHouse, *LightHouseHandler) {
+	l := test.NewLogger()
+	c := config.NewC(l)
+	c.Settings["lighthouse"] = map[string]any{"am_lighthouse": true}
+	c.Settings["listen"] = map[string]any{"port": 4242}
+	cs := testCertState(netip.MustParsePrefix("10.128.0.1/24"), netip.MustParsePrefix("10.129.0.1/24"))
+	lh, err := NewLightHouseFromConfig(t.Context(), l, c, cs, nil, nil)
+	require.NoError(t, err)
+	lh.ifce = &mockEncWriter{}
+	return lh, lh.NewRequestHandler()
+}
+
+// A host with two vpn addresses must be found through both, even when the lighthouse first created its
+// entry with one of them (for example when the lighthouse itself started a handshake toward it).
+func TestLighthouse_HostUpdateIndexesEveryVpnAddr(t *testing.T) {
+	lh, lhh := newMultiAddrLighthouseForTest(t)
+	first := netip.MustParseAddr("10.128.0.20")
+	second := netip.MustParseAddr("10.129.0.20")
+	underlay := netip.MustParseAddrPort("192.168.1.113:4242")
+
+	// The entry is created with the first address only
+	lh.QueryCache([]netip.Addr{first})
+
+	// The host's handshake completes and it announces itself with both addresses
+	rl := lh.QueryCache([]netip.Addr{first, second})
+	rl.RefreshFromHandshake([]netip.Addr{first, second})
+	req := &NebulaMeta{Type: NebulaMeta_HostUpdateNotification, Details: &NebulaMetaDetails{}}
+	b4 := first.As4()
+	req.Details.OldVpnAddr = binary.BigEndian.Uint32(b4[:])
+	req.Details.V4AddrPorts = append(req.Details.V4AddrPorts, netAddrToProtoV4AddrPort(underlay.Addr(), underlay.Port()))
+	b, err := req.Marshal()
+	require.NoError(t, err)
+	lhh.HandleRequest(netip.MustParseAddrPort("203.0.113.1:4242"), []netip.Addr{first, second}, b, &testEncWriter{})
+
+	// Another host asks for the second address
+	r := newLHHostRequest(netip.MustParseAddrPort("198.51.100.1:4242"), netip.MustParseAddr("10.128.0.40"), second, lhh)
+	require.NotNil(t, r.msg, "lighthouse gave no answer for %s", second)
+	require.NotEmpty(t, r.msg.Details.V4AddrPorts, "lighthouse answered %s with no underlay address", second)
+}

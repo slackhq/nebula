@@ -724,11 +724,14 @@ func (lh *LightHouse) addCalculatedRemotes(vpnAddr netip.Addr) bool {
 // unlockedGetRemoteList assumes you have the lh lock
 func (lh *LightHouse) unlockedGetRemoteList(allAddrs []netip.Addr) *RemoteList {
 	// before we go and make a new remotelist, we need to make sure we don't have one for any of this set of vpnaddrs yet
-	for i, addr := range allAddrs {
+	for _, addr := range allAddrs {
 		am, ok := lh.addrMap[addr]
 		if ok {
-			if i != 0 {
-				lh.addrMap[allAddrs[0]] = am
+			// Index the existing list under every address of the set, not only the first one.
+			// An entry created with a subset of the addresses (for example by a handshake
+			// toward one of them) would otherwise never be found by the others.
+			for _, a := range allAddrs {
+				lh.addrMap[a] = am
 			}
 			return am
 		}
