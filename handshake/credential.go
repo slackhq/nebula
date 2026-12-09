@@ -61,7 +61,7 @@ func NewCredential(
 // an ML-KEM one for a KEM pattern.
 func (hc *Credential) buildHandshakeState(initiator bool, info subtypeInfo) (*noise.HandshakeState, error) {
 	if info.withKEM {
-		return noise.NewMLKEMHandshakeState(info.kemPattern, noise.Config{
+		return noise.NewKEMHandshakeState(info.kemPattern, noise.Config{
 			CipherSuite: hc.kemSuite,
 			Initiator:   initiator,
 		})

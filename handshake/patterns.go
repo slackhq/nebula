@@ -24,7 +24,7 @@ type subtypeInfo struct {
 	// composite static keys and need certificates on a hybrid curve on both
 	// sides; every other pattern refuses them.
 	withKEM    bool
-	kemPattern noise.MLKEMPattern
+	kemPattern noise.KEMPattern
 }
 
 // subtypeInfos defines the noise pattern and message content layout for each handshake subtype.
@@ -51,7 +51,7 @@ var subtypeInfos = map[header.MessageSubType]subtypeInfo{
 	// responder when the first packet under the new keys does.
 	header.HandshakeIX1MLKEM: {
 		withKEM:    true,
-		kemPattern: noise.MLKEMPatternIX1,
+		kemPattern: noise.KEMPatternIX1,
 		msgs: []msgFlags{
 			{expectsPayload: true, expectsCert: true},
 			{expectsPayload: true, expectsCert: true},
