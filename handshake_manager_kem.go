@@ -17,8 +17,8 @@ import (
 	"github.com/slackhq/nebula/header"
 )
 
-// hybridOutbound is a pending 4-message IX1+MLKEM initiator handshake.
-type hybridOutbound struct {
+// kemOutbound is a pending 4-message IX1+MLKEM initiator handshake.
+type kemOutbound struct {
 	HandshakeHostInfo
 
 	attempt  uint64           // Monotonic outbound attempt ID
@@ -36,14 +36,14 @@ type hybridOutbound struct {
 
 // awaitingMsg4 reports whether the initiator has processed a valid msg2 and is
 // retrying msg3 on the bound return path while waiting for msg4.
-func (hh *hybridOutbound) awaitingMsg4() bool {
+func (hh *kemOutbound) awaitingMsg4() bool {
 	return hh.outbound != nil && hh.outbound.sendOnReturnPath != nil
 }
 
-// hybridResponder is a pending 4-message IX1+MLKEM responder waiting for msg3.
+// kemResponder is a pending 4-message IX1+MLKEM responder waiting for msg3.
 // Unlike outbound handshakes, no HostInfo or RemoteList entry is created until
 // msg3 proves possession of the initiator's keys.
-type hybridResponder struct {
+type kemResponder struct {
 	sync.Mutex
 
 	startTime      time.Time
@@ -62,7 +62,7 @@ type hybridResponder struct {
 
 // snapshotHostInfo builds a lightweight read-only HostInfo view for control
 // inspection (ForEachIndex / QueryIndex) without mutating shared hostmap or lighthouse state.
-func (pr *hybridResponder) snapshotHostInfo() *HostInfo {
+func (pr *kemResponder) snapshotHostInfo() *HostInfo {
 	hi := &HostInfo{
 		localIndexId:      pr.localIndex,
 		remoteIndexId:     pr.remoteIndex,
@@ -78,7 +78,7 @@ func (pr *hybridResponder) snapshotHostInfo() *HostInfo {
 
 // msg3Assembly returns the single reassembly assembly for msg3 fragments from
 // this responder's initiator, resetting it if MsgLen changes.
-func (pr *hybridResponder) msg3Assembly(fh fragment.Header) *fragment.Assembly {
+func (pr *kemResponder) msg3Assembly(fh fragment.Header) *fragment.Assembly {
 	if pr.fragSlot.a != nil && pr.fragSlot.fragID == fh.FragID && pr.fragSlot.msgLen == fh.MsgLen {
 		return pr.fragSlot.a
 	}
@@ -90,21 +90,21 @@ func (pr *hybridResponder) msg3Assembly(fh fragment.Header) *fragment.Assembly {
 	return a
 }
 
-// hybridHandshakeManager handles 4-message hybrid Noise IX1+MLKEM handshakes
+// kemHandshakeManager handles 4-message hybrid Noise IX1+MLKEM handshakes
 // (HandshakeIX1MLKEM / HandshakeIX1MLKEMFragmented).
 //
 // Outbound initiators and pending responders are tracked in separate maps and
 // structs so neither side pays for or locks around the other's invariants.
-type hybridHandshakeManager struct {
+type kemHandshakeManager struct {
 	hm *HandshakeManager
 
 	// Mutex for interacting with outbound and responder maps.
-	// Lock order: hh/pr.Lock -> mainHostMap -> hybrid.Lock -> lightHouse -> RemoteList.
+	// Lock order: hh/pr.Lock -> mainHostMap -> kem.Lock -> lightHouse -> RemoteList.
 	sync.RWMutex
-	outboundByVpn         map[netip.Addr]*hybridOutbound
-	outboundByIndex       map[uint32]*hybridOutbound
-	respondersByIndex     map[uint32]*hybridResponder
-	respondersByInitiator map[uint32][]*hybridResponder
+	outboundByVpn         map[netip.Addr]*kemOutbound
+	outboundByIndex       map[uint32]*kemOutbound
+	respondersByIndex     map[uint32]*kemResponder
+	respondersByInitiator map[uint32][]*kemResponder
 	attempts              uint64
 
 	OutboundHandshakeTimer *LockingTimerWheel[outboundRetry]
@@ -112,26 +112,26 @@ type hybridHandshakeManager struct {
 	fragTransport
 }
 
-func newHybridHandshakeManager(hm *HandshakeManager) *hybridHandshakeManager {
-	m := &hybridHandshakeManager{
+func newKEMHandshakeManager(hm *HandshakeManager) *kemHandshakeManager {
+	m := &kemHandshakeManager{
 		hm:                     hm,
-		outboundByVpn:          map[netip.Addr]*hybridOutbound{},
-		outboundByIndex:        map[uint32]*hybridOutbound{},
-		respondersByIndex:      map[uint32]*hybridResponder{},
-		respondersByInitiator:  map[uint32][]*hybridResponder{},
+		outboundByVpn:          map[netip.Addr]*kemOutbound{},
+		outboundByIndex:        map[uint32]*kemOutbound{},
+		respondersByIndex:      map[uint32]*kemResponder{},
+		respondersByInitiator:  map[uint32][]*kemResponder{},
 		OutboundHandshakeTimer: NewLockingTimerWheel[outboundRetry](hm.config.tryInterval, hsTimeout(hm.config.retries, hm.config.tryInterval)),
 	}
 	m.initFragmentTransport(hm.config.fragment)
 	return m
 }
 
-func (m *hybridHandshakeManager) tick(now time.Time) {
+func (m *kemHandshakeManager) tick(now time.Time) {
 	m.nextOutboundTimerTick(now)
 	m.tickFragmentTransport(now)
 	m.expirePendingResponders(now)
 }
 
-func (m *hybridHandshakeManager) nextOutboundTimerTick(now time.Time) {
+func (m *kemHandshakeManager) nextOutboundTimerTick(now time.Time) {
 	m.OutboundHandshakeTimer.Advance(now)
 	for {
 		r, has := m.OutboundHandshakeTimer.Purge()
@@ -142,7 +142,7 @@ func (m *hybridHandshakeManager) nextOutboundTimerTick(now time.Time) {
 	}
 }
 
-func (m *hybridHandshakeManager) handleIncoming(via ViaSender, packet []byte, h *header.H) {
+func (m *kemHandshakeManager) handleIncoming(via ViaSender, packet []byte, h *header.H) {
 	if h.Subtype == header.HandshakeIX1MLKEMFragmented {
 		if m.fragConfig().mode == fragmentNever {
 			m.hm.l.Debug("dropping fragmented handshake, handshakes.fragment is never", "from", via)
@@ -156,7 +156,7 @@ func (m *hybridHandshakeManager) handleIncoming(via ViaSender, packet []byte, h 
 	m.handleMessage(via, packet, h, inboundInfo{validated: via.IsRelayed, received: len(packet)})
 }
 
-func (m *hybridHandshakeManager) handleMessage(via ViaSender, packet []byte, h *header.H, in inboundInfo) {
+func (m *kemHandshakeManager) handleMessage(via ViaSender, packet []byte, h *header.H, in inboundInfo) {
 	if h.MessageCounter == 1 {
 		m.handleMsg1(via, packet, h, in)
 		return
@@ -188,7 +188,7 @@ func (m *hybridHandshakeManager) handleMessage(via ViaSender, packet []byte, h *
 
 // Outbound initiator flow
 
-func (m *hybridHandshakeManager) startHandshake(vpnAddr netip.Addr, cacheCb func(*HandshakeHostInfo)) *HostInfo {
+func (m *kemHandshakeManager) startHandshake(vpnAddr netip.Addr, cacheCb func(*HandshakeHostInfo)) *HostInfo {
 	hm := m.hm
 	m.Lock()
 
@@ -227,9 +227,9 @@ func (m *hybridHandshakeManager) startHandshake(vpnAddr netip.Addr, cacheCb func
 
 // unlockedNewOutbound creates and registers a new pending hybrid initiator handshake.
 // Callers must hold m.Lock() and ensure m.outboundByVpn[vpnAddr] is absent.
-func (m *hybridHandshakeManager) unlockedNewOutbound(vpnAddr netip.Addr, remotes *RemoteList, startTime time.Time, counter int64) *hybridOutbound {
+func (m *kemHandshakeManager) unlockedNewOutbound(vpnAddr netip.Addr, remotes *RemoteList, startTime time.Time, counter int64) *kemOutbound {
 	m.attempts++
-	hh := &hybridOutbound{
+	hh := &kemOutbound{
 		HandshakeHostInfo: HandshakeHostInfo{
 			hostinfo:  newOutboundHostInfo(vpnAddr, remotes),
 			startTime: startTime,
@@ -246,7 +246,7 @@ func (m *hybridHandshakeManager) unlockedNewOutbound(vpnAddr netip.Addr, remotes
 // retry budget, queued packets, and ignored remotes (adding ignoreRemote if valid), or
 // times it out once retries are exhausted.
 // Callers must hold hh.Lock().
-func (m *hybridHandshakeManager) restartHandshake(hh *hybridOutbound, ignoreRemote netip.AddrPort) {
+func (m *kemHandshakeManager) restartHandshake(hh *kemOutbound, ignoreRemote netip.AddrPort) {
 	vpnAddr := hh.hostinfo.vpnAddrs[0]
 	if hh.counter >= m.hm.config.retries {
 		m.timeoutHandshake(hh, vpnAddr)
@@ -275,7 +275,7 @@ func (m *hybridHandshakeManager) restartHandshake(hh *hybridOutbound, ignoreRemo
 	remotes.ResolveHostnames()
 }
 
-func (m *hybridHandshakeManager) handshakeForRetry(retryAttempt outboundRetry, lighthouseTriggered bool) *hybridOutbound {
+func (m *kemHandshakeManager) handshakeForRetry(retryAttempt outboundRetry, lighthouseTriggered bool) *kemOutbound {
 	m.RLock()
 	defer m.RUnlock()
 	hh := m.outboundByVpn[retryAttempt.vpnAddr]
@@ -285,7 +285,7 @@ func (m *hybridHandshakeManager) handshakeForRetry(retryAttempt outboundRetry, l
 	return hh
 }
 
-func (m *hybridHandshakeManager) handleOutbound(retryAttempt outboundRetry, lighthouseTriggered bool) {
+func (m *kemHandshakeManager) handleOutbound(retryAttempt outboundRetry, lighthouseTriggered bool) {
 	hh := m.handshakeForRetry(retryAttempt, lighthouseTriggered)
 	if hh == nil {
 		return
@@ -326,7 +326,7 @@ func (m *hybridHandshakeManager) handleOutbound(retryAttempt outboundRetry, ligh
 	}
 }
 
-func (m *hybridHandshakeManager) timeoutHandshake(hh *hybridOutbound, vpnIp netip.Addr) {
+func (m *kemHandshakeManager) timeoutHandshake(hh *kemOutbound, vpnIp netip.Addr) {
 	hm := m.hm
 	fields := []any{
 		"udpAddrs", hh.hostinfo.remotes.CopyAddrs(hm.mainHostMap.GetPreferredRanges()),
@@ -342,7 +342,7 @@ func (m *hybridHandshakeManager) timeoutHandshake(hh *hybridOutbound, vpnIp neti
 	hm.maybeMarkECMPDown(vpnIp)
 }
 
-func (m *hybridHandshakeManager) buildMsg1(hh *hybridOutbound) bool {
+func (m *kemHandshakeManager) buildMsg1(hh *kemOutbound) bool {
 	if hh.machine != nil {
 		return false
 	}
@@ -353,8 +353,7 @@ func (m *hybridHandshakeManager) buildMsg1(hh *hybridOutbound) bool {
 
 	cred := cs.GetCredential(v)
 	if cred == nil {
-		hm.f.l.Error("Unable to handshake with host because no certificate is available",
-			"vpnAddrs", hh.hostinfo.vpnAddrs, "certVersion", v)
+		hm.f.l.Error("Unable to handshake with host because no certificate is available", "vpnAddrs", hh.hostinfo.vpnAddrs, "certVersion", v)
 		return false
 	}
 
@@ -364,23 +363,20 @@ func (m *hybridHandshakeManager) buildMsg1(hh *hybridOutbound) bool {
 		true, header.HandshakeIX1MLKEM,
 	)
 	if err != nil {
-		hm.f.l.Error("Failed to create handshake machine",
-			"vpnAddrs", hh.hostinfo.vpnAddrs, "error", err)
+		hm.f.l.Error("Failed to create handshake machine", "vpnAddrs", hh.hostinfo.vpnAddrs, "error", err)
 		return false
 	}
 
 	hh.machine = machine
 	msg, err := machine.Initiate(nil)
 	if err != nil {
-		hm.f.l.Error("Failed to initiate handshake",
-			"vpnAddrs", hh.hostinfo.vpnAddrs, "error", err)
+		hm.f.l.Error("Failed to initiate handshake", "vpnAddrs", hh.hostinfo.vpnAddrs, "error", err)
 		return false
 	}
 
 	outbound, err := m.newOutbound(msg, hh.hostinfo.localIndexId, nil)
 	if err != nil {
-		hm.f.l.Error("Failed to fragment handshake",
-			"vpnAddrs", hh.hostinfo.vpnAddrs, "error", err)
+		hm.f.l.Error("Failed to fragment handshake", "vpnAddrs", hh.hostinfo.vpnAddrs, "error", err)
 		return false
 	}
 
@@ -388,7 +384,7 @@ func (m *hybridHandshakeManager) buildMsg1(hh *hybridOutbound) bool {
 	return true
 }
 
-func (m *hybridHandshakeManager) retryBroadcast(hh *hybridOutbound, retryAttempt outboundRetry, lighthouseTriggered bool) {
+func (m *kemHandshakeManager) retryBroadcast(hh *kemOutbound, retryAttempt outboundRetry, lighthouseTriggered bool) {
 	hm := m.hm
 	vpnIp := retryAttempt.vpnAddr
 	hostinfo := hh.hostinfo
@@ -462,7 +458,7 @@ func (m *hybridHandshakeManager) retryBroadcast(hh *hybridOutbound, retryAttempt
 }
 
 // retryReturnPath resends msg3 over the return path the responder answered on.
-func (m *hybridHandshakeManager) retryReturnPath(hh *hybridOutbound, retryAttempt outboundRetry) {
+func (m *kemHandshakeManager) retryReturnPath(hh *kemOutbound, retryAttempt outboundRetry) {
 	hm := m.hm
 	if hm.l.Enabled(context.Background(), slog.LevelDebug) {
 		hh.hostinfo.logger(hm.l).Debug("Resending handshake message, not answered yet",
@@ -475,7 +471,7 @@ func (m *hybridHandshakeManager) retryReturnPath(hh *hybridOutbound, retryAttemp
 }
 
 // setOutbound replaces hh's outbound message with msg3, bound to the return path via.
-func (m *hybridHandshakeManager) setOutbound(hh *hybridOutbound, msg []byte, via ViaSender) error {
+func (m *kemHandshakeManager) setOutbound(hh *kemOutbound, msg []byte, via ViaSender) error {
 	send, err := m.hm.sendTo(via)
 	if err != nil {
 		return err
@@ -493,7 +489,7 @@ func (m *hybridHandshakeManager) setOutbound(hh *hybridOutbound, msg []byte, via
 	return nil
 }
 
-func (m *hybridHandshakeManager) sendOutbound(hh *hybridOutbound) {
+func (m *kemHandshakeManager) sendOutbound(hh *kemOutbound) {
 	if hh.outbound == nil || hh.outbound.sendOnReturnPath == nil {
 		return
 	}
@@ -507,7 +503,7 @@ func (m *hybridHandshakeManager) sendOutbound(hh *hybridOutbound) {
 	}
 }
 
-func (m *hybridHandshakeManager) outboundRepairWanted(hh *hybridOutbound, msg *outboundMessage) func() bool {
+func (m *kemHandshakeManager) outboundRepairWanted(hh *kemOutbound, msg *outboundMessage) func() bool {
 	idx := hh.hostinfo.localIndexId
 	return func() bool {
 		if msg != nil && msg.replaced.Load() {
@@ -517,13 +513,13 @@ func (m *hybridHandshakeManager) outboundRepairWanted(hh *hybridOutbound, msg *o
 	}
 }
 
-func (m *hybridHandshakeManager) responderRepairWanted(pr *hybridResponder) func() bool {
+func (m *kemHandshakeManager) responderRepairWanted(pr *kemResponder) func() bool {
 	return func() bool {
 		return m.queryResponderByIndex(pr.localIndex) == pr
 	}
 }
 
-func (m *hybridHandshakeManager) relayEstablished(target, relayAddr netip.Addr, send func([]byte) error) {
+func (m *kemHandshakeManager) relayEstablished(target, relayAddr netip.Addr, send func([]byte) error) {
 	hh := m.queryOutboundByVpn(target)
 	if hh == nil {
 		return
@@ -544,7 +540,7 @@ func (m *hybridHandshakeManager) relayEstablished(target, relayAddr netip.Addr, 
 	}
 }
 
-func (m *hybridHandshakeManager) handleInitiatorContinuation(via ViaSender, hh *hybridOutbound, packet []byte) {
+func (m *kemHandshakeManager) handleInitiatorContinuation(via ViaSender, hh *kemOutbound, packet []byte) {
 	hh.Lock()
 	defer hh.Unlock()
 
@@ -558,8 +554,7 @@ func (m *hybridHandshakeManager) handleInitiatorContinuation(via ViaSender, hh *
 		return
 	}
 	if hh.machine == nil {
-		m.hm.f.l.Error("No handshake machine available for continuation",
-			"vpnAddrs", hh.hostinfo.vpnAddrs, "from", via)
+		m.hm.f.l.Error("No handshake machine available for continuation", "vpnAddrs", hh.hostinfo.vpnAddrs, "from", via)
 		m.deleteOutbound(hh)
 		return
 	}
@@ -575,7 +570,7 @@ func (m *hybridHandshakeManager) handleInitiatorContinuation(via ViaSender, hh *
 // Because IX1+MLKEM msg2 does not prove possession of the responder's static key
 // yet, peer cert mismatches or self-certs must NOT mutate the shared RemoteList;
 // instead we restart the attempt and ignore via only for the new attempt.
-func (m *hybridHandshakeManager) handleMsg2Locked(via ViaSender, hh *hybridOutbound, packet []byte) {
+func (m *kemHandshakeManager) handleMsg2Locked(via ViaSender, hh *kemOutbound, packet []byte) {
 	hm := m.hm
 	f := hm.f
 	hostinfo := hh.hostinfo
@@ -631,8 +626,7 @@ func (m *hybridHandshakeManager) handleMsg2Locked(via ViaSender, hh *hybridOutbo
 
 	if response != nil {
 		if err := m.setOutbound(hh, response, via); err != nil {
-			f.l.Error("Failed to send handshake message, abandoning",
-				"vpnAddrs", hostinfo.vpnAddrs, "from", via, "error", err)
+			f.l.Error("Failed to send handshake message, abandoning", "vpnAddrs", hostinfo.vpnAddrs, "from", via, "error", err)
 			m.deleteOutbound(hh)
 			return
 		}
@@ -642,7 +636,7 @@ func (m *hybridHandshakeManager) handleMsg2Locked(via ViaSender, hh *hybridOutbo
 
 // handleMsg4Locked processes the responder's confirmation (msg4), completing
 // the hybrid initiator handshake and promoting the tunnel into mainHostMap.
-func (m *hybridHandshakeManager) handleMsg4Locked(via ViaSender, hh *hybridOutbound, packet []byte) {
+func (m *kemHandshakeManager) handleMsg4Locked(via ViaSender, hh *kemOutbound, packet []byte) {
 	hm := m.hm
 	f := hm.f
 	hostinfo := hh.hostinfo
@@ -654,12 +648,10 @@ func (m *hybridHandshakeManager) handleMsg4Locked(via ViaSender, hh *hybridOutbo
 			hm.metricRejectedBlocklisted.Inc(1)
 		}
 		if machine.Failed() {
-			f.l.Warn("Failed to process handshake packet, abandoning",
-				"vpnAddrs", hostinfo.vpnAddrs, "from", via, "error", err)
+			f.l.Warn("Failed to process handshake packet, abandoning", "vpnAddrs", hostinfo.vpnAddrs, "from", via, "error", err)
 			m.deleteOutbound(hh)
 		} else {
-			f.l.Debug("Failed to process handshake packet",
-				"vpnAddrs", hostinfo.vpnAddrs, "from", via, "error", err)
+			f.l.Debug("Failed to process handshake packet", "vpnAddrs", hostinfo.vpnAddrs, "from", via, "error", err)
 		}
 		return
 	}
@@ -734,7 +726,7 @@ func (m *hybridHandshakeManager) handleMsg4Locked(via ViaSender, hh *hybridOutbo
 
 // Inbound responder flow
 
-func (m *hybridHandshakeManager) handleMsg1(via ViaSender, packet []byte, _ *header.H, in inboundInfo) {
+func (m *kemHandshakeManager) handleMsg1(via ViaSender, packet []byte, _ *header.H, in inboundInfo) {
 	hm := m.hm
 	f := hm.f
 	cs := f.pki.getCertState()
@@ -799,7 +791,7 @@ func (m *hybridHandshakeManager) handleMsg1(via ViaSender, packet []byte, _ *hea
 		msg1 = bytes.Clone(msg1)
 	}
 
-	pr := &hybridResponder{
+	pr := &kemResponder{
 		startTime:      time.Now(),
 		localIndex:     machine.LocalIndex(),
 		remoteIndex:    initiatorIdx,
@@ -859,7 +851,7 @@ func (m *hybridHandshakeManager) handleMsg1(via ViaSender, packet []byte, _ *hea
 
 // handleMsg3 processes msg3 for a pending hybrid responder, completes the
 // tunnel into mainHostMap, and sends the unfragmented msg4 confirmation.
-func (m *hybridHandshakeManager) handleMsg3(via ViaSender, pr *hybridResponder, packet []byte, fragmented bool) {
+func (m *kemHandshakeManager) handleMsg3(via ViaSender, pr *kemResponder, packet []byte, fragmented bool) {
 	hm := m.hm
 	f := hm.f
 
@@ -963,7 +955,7 @@ func (m *hybridHandshakeManager) handleMsg3(via ViaSender, pr *hybridResponder, 
 	}
 }
 
-func (m *hybridHandshakeManager) sendPendingMsg2(via ViaSender, pr *hybridResponder, cached bool, in inboundInfo) {
+func (m *kemHandshakeManager) sendPendingMsg2(via ViaSender, pr *kemResponder, cached bool, in inboundInfo) {
 	if pr.msg2 == nil {
 		return
 	}
@@ -1002,7 +994,7 @@ func (m *hybridHandshakeManager) sendPendingMsg2(via ViaSender, pr *hybridRespon
 	f.l.Info("Handshake message sent", logFields...)
 }
 
-func (m *hybridHandshakeManager) resendPendingMsg2(via ViaSender, pr *hybridResponder, in inboundInfo) {
+func (m *kemHandshakeManager) resendPendingMsg2(via ViaSender, pr *kemResponder, in inboundInfo) {
 	if !m.hm.allowRemote(via, pr.vpnAddrs) {
 		return
 	}
@@ -1011,7 +1003,7 @@ func (m *hybridHandshakeManager) resendPendingMsg2(via ViaSender, pr *hybridResp
 
 // sendConfirm sends msg4 as a single unfragmented packet. Confirmation messages
 // are a fixed 32 bytes, so they are never fragmented even under fragment: always.
-func (m *hybridHandshakeManager) sendConfirm(via ViaSender, msg []byte, hostinfo *HostInfo, cached bool) {
+func (m *kemHandshakeManager) sendConfirm(via ViaSender, msg []byte, hostinfo *HostInfo, cached bool) {
 	if msg == nil {
 		return
 	}
@@ -1056,7 +1048,7 @@ func (m *hybridHandshakeManager) sendConfirm(via ViaSender, msg []byte, hostinfo
 	f.l.Info("Handshake message sent", logFields...)
 }
 
-func (m *hybridHandshakeManager) answerRepeatMsg3(via ViaSender, existing *HostInfo, msg4 []byte) {
+func (m *kemHandshakeManager) answerRepeatMsg3(via ViaSender, existing *HostInfo, msg4 []byte) {
 	if msg4 == nil {
 		return
 	}
@@ -1069,7 +1061,7 @@ func (m *hybridHandshakeManager) answerRepeatMsg3(via ViaSender, existing *HostI
 	m.sendConfirm(via, msg4, existing, true)
 }
 
-func (m *hybridHandshakeManager) checkMsg1AlreadySeen(addr netip.Addr, initiatorIdx uint32, msg1 []byte) (pending *hybridResponder, completed bool) {
+func (m *kemHandshakeManager) checkMsg1AlreadySeen(addr netip.Addr, initiatorIdx uint32, msg1 []byte) (pending *kemResponder, completed bool) {
 	m.hm.mainHostMap.RLock()
 	for _, hostinfo := range m.hm.mainHostMap.unlockedGetHostList(addr) {
 		if hostinfo.remoteIndexId == initiatorIdx {
@@ -1093,7 +1085,7 @@ func (m *hybridHandshakeManager) checkMsg1AlreadySeen(addr netip.Addr, initiator
 
 // Fragmentation & cookie handling for Hybrid
 
-func (m *hybridHandshakeManager) reassemble(via ViaSender, packet []byte, h *header.H) (msg []byte, in inboundInfo, ok bool) {
+func (m *kemHandshakeManager) reassemble(via ViaSender, packet []byte, h *header.H) (msg []byte, in inboundInfo, ok bool) {
 	if h.MessageCounter == fragCookieCounter {
 		m.handleCookie(via, packet, h)
 		return nil, in, false
@@ -1158,8 +1150,8 @@ func (m *hybridHandshakeManager) reassemble(via ViaSender, packet []byte, h *hea
 	}
 }
 
-func (m *hybridHandshakeManager) answerRepeatMsg1Frag(via ViaSender, fh fragment.Header, sym []byte, received int, now time.Time) bool {
-	var matched *hybridResponder
+func (m *kemHandshakeManager) answerRepeatMsg1Frag(via ViaSender, fh fragment.Header, sym []byte, received int, now time.Time) bool {
+	var matched *kemResponder
 	m.RLock()
 	for _, pr := range m.respondersByInitiator[fh.FragID] {
 		if fragment.Matches(pr.msg1, fh, sym) {
@@ -1186,7 +1178,7 @@ func (m *hybridHandshakeManager) answerRepeatMsg1Frag(via ViaSender, fh fragment
 	return true
 }
 
-func (m *hybridHandshakeManager) answerRepeatMsg3Frag(via ViaSender, h *header.H, fh fragment.Header, sym []byte, received int, now time.Time) {
+func (m *kemHandshakeManager) answerRepeatMsg3Frag(via ViaSender, h *header.H, fh fragment.Header, sym []byte, received int, now time.Time) {
 	hostinfo := m.hm.mainHostMap.QueryIndex(h.RemoteIndex)
 	if hostinfo == nil || hostinfo.remoteIndexId != fh.FragID {
 		return
@@ -1208,7 +1200,7 @@ func (m *hybridHandshakeManager) answerRepeatMsg3Frag(via ViaSender, h *header.H
 	m.answerRepeatMsg3(via, hostinfo, ex.resp)
 }
 
-func (m *hybridHandshakeManager) collectInitFragment(via ViaSender, hh *hybridOutbound, h *header.H, fh fragment.Header, sym []byte) ([]byte, bool) {
+func (m *kemHandshakeManager) collectInitFragment(via ViaSender, hh *kemOutbound, h *header.H, fh fragment.Header, sym []byte) ([]byte, bool) {
 	hh.Lock()
 	defer hh.Unlock()
 	if m.queryOutboundByIndex(hh.hostinfo.localIndexId) != hh || hh.machine == nil {
@@ -1231,7 +1223,7 @@ func (m *hybridHandshakeManager) collectInitFragment(via ViaSender, hh *hybridOu
 	return reassembled(h, pkt), true
 }
 
-func (m *hybridHandshakeManager) collectRespFragment(via ViaSender, pr *hybridResponder, h *header.H, fh fragment.Header, sym []byte) ([]byte, bool) {
+func (m *kemHandshakeManager) collectRespFragment(via ViaSender, pr *kemResponder, h *header.H, fh fragment.Header, sym []byte) ([]byte, bool) {
 	pr.Lock()
 	defer pr.Unlock()
 	if m.queryResponderByIndex(pr.localIndex) != pr || fh.FragID != pr.remoteIndex {
@@ -1254,7 +1246,7 @@ func (m *hybridHandshakeManager) collectRespFragment(via ViaSender, pr *hybridRe
 	return reassembled(h, pkt), true
 }
 
-func (m *hybridHandshakeManager) handleCookie(via ViaSender, packet []byte, h *header.H) {
+func (m *kemHandshakeManager) handleCookie(via ViaSender, packet []byte, h *header.H) {
 	if len(packet) != fragCookieReplyLen {
 		return
 	}
@@ -1302,7 +1294,7 @@ func (m *hybridHandshakeManager) handleCookie(via ViaSender, packet []byte, h *h
 
 // Index, responder, and map management
 
-func (m *hybridHandshakeManager) allocateOutboundIndex(hh *hybridOutbound) (uint32, error) {
+func (m *kemHandshakeManager) allocateOutboundIndex(hh *kemOutbound) (uint32, error) {
 	hm := m.hm
 	hm.mainHostMap.RLock()
 	defer hm.mainHostMap.RUnlock()
@@ -1327,7 +1319,7 @@ func (m *hybridHandshakeManager) allocateOutboundIndex(hh *hybridOutbound) (uint
 	return 0, errors.New("failed to generate unique localIndexId")
 }
 
-func (m *hybridHandshakeManager) registerPendingResponder(pr *hybridResponder) (*hybridResponder, *HostInfo, error) {
+func (m *kemHandshakeManager) registerPendingResponder(pr *kemResponder) (*kemResponder, *HostInfo, error) {
 	hm := m.hm
 	hm.mainHostMap.RLock()
 	defer hm.mainHostMap.RUnlock()
@@ -1367,7 +1359,7 @@ func (m *hybridHandshakeManager) registerPendingResponder(pr *hybridResponder) (
 
 // completeResponder atomically promotes a pending hybrid responder to mainHostMap
 // and removes its pending responder entry in a single critical section.
-func (m *hybridHandshakeManager) completeResponder(pr *hybridResponder, hostinfo *HostInfo, f *Interface) (*HostInfo, error) {
+func (m *kemHandshakeManager) completeResponder(pr *kemResponder, hostinfo *HostInfo, f *Interface) (*HostInfo, error) {
 	hm := m.hm
 	hm.mainHostMap.Lock()
 	defer hm.mainHostMap.Unlock()
@@ -1379,7 +1371,7 @@ func (m *hybridHandshakeManager) completeResponder(pr *hybridResponder, hostinfo
 	return existing, err
 }
 
-func (m *hybridHandshakeManager) completeOutbound(hh *hybridOutbound, f *Interface) {
+func (m *kemHandshakeManager) completeOutbound(hh *kemOutbound, f *Interface) {
 	hm := m.hm
 	hostinfo := hh.hostinfo
 	hm.mainHostMap.Lock()
@@ -1399,13 +1391,13 @@ func (m *hybridHandshakeManager) completeOutbound(hh *hybridOutbound, f *Interfa
 	hm.ecmpGateways.markUp(hostinfo.vpnAddrs...)
 }
 
-func (m *hybridHandshakeManager) deleteOutbound(hh *hybridOutbound) {
+func (m *kemHandshakeManager) deleteOutbound(hh *kemOutbound) {
 	m.Lock()
 	m.unlockedDeleteOutbound(hh)
 	m.Unlock()
 }
 
-func (m *hybridHandshakeManager) unlockedDeleteOutbound(hh *hybridOutbound) {
+func (m *kemHandshakeManager) unlockedDeleteOutbound(hh *kemOutbound) {
 	hostinfo := hh.hostinfo
 	for _, addr := range hostinfo.vpnAddrs {
 		if cur, ok := m.outboundByVpn[addr]; ok && cur == hh {
@@ -1413,14 +1405,14 @@ func (m *hybridHandshakeManager) unlockedDeleteOutbound(hh *hybridOutbound) {
 		}
 	}
 	if len(m.outboundByVpn) == 0 {
-		m.outboundByVpn = map[netip.Addr]*hybridOutbound{}
+		m.outboundByVpn = map[netip.Addr]*kemOutbound{}
 	}
 	if cur, ok := m.outboundByIndex[hostinfo.localIndexId]; ok && cur == hh {
 		delete(m.outboundByIndex, hostinfo.localIndexId)
 		m.hm.pendingIndexes.CompareAndDelete(hostinfo.localIndexId, hh)
 	}
 	if len(m.outboundByIndex) == 0 {
-		m.outboundByIndex = map[uint32]*hybridOutbound{}
+		m.outboundByIndex = map[uint32]*kemOutbound{}
 	}
 	if m.hm.l.Enabled(context.Background(), slog.LevelDebug) {
 		m.hm.l.Debug("Pending hostmap hostInfo deleted",
@@ -1430,7 +1422,7 @@ func (m *hybridHandshakeManager) unlockedDeleteOutbound(hh *hybridOutbound) {
 	}
 }
 
-func (m *hybridHandshakeManager) deletePendingResponder(pr *hybridResponder) {
+func (m *kemHandshakeManager) deletePendingResponder(pr *kemResponder) {
 	m.Lock()
 	defer m.Unlock()
 	m.unlockedDeletePendingResponder(pr)
@@ -1438,13 +1430,13 @@ func (m *hybridHandshakeManager) deletePendingResponder(pr *hybridResponder) {
 
 // unlockedDeletePendingResponder removes pr from the responder maps and
 // pendingIndexes. Callers must hold m.Lock().
-func (m *hybridHandshakeManager) unlockedDeletePendingResponder(pr *hybridResponder) {
+func (m *kemHandshakeManager) unlockedDeletePendingResponder(pr *kemResponder) {
 	if cur, ok := m.respondersByIndex[pr.localIndex]; ok && cur == pr {
 		delete(m.respondersByIndex, pr.localIndex)
 		m.hm.pendingIndexes.CompareAndDelete(pr.localIndex, pr)
 	}
 	if len(m.respondersByIndex) == 0 {
-		m.respondersByIndex = map[uint32]*hybridResponder{}
+		m.respondersByIndex = map[uint32]*kemResponder{}
 	}
 
 	if list := m.respondersByInitiator[pr.remoteIndex]; len(list) > 0 {
@@ -1461,11 +1453,11 @@ func (m *hybridHandshakeManager) unlockedDeletePendingResponder(pr *hybridRespon
 		}
 	}
 	if len(m.respondersByInitiator) == 0 {
-		m.respondersByInitiator = map[uint32][]*hybridResponder{}
+		m.respondersByInitiator = map[uint32][]*kemResponder{}
 	}
 }
 
-func (m *hybridHandshakeManager) deleteHostInfo(hostinfo *HostInfo) {
+func (m *kemHandshakeManager) deleteHostInfo(hostinfo *HostInfo) {
 	m.Lock()
 	defer m.Unlock()
 	for _, addr := range hostinfo.vpnAddrs {
@@ -1474,19 +1466,19 @@ func (m *hybridHandshakeManager) deleteHostInfo(hostinfo *HostInfo) {
 		}
 	}
 	if len(m.outboundByVpn) == 0 {
-		m.outboundByVpn = map[netip.Addr]*hybridOutbound{}
+		m.outboundByVpn = map[netip.Addr]*kemOutbound{}
 	}
 	if cur, ok := m.outboundByIndex[hostinfo.localIndexId]; ok && cur.hostinfo == hostinfo {
 		delete(m.outboundByIndex, hostinfo.localIndexId)
 		m.hm.pendingIndexes.CompareAndDelete(hostinfo.localIndexId, cur)
 	}
 	if len(m.outboundByIndex) == 0 {
-		m.outboundByIndex = map[uint32]*hybridOutbound{}
+		m.outboundByIndex = map[uint32]*kemOutbound{}
 	}
 }
 
 // expirePendingResponders drops pending responders that never received msg3.
-func (m *hybridHandshakeManager) expirePendingResponders(now time.Time) {
+func (m *kemHandshakeManager) expirePendingResponders(now time.Time) {
 	m.Lock()
 	defer m.Unlock()
 	if len(m.respondersByIndex) == 0 {
@@ -1500,7 +1492,7 @@ func (m *hybridHandshakeManager) expirePendingResponders(now time.Time) {
 	}
 }
 
-func (m *hybridHandshakeManager) copyPending(vpnAddr netip.Addr) *ControlHostInfo {
+func (m *kemHandshakeManager) copyPending(vpnAddr netip.Addr) *ControlHostInfo {
 	hh := m.queryOutboundByVpn(vpnAddr)
 	if hh == nil {
 		return nil
@@ -1513,39 +1505,39 @@ func (m *hybridHandshakeManager) copyPending(vpnAddr netip.Addr) *ControlHostInf
 	return &ch
 }
 
-func (m *hybridHandshakeManager) queryVpnAddr(vpnIp netip.Addr) *HostInfo {
+func (m *kemHandshakeManager) queryVpnAddr(vpnIp netip.Addr) *HostInfo {
 	if hh := m.queryOutboundByVpn(vpnIp); hh != nil {
 		return hh.hostinfo
 	}
 	return nil
 }
 
-func (m *hybridHandshakeManager) queryVpnIp(vpnIp netip.Addr) *HandshakeHostInfo {
+func (m *kemHandshakeManager) queryVpnIp(vpnIp netip.Addr) *HandshakeHostInfo {
 	if hh := m.queryOutboundByVpn(vpnIp); hh != nil {
 		return &hh.HandshakeHostInfo
 	}
 	return nil
 }
 
-func (m *hybridHandshakeManager) queryOutboundByVpn(vpnIp netip.Addr) *hybridOutbound {
+func (m *kemHandshakeManager) queryOutboundByVpn(vpnIp netip.Addr) *kemOutbound {
 	m.RLock()
 	defer m.RUnlock()
 	return m.outboundByVpn[vpnIp]
 }
 
-func (m *hybridHandshakeManager) queryOutboundByIndex(index uint32) *hybridOutbound {
+func (m *kemHandshakeManager) queryOutboundByIndex(index uint32) *kemOutbound {
 	m.RLock()
 	defer m.RUnlock()
 	return m.outboundByIndex[index]
 }
 
-func (m *hybridHandshakeManager) queryResponderByIndex(index uint32) *hybridResponder {
+func (m *kemHandshakeManager) queryResponderByIndex(index uint32) *kemResponder {
 	m.RLock()
 	defer m.RUnlock()
 	return m.respondersByIndex[index]
 }
 
-func (m *hybridHandshakeManager) queryIndexHostInfo(index uint32) *HostInfo {
+func (m *kemHandshakeManager) queryIndexHostInfo(index uint32) *HostInfo {
 	m.RLock()
 	defer m.RUnlock()
 	if hh := m.outboundByIndex[index]; hh != nil {
@@ -1557,7 +1549,7 @@ func (m *hybridHandshakeManager) queryIndexHostInfo(index uint32) *HostInfo {
 	return nil
 }
 
-func (m *hybridHandshakeManager) forEachVpnAddr(f controlEach) {
+func (m *kemHandshakeManager) forEachVpnAddr(f controlEach) {
 	m.RLock()
 	defer m.RUnlock()
 	for _, v := range m.outboundByVpn {
@@ -1565,7 +1557,7 @@ func (m *hybridHandshakeManager) forEachVpnAddr(f controlEach) {
 	}
 }
 
-func (m *hybridHandshakeManager) forEachIndex(f controlEach) {
+func (m *kemHandshakeManager) forEachIndex(f controlEach) {
 	m.RLock()
 	defer m.RUnlock()
 	for _, v := range m.outboundByIndex {
@@ -1576,13 +1568,13 @@ func (m *hybridHandshakeManager) forEachIndex(f controlEach) {
 	}
 }
 
-func (m *hybridHandshakeManager) pendingHostsLen() int {
+func (m *kemHandshakeManager) pendingHostsLen() int {
 	m.RLock()
 	defer m.RUnlock()
 	return len(m.outboundByVpn)
 }
 
-func (m *hybridHandshakeManager) pendingIndexesLen() int {
+func (m *kemHandshakeManager) pendingIndexesLen() int {
 	m.RLock()
 	defer m.RUnlock()
 	return len(m.outboundByIndex) + len(m.respondersByIndex)

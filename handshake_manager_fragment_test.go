@@ -190,11 +190,11 @@ func TestFragmentConfig(t *testing.T) {
 		res := c.ReloadConfigString("handshakes: {fragment: always, repair_delay: 25ms}")
 		require.NoError(t, res.Err)
 		assert.False(t, res.Failed)
-		assert.Equal(t, fragmentConfig{mode: fragmentAlways, repairDelay: 25 * time.Millisecond}, *hm.hybrid.fragConfig())
+		assert.Equal(t, fragmentConfig{mode: fragmentAlways, repairDelay: 25 * time.Millisecond}, *hm.kem.fragConfig())
 
 		res = c.ReloadConfigString("handshakes: {fragment: always}")
 		require.NoError(t, res.Err)
-		assert.Equal(t, hm.config.tryInterval/repairDelayDivisor, hm.hybrid.fragConfig().repairDelay, "unset, it follows the retry interval in effect")
+		assert.Equal(t, hm.config.tryInterval/repairDelayDivisor, hm.kem.fragConfig().repairDelay, "unset, it follows the retry interval in effect")
 
 		res = c.ReloadConfigString("handshakes: {fragment: always, repair_delay: -1ms}")
 		require.NoError(t, res.Err)
@@ -203,7 +203,7 @@ func TestFragmentConfig(t *testing.T) {
 		res = c.ReloadConfigString("handshakes: {fragment: sometimes}")
 		require.NoError(t, res.Err)
 		assert.True(t, res.Failed, "a bad mode fails the reload")
-		assert.Equal(t, fragmentAlways, hm.hybrid.fragConfig().mode, "and keeps what was running")
+		assert.Equal(t, fragmentAlways, hm.kem.fragConfig().mode, "and keeps what was running")
 	})
 }
 
@@ -223,8 +223,8 @@ func TestShouldFragment(t *testing.T) {
 		{fragmentNever, big, false, false},
 		{fragmentNever, small, true, false},
 	} {
-		hm.hybrid.frag.Store(&fragmentConfig{mode: tc.mode})
-		assert.Equal(t, tc.want, hm.hybrid.shouldFragment(tc.msgLen, tc.answeringFragments), "%+v", tc)
+		hm.kem.frag.Store(&fragmentConfig{mode: tc.mode})
+		assert.Equal(t, tc.want, hm.kem.shouldFragment(tc.msgLen, tc.answeringFragments), "%+v", tc)
 	}
 }
 
@@ -279,9 +279,9 @@ func TestResponseOverBudgetAsksForCookie(t *testing.T) {
 	via := ViaSender{UdpAddr: netip.MustParseAddrPort("192.0.2.1:4242")}
 	msg1 := []byte("a small msg1")
 	msg2 := testMsg2(4000, 2)
-	pr := &hybridResponder{localIndex: 77, remoteIndex: 1234, msg1: msg1, msg2: msg2}
+	pr := &kemResponder{localIndex: 77, remoteIndex: 1234, msg1: msg1, msg2: msg2}
 
-	hm.hybrid.sendPendingMsg2(via, pr, false, inboundInfo{received: 300})
+	hm.kem.sendPendingMsg2(via, pr, false, inboundInfo{received: 300})
 	sent := conn.take()
 	require.Len(t, sent, 1)
 	var h header.H
@@ -292,13 +292,13 @@ func TestResponseOverBudgetAsksForCookie(t *testing.T) {
 	assert.Equal(t, uint32(1234), h.RemoteIndex, "the reply names the initiator by its index")
 
 	// The cookie validates the address, so the retry gets the whole response.
-	hm.hybrid.sendPendingMsg2(via, pr, true, inboundInfo{fragmented: true, validated: true, received: 300})
+	hm.kem.sendPendingMsg2(via, pr, true, inboundInfo{fragmented: true, validated: true, received: 300})
 	assert.NotEmpty(t, fragmentIndexes(t, conn.take(), 77, 5))
 
 	// A response that fits one packet goes as one, whatever the budget.
 	small := testMsg2(500, 3)
 	pr.msg2 = small
-	hm.hybrid.sendPendingMsg2(via, pr, false, inboundInfo{received: 10})
+	hm.kem.sendPendingMsg2(via, pr, false, inboundInfo{received: 10})
 	sent = conn.take()
 	require.Len(t, sent, 1)
 	assert.Equal(t, small, sent[0])
@@ -318,15 +318,15 @@ func TestAnswerRepeat(t *testing.T) {
 	}
 	msg2 := testMsg2(500, 4) // fits one packet, so an answer is one packet
 	const initiator = 1234
-	pr := &hybridResponder{
+	pr := &kemResponder{
 		localIndex:  77,
 		remoteIndex: initiator,
 		vpnAddrs:    []netip.Addr{netip.MustParseAddr("10.0.0.2")},
 		msg1:        msg1,
 		msg2:        msg2,
 	}
-	hm.hybrid.respondersByIndex[77] = pr
-	hm.hybrid.respondersByInitiator[initiator] = []*hybridResponder{pr}
+	hm.kem.respondersByIndex[77] = pr
+	hm.kem.respondersByInitiator[initiator] = []*kemResponder{pr}
 
 	s, err := fragment.NewSender(testMsg1(msg1), initiator)
 	require.NoError(t, err)
@@ -352,7 +352,7 @@ func TestAnswerRepeat(t *testing.T) {
 	for _, p := range trailing {
 		assert.Zero(t, feed(direct, p))
 	}
-	assert.Zero(t, hm.hybrid.fragTable.Len(), "a recognised fragment is never reassembled")
+	assert.Zero(t, hm.kem.fragTable.Len(), "a recognised fragment is never reassembled")
 
 	// A retry's first fragment makes K with them and is answered. Its other four make K again: the repair beyond K
 	// carries into the next count, so a retry can be answered twice, one response more than needed.
@@ -375,7 +375,7 @@ func TestAnswerRepeat(t *testing.T) {
 	data, _, err := forged.Attempt(0)
 	require.NoError(t, err)
 	assert.Zero(t, feed(direct, data[0]))
-	assert.Equal(t, 1, hm.hybrid.fragTable.Len(), "a fragment that does not match is assembled")
+	assert.Equal(t, 1, hm.kem.fragTable.Len(), "a fragment that does not match is assembled")
 }
 
 // TestAnswerRepeatMigratesInProgressMsg1 verifies that when a msg1 is partially assembled on one path
@@ -409,23 +409,23 @@ func TestAnswerRepeatMigratesInProgressMsg1(t *testing.T) {
 	for _, p := range data[:k-1] {
 		assert.Zero(t, feed(p))
 	}
-	require.Equal(t, 1, hm.hybrid.fragTable.Len(), "msg1 is assembling in fragTable")
+	require.Equal(t, 1, hm.kem.fragTable.Len(), "msg1 is assembling in fragTable")
 
 	// Pending responder now answers via another path.
-	pr := &hybridResponder{
+	pr := &kemResponder{
 		localIndex:  88,
 		remoteIndex: initiator,
 		vpnAddrs:    []netip.Addr{netip.MustParseAddr("10.0.0.2")},
 		msg1:        msg1,
 		msg2:        testMsg2(500, 4),
 	}
-	hm.hybrid.respondersByIndex[88] = pr
-	hm.hybrid.respondersByInitiator[initiator] = []*hybridResponder{pr}
+	hm.kem.respondersByIndex[88] = pr
+	hm.kem.respondersByInitiator[initiator] = []*kemResponder{pr}
 
 	// The K-th fragment on other must match the existing stage-0 entry, remove it from fragTable.entries,
 	// and immediately reach K to resend msg2.
 	assert.Positive(t, feed(data[k-1]), "K-th fragment must carry over the K-1 assembling fragments and resend msg2")
-	assert.Zero(t, hm.hybrid.fragTable.Len(), "in-progress msg1 entry must be removed from fragTable.entries on Repeat handoff")
+	assert.Zero(t, hm.kem.fragTable.Len(), "in-progress msg1 entry must be removed from fragTable.entries on Repeat handoff")
 }
 
 // TestAnswerRepeatChecksPeer: a repeat recognised fragment by fragment is held to what an unfragmented repeat is:
@@ -445,7 +445,7 @@ func TestAnswerRepeatChecksPeer(t *testing.T) {
 
 	msg1 := make([]byte, 3000)
 	const initiator = 1234
-	pr := &hybridResponder{
+	pr := &kemResponder{
 		localIndex:    77,
 		remoteIndex:   initiator,
 		vpnAddrs:      []netip.Addr{netip.MustParseAddr("10.0.0.2")},
@@ -453,8 +453,8 @@ func TestAnswerRepeatChecksPeer(t *testing.T) {
 		msg2:          testMsg2(500, 4),
 		initialRemote: public.UdpAddr,
 	}
-	hm.hybrid.respondersByIndex[77] = pr
-	hm.hybrid.respondersByInitiator[initiator] = []*hybridResponder{pr}
+	hm.kem.respondersByIndex[77] = pr
+	hm.kem.respondersByInitiator[initiator] = []*kemResponder{pr}
 
 	s, err := fragment.NewSender(testMsg1(msg1), initiator)
 	require.NoError(t, err)
@@ -470,7 +470,7 @@ func TestAnswerRepeatChecksPeer(t *testing.T) {
 	}
 
 	assert.Zero(t, retry(denied), "an address the allow list denies the peer gets no answer")
-	assert.Zero(t, hm.hybrid.fragTable.Len(), "nor is its copy reassembled")
+	assert.Zero(t, hm.kem.fragTable.Len(), "nor is its copy reassembled")
 	assert.Equal(t, public.UdpAddr, pr.initialRemote)
 
 	assert.NotZero(t, retry(lan))
@@ -596,20 +596,20 @@ func TestFragCookieUnderLoad(t *testing.T) {
 
 	t.Run("no cookie needed below the threshold", func(t *testing.T) {
 		p, h := msg1Fragment(t, 5000, nil)
-		before := hm.hybrid.fragTable.Len()
-		hm.hybrid.handleIncoming(via, p, h)
+		before := hm.kem.fragTable.Len()
+		hm.kem.handleIncoming(via, p, h)
 		assert.Empty(t, conn.take())
-		assert.Equal(t, before+1, hm.hybrid.fragTable.Len())
+		assert.Equal(t, before+1, hm.kem.fragTable.Len())
 	})
 
-	fillFragTable(t, &hm.hybrid.fragTransport)
+	fillFragTable(t, &hm.kem.fragTransport)
 
 	var cookie fragment.Cookie
 	t.Run("a fragment without a cookie gets one and leaves no state", func(t *testing.T) {
 		p, h := msg1Fragment(t, 7, nil)
-		before := hm.hybrid.fragTable.Len()
-		hm.hybrid.handleIncoming(via, p, h)
-		assert.Equal(t, before, hm.hybrid.fragTable.Len())
+		before := hm.kem.fragTable.Len()
+		hm.kem.handleIncoming(via, p, h)
+		assert.Equal(t, before, hm.kem.fragTable.Len())
 
 		sent := conn.take()
 		require.Len(t, sent, 1)
@@ -628,31 +628,31 @@ func TestFragCookieUnderLoad(t *testing.T) {
 		bad := cookie
 		bad[0] ^= 1
 		p, h := msg1Fragment(t, 7, &bad)
-		before := hm.hybrid.fragTable.Len()
-		hm.hybrid.handleIncoming(via, p, h)
-		assert.Equal(t, before, hm.hybrid.fragTable.Len())
+		before := hm.kem.fragTable.Len()
+		hm.kem.handleIncoming(via, p, h)
+		assert.Equal(t, before, hm.kem.fragTable.Len())
 		assert.Len(t, conn.take(), 1)
 	})
 
 	t.Run("the cookie gets the fragment in", func(t *testing.T) {
 		p, h := msg1Fragment(t, 7, &cookie)
-		before := hm.hybrid.fragTable.Len()
-		hm.hybrid.handleIncoming(via, p, h)
-		assert.Equal(t, before+1, hm.hybrid.fragTable.Len())
+		before := hm.kem.fragTable.Len()
+		hm.kem.handleIncoming(via, p, h)
+		assert.Equal(t, before+1, hm.kem.fragTable.Len())
 		assert.Empty(t, conn.take())
 	})
 
 	t.Run("a cookie is bound to its address", func(t *testing.T) {
 		p, h := msg1Fragment(t, 7, &cookie)
-		hm.hybrid.handleIncoming(ViaSender{UdpAddr: netip.MustParseAddrPort("192.0.2.99:4242")}, p, h)
+		hm.kem.handleIncoming(ViaSender{UdpAddr: netip.MustParseAddrPort("192.0.2.99:4242")}, p, h)
 		assert.Len(t, conn.take(), 1, "another address gets its own cookie instead")
 	})
 
 	t.Run("a reply never outgrows what prompted it", func(t *testing.T) {
 		p, h := msg1Fragment(t, 8, nil)
-		hm.hybrid.sendCookie(hm, via, header.HandshakeIX1MLKEMFragmented, 8, fragKey{}, fragCookieReplyLen-1, time.Now())
+		hm.kem.sendCookie(hm, via, header.HandshakeIX1MLKEMFragmented, 8, fragKey{}, fragCookieReplyLen-1, time.Now())
 		assert.Empty(t, conn.take())
-		hm.hybrid.handleIncoming(via, p, h)
+		hm.kem.handleIncoming(via, p, h)
 		assert.Len(t, conn.take(), 1)
 	})
 }
@@ -666,38 +666,38 @@ func TestFragSourceQuotaAsksForCookie(t *testing.T) {
 	// Junk from the rest of the /32: one fragment each of messages that never complete.
 	for i := range fragTableConfig.MaxPerSource {
 		p, h := msg1Fragment(t, uint32(9000+i), nil)
-		hm.hybrid.handleIncoming(ViaSender{UdpAddr: netip.AddrPortFrom(via.UdpAddr.Addr(), uint16(5000+i))}, p, h)
+		hm.kem.handleIncoming(ViaSender{UdpAddr: netip.AddrPortFrom(via.UdpAddr.Addr(), uint16(5000+i))}, p, h)
 	}
 	require.Empty(t, conn.take(), "the junk fits the quota")
-	require.Less(t, hm.hybrid.fragTable.Load(), fragCookieLoad, "and is nowhere near loading the table")
-	full := hm.hybrid.fragTable.Len()
+	require.Less(t, hm.kem.fragTable.Load(), fragCookieLoad, "and is nowhere near loading the table")
+	full := hm.kem.fragTable.Len()
 
 	p, h := msg1Fragment(t, 7, nil)
-	hm.hybrid.handleIncoming(via, p, h)
+	hm.kem.handleIncoming(via, p, h)
 	sent := conn.take()
 	require.Len(t, sent, 1, "a cookie reply")
 	require.Len(t, sent[0], fragCookieReplyLen)
-	assert.Equal(t, full, hm.hybrid.fragTable.Len(), "and no state")
+	assert.Equal(t, full, hm.kem.fragTable.Len(), "and no state")
 	var cookie fragment.Cookie
 	copy(cookie[:], sent[0][header.Len:])
 
 	p, h = msg1Fragment(t, 7, &cookie)
-	hm.hybrid.handleIncoming(via, p, h)
+	hm.kem.handleIncoming(via, p, h)
 	assert.Empty(t, conn.take())
-	assert.Equal(t, full+1, hm.hybrid.fragTable.Len(), "the cookie gets it in past the full prefix")
+	assert.Equal(t, full+1, hm.kem.fragTable.Len(), "the cookie gets it in past the full prefix")
 
 	// The address with a cookie has a quota of its own, and once that is full nothing more is asked of it.
 	for i := 1; i < fragTableConfig.MaxPerSource; i++ {
 		fragID := uint32(7 + i)
-		c := hm.hybrid.cookies.make(fragKey{addr: via.UdpAddr, fragID: fragID}, time.Now())
+		c := hm.kem.cookies.make(fragKey{addr: via.UdpAddr, fragID: fragID}, time.Now())
 		p, h := msg1Fragment(t, fragID, &c)
-		hm.hybrid.handleIncoming(via, p, h)
+		hm.kem.handleIncoming(via, p, h)
 	}
-	assert.Equal(t, full+fragTableConfig.MaxPerSource, hm.hybrid.fragTable.Len())
-	c := hm.hybrid.cookies.make(fragKey{addr: via.UdpAddr, fragID: 100}, time.Now())
+	assert.Equal(t, full+fragTableConfig.MaxPerSource, hm.kem.fragTable.Len())
+	c := hm.kem.cookies.make(fragKey{addr: via.UdpAddr, fragID: 100}, time.Now())
 	p, h = msg1Fragment(t, 100, &c)
-	hm.hybrid.handleIncoming(via, p, h)
-	assert.Equal(t, full+fragTableConfig.MaxPerSource, hm.hybrid.fragTable.Len(), "a full address is turned away")
+	hm.kem.handleIncoming(via, p, h)
+	assert.Equal(t, full+fragTableConfig.MaxPerSource, hm.kem.fragTable.Len(), "a full address is turned away")
 	assert.Empty(t, conn.take(), "without another cookie")
 }
 
@@ -706,27 +706,27 @@ func TestNeverDropsFragments(t *testing.T) {
 	hm, conn := newFragTestManager(t)
 	hm.f.pki.cs.Store(&CertState{initiatingVersion: cert.Version2})
 	via := ViaSender{UdpAddr: netip.MustParseAddrPort("192.0.2.1:4242")}
-	hh := &hybridOutbound{
+	hh := &kemOutbound{
 		HandshakeHostInfo: HandshakeHostInfo{
 			machine:  testMachine(t, true),
 			hostinfo: &HostInfo{localIndexId: 99},
 		},
 		outbound: &outboundMessage{msg: make([]byte, header.Len+600)},
 	}
-	hm.hybrid.outboundByIndex[99] = hh
+	hm.kem.outboundByIndex[99] = hh
 
-	hm.hybrid.frag.Store(&fragmentConfig{mode: fragmentNever})
+	hm.kem.frag.Store(&fragmentConfig{mode: fragmentNever})
 	p, h := msg1Fragment(t, 7, nil)
 	hm.HandleIncoming(via, p, h)
-	assert.Zero(t, hm.hybrid.fragTable.Len())
+	assert.Zero(t, hm.kem.fragTable.Len())
 	reply, rh := cookieReply(t, 99, 0xab)
 	hm.HandleIncoming(via, reply, rh)
 	assert.Nil(t, hh.outbound.sender)
 	assert.Empty(t, conn.take())
 
-	hm.hybrid.frag.Store(&fragmentConfig{mode: fragmentAuto})
+	hm.kem.frag.Store(&fragmentConfig{mode: fragmentAuto})
 	hm.HandleIncoming(via, p, h)
-	assert.Equal(t, 1, hm.hybrid.fragTable.Len(), "auto reassembles")
+	assert.Equal(t, 1, hm.kem.fragTable.Len(), "auto reassembles")
 }
 
 // cookieReply builds a responder's cookie reply naming index.
@@ -748,7 +748,7 @@ func TestHandleCookie(t *testing.T) {
 	stage0 := make([]byte, header.Len, header.Len+600)
 	header.Encode(stage0, header.Version, header.Handshake, header.HandshakeIX1MLKEM, 0, 1)
 	stage0 = append(stage0, make([]byte, 600)...)
-	hh := &hybridOutbound{
+	hh := &kemOutbound{
 		HandshakeHostInfo: HandshakeHostInfo{
 			machine:     testMachine(t, true),
 			hostinfo:    &HostInfo{localIndexId: 99},
@@ -756,10 +756,10 @@ func TestHandleCookie(t *testing.T) {
 		},
 		outbound: &outboundMessage{msg: stage0},
 	}
-	hm.hybrid.outboundByIndex[99] = hh
+	hm.kem.outboundByIndex[99] = hh
 
 	reply, h := cookieReply(t, 99, 0xab)
-	hm.hybrid.handleIncoming(via, reply, h)
+	hm.kem.handleIncoming(via, reply, h)
 	require.NotNil(t, hh.outbound.sender)
 	sent := conn.take()
 	require.NotEmpty(t, sent, "an immediate resend")
@@ -775,19 +775,19 @@ func TestHandleCookie(t *testing.T) {
 		assert.Equal(t, uint32(99), fh.FragID, "named by the initiator's index, as the cookie is")
 	}
 
-	hm.hybrid.handleIncoming(via, reply, h)
+	hm.kem.handleIncoming(via, reply, h)
 	assert.Empty(t, conn.take(), "immediate resends are rate limited")
 
 	t.Run("replies for other indexes are ignored", func(t *testing.T) {
 		other, oh := cookieReply(t, 98, 0xab)
 		hh.cookieResendAt = time.Time{}
-		hm.hybrid.handleIncoming(via, other, oh)
+		hm.kem.handleIncoming(via, other, oh)
 		assert.Empty(t, conn.take())
 	})
 
 	t.Run("a reply of the wrong size is ignored", func(t *testing.T) {
 		hh.cookieResendAt = time.Time{}
-		hm.hybrid.handleIncoming(via, reply[:len(reply)-1], h)
+		hm.kem.handleIncoming(via, reply[:len(reply)-1], h)
 		assert.Empty(t, conn.take())
 	})
 
@@ -796,7 +796,7 @@ func TestHandleCookie(t *testing.T) {
 		elsewhere := ViaSender{UdpAddr: netip.MustParseAddrPort("198.51.100.7:4242")}
 		forged, fh := cookieReply(t, 99, 0xcd)
 		hh.cookieResendAt = time.Time{}
-		hm.hybrid.handleIncoming(elsewhere, forged, fh)
+		hm.kem.handleIncoming(elsewhere, forged, fh)
 		assert.Empty(t, conn.take(), "no resend to it")
 
 		// The cookie still rides on the next attempt.
@@ -827,7 +827,7 @@ func msg2Fragments(t *testing.T, msg []byte, fragID uint32) [][]byte {
 }
 
 // feedMsg2 puts one packet through an attempt's slots.
-func feedMsg2(t *testing.T, hh *hybridOutbound, p []byte) (*fragment.Assembly, fragment.Header, bool) {
+func feedMsg2(t *testing.T, hh *kemOutbound, p []byte) (*fragment.Assembly, fragment.Header, bool) {
 	t.Helper()
 	fh, sym, err := fragment.Parse(p[header.Len:])
 	require.NoError(t, err)
@@ -838,7 +838,7 @@ func feedMsg2(t *testing.T, hh *hybridOutbound, p []byte) (*fragment.Assembly, f
 	return a, fh, ready
 }
 
-func slotsUsed(hh *hybridOutbound) (n int, ids []uint32) {
+func slotsUsed(hh *kemOutbound) (n int, ids []uint32) {
 	for _, s := range hh.fragSlots {
 		if s.a != nil {
 			n++
@@ -867,7 +867,7 @@ func TestMsg2Slots(t *testing.T) {
 		i     int
 	}{{false, 0}, {false, 1}, {true, 0}, {false, 2}, {false, 3}, {false, 4}, {true, 1}, {true, 2}, {false, 5}, {false, 6}, {false, 7}, {false, 8}, {true, 3}}
 
-	hh := &hybridOutbound{}
+	hh := &kemOutbound{}
 	var got []byte
 	for n, o := range order {
 		p := pktsB[o.i]
@@ -902,7 +902,7 @@ func TestMsg2Slots(t *testing.T) {
 	assert.Equal(t, msgC, msg)
 
 	t.Run("a third responder takes the slot holding the least", func(t *testing.T) {
-		hh := &hybridOutbound{}
+		hh := &kemOutbound{}
 		feedMsg2(t, hh, pktsB[0])
 		feedMsg2(t, hh, pktsB[1])
 		feedMsg2(t, hh, pktsC[0])
@@ -919,7 +919,7 @@ func TestMsg2Slots(t *testing.T) {
 	})
 
 	t.Run("a different MsgLen under the same FragID starts the slot over", func(t *testing.T) {
-		hh := &hybridOutbound{}
+		hh := &kemOutbound{}
 		feedMsg2(t, hh, pktsB[0])
 		feedMsg2(t, hh, pktsB[1])
 		shorter := msg2Fragments(t, msgB[:9000], 1001)
@@ -934,10 +934,10 @@ func TestMsg2Slots(t *testing.T) {
 
 	t.Run("fragments for a handshake no longer pending take no slot", func(t *testing.T) {
 		hm, _ := newFragTestManager(t)
-		hh := &hybridOutbound{HandshakeHostInfo: HandshakeHostInfo{hostinfo: &HostInfo{localIndexId: 42}}}
+		hh := &kemOutbound{HandshakeHostInfo: HandshakeHostInfo{hostinfo: &HostInfo{localIndexId: 42}}}
 		fh, sym, err := fragment.Parse(pktsB[0][header.Len:])
 		require.NoError(t, err)
-		hm.hybrid.collectInitFragment(ViaSender{}, hh, &header.H{RemoteIndex: 42, MessageCounter: 2}, fh, sym)
+		hm.kem.collectInitFragment(ViaSender{}, hh, &header.H{RemoteIndex: 42, MessageCounter: 2}, fh, sym)
 		n, _ := slotsUsed(hh)
 		assert.Zero(t, n)
 	})
@@ -949,39 +949,39 @@ func TestRepairWanted(t *testing.T) {
 	hm, _ := newFragTestManager(t)
 
 	msg := &outboundMessage{}
-	pending := &hybridOutbound{HandshakeHostInfo: HandshakeHostInfo{hostinfo: &HostInfo{localIndexId: 1}}, outbound: msg}
-	hm.hybrid.Lock()
-	hm.hybrid.outboundByIndex[1] = pending
-	hm.hybrid.Unlock()
+	pending := &kemOutbound{HandshakeHostInfo: HandshakeHostInfo{hostinfo: &HostInfo{localIndexId: 1}}, outbound: msg}
+	hm.kem.Lock()
+	hm.kem.outboundByIndex[1] = pending
+	hm.kem.Unlock()
 
-	completed := &hybridOutbound{HandshakeHostInfo: HandshakeHostInfo{hostinfo: &HostInfo{localIndexId: 2}}}
+	completed := &kemOutbound{HandshakeHostInfo: HandshakeHostInfo{hostinfo: &HostInfo{localIndexId: 2}}}
 	hm.mainHostMap.Lock()
 	hm.mainHostMap.Indexes[2] = completed.hostinfo
 	hm.mainHostMap.Unlock()
 
-	assert.True(t, hm.hybrid.outboundRepairWanted(pending, msg)(), "pending attempt")
-	assert.False(t, hm.hybrid.outboundRepairWanted(completed, nil)(), "completed attempt, moved to the main hostmap")
-	assert.False(t, hm.hybrid.outboundRepairWanted(&hybridOutbound{HandshakeHostInfo: HandshakeHostInfo{hostinfo: &HostInfo{localIndexId: 4}}}, nil)(), "deleted attempt")
+	assert.True(t, hm.kem.outboundRepairWanted(pending, msg)(), "pending attempt")
+	assert.False(t, hm.kem.outboundRepairWanted(completed, nil)(), "completed attempt, moved to the main hostmap")
+	assert.False(t, hm.kem.outboundRepairWanted(&kemOutbound{HandshakeHostInfo: HandshakeHostInfo{hostinfo: &HostInfo{localIndexId: 4}}}, nil)(), "deleted attempt")
 
 	msg.replaced.Store(true)
-	assert.False(t, hm.hybrid.outboundRepairWanted(pending, msg)(), "superseded outbound message")
+	assert.False(t, hm.kem.outboundRepairWanted(pending, msg)(), "superseded outbound message")
 }
 
 // A hybrid responder's msg2 repair lasts only until msg3 completes it: msg3 proves msg2 arrived.
 func TestResponseRepairOwner(t *testing.T) {
 	hm, _ := newFragTestManager(t)
 
-	waiting := &hybridResponder{localIndex: 2}
-	wanted := hm.hybrid.responderRepairWanted(waiting)
-	hm.hybrid.Lock()
-	hm.hybrid.respondersByIndex[waiting.localIndex] = waiting
-	hm.hybrid.Unlock()
+	waiting := &kemResponder{localIndex: 2}
+	wanted := hm.kem.responderRepairWanted(waiting)
+	hm.kem.Lock()
+	hm.kem.respondersByIndex[waiting.localIndex] = waiting
+	hm.kem.Unlock()
 	assert.True(t, wanted(), "responder waiting for msg3")
 
 	// msg3 completes it: the responder leaves respondersByIndex and its tunnel goes live.
-	hm.hybrid.Lock()
-	delete(hm.hybrid.respondersByIndex, waiting.localIndex)
-	hm.hybrid.Unlock()
+	hm.kem.Lock()
+	delete(hm.kem.respondersByIndex, waiting.localIndex)
+	hm.kem.Unlock()
 	hm.mainHostMap.Lock()
 	hm.mainHostMap.Indexes[waiting.localIndex] = &HostInfo{localIndexId: waiting.localIndex, ConnectionState: &ConnectionState{}}
 	hm.mainHostMap.Unlock()
@@ -992,20 +992,20 @@ func TestResponseRepairOwner(t *testing.T) {
 // delay is neither sent nor counted.
 func TestSendFragmentedDelayedRepair(t *testing.T) {
 	hm, conn := newFragTestManager(t)
-	hm.hybrid.frag.Store(&fragmentConfig{repairDelay: 5 * time.Millisecond})
+	hm.kem.frag.Store(&fragmentConfig{repairDelay: 5 * time.Millisecond})
 	hm.messageMetrics = newMessageMetrics()
 	counter := metrics.GetOrRegisterCounter("messages.tx.handshake_ix1mlkem_fragmented", nil)
 	pkt := header.Encode(make([]byte, header.Len), header.Version, header.Handshake, header.HandshakeIX1MLKEMFragmented, 0, 1)
 	now, later := [][]byte{pkt}, [][]byte{pkt, pkt}
 	send := func(p []byte) error { return conn.WriteTo(p, netip.AddrPort{}) }
 
-	pr := &hybridResponder{localIndex: 7}
-	hm.hybrid.Lock()
-	hm.hybrid.respondersByIndex[7] = pr
-	hm.hybrid.Unlock()
+	pr := &kemResponder{localIndex: 7}
+	hm.kem.Lock()
+	hm.kem.respondersByIndex[7] = pr
+	hm.kem.Unlock()
 
 	before := counter.Count()
-	require.NoError(t, hm.hybrid.sendFragmented(hm, now, later, send, hm.hybrid.responderRepairWanted(pr)))
+	require.NoError(t, hm.kem.sendFragmented(hm, now, later, send, hm.kem.responderRepairWanted(pr)))
 	var sent int
 	require.Eventually(t, func() bool {
 		sent += len(conn.take())
@@ -1015,7 +1015,7 @@ func TestSendFragmentedDelayedRepair(t *testing.T) {
 
 	// Owned by nothing current, the repair is dropped when due.
 	before = counter.Count()
-	require.NoError(t, hm.hybrid.sendFragmented(hm, now, later, send, hm.hybrid.responderRepairWanted(&hybridResponder{localIndex: 8})))
+	require.NoError(t, hm.kem.sendFragmented(hm, now, later, send, hm.kem.responderRepairWanted(&kemResponder{localIndex: 8})))
 	assert.Len(t, conn.take(), 1)
 	time.Sleep(20 * time.Millisecond)
 	assert.Empty(t, conn.take(), "the repair is dropped")
@@ -1024,7 +1024,7 @@ func TestSendFragmentedDelayedRepair(t *testing.T) {
 	// Nothing goes out after the transport stops.
 	hm.stopFragmentTransport()
 	before = counter.Count()
-	require.NoError(t, hm.hybrid.sendFragmented(hm, now, later, send, hm.hybrid.responderRepairWanted(pr)))
+	require.NoError(t, hm.kem.sendFragmented(hm, now, later, send, hm.kem.responderRepairWanted(pr)))
 	assert.Len(t, conn.take(), 1)
 	time.Sleep(20 * time.Millisecond)
 	assert.Empty(t, conn.take(), "repair dropped once stopped")
@@ -1036,17 +1036,17 @@ func TestSendFragmentedDelayedRepair(t *testing.T) {
 func TestSetOutboundUnsendable(t *testing.T) {
 	hm, conn := newFragTestManager(t)
 	msg1 := &outboundMessage{msg: make([]byte, header.Len+100)}
-	hh := &hybridOutbound{
+	hh := &kemOutbound{
 		HandshakeHostInfo: HandshakeHostInfo{counter: 4, hostinfo: &HostInfo{localIndexId: 42}},
 		outbound:          msg1,
 	}
-	hm.hybrid.outboundByIndex[42] = hh
+	hm.kem.outboundByIndex[42] = hh
 
 	msg3 := make([]byte, header.Len, header.Len+fragment.MaxPacketLen)
 	header.Encode(msg3, header.Version, header.Handshake, header.HandshakeIX1MLKEM, 7, 3)
 	msg3 = append(msg3, make([]byte, fragment.MaxPacketLen)...)
 
-	require.Error(t, hm.hybrid.setOutbound(hh, msg3, ViaSender{IsRelayed: true}))
+	require.Error(t, hm.kem.setOutbound(hh, msg3, ViaSender{IsRelayed: true}))
 	assert.Same(t, msg1, hh.outbound)
 	assert.False(t, msg1.replaced.Load())
 	assert.Equal(t, int64(4), hh.counter)
@@ -1054,15 +1054,15 @@ func TestSetOutboundUnsendable(t *testing.T) {
 
 	// By a path that exists it takes msg1's place, as fragments since it exceeds MaxPacketLen, and the retries start over.
 	via := ViaSender{UdpAddr: netip.MustParseAddrPort("192.0.2.1:4242")}
-	require.NoError(t, hm.hybrid.setOutbound(hh, msg3, via))
+	require.NoError(t, hm.kem.setOutbound(hh, msg3, via))
 	require.NotSame(t, msg1, hh.outbound)
 	assert.True(t, msg1.replaced.Load(), "a delayed repair of msg1 is no longer wanted")
-	assert.False(t, hm.hybrid.outboundRepairWanted(hh, msg1)())
+	assert.False(t, hm.kem.outboundRepairWanted(hh, msg1)())
 	assert.NotNil(t, hh.outbound.sender)
 	assert.Equal(t, int64(1), hh.counter)
 	assert.True(t, hh.awaitingMsg4(), "it is bound to the path msg2 came by")
 
-	hm.hybrid.sendOutbound(hh)
+	hm.kem.sendOutbound(hh)
 	sent := conn.take()
 	require.NotEmpty(t, sent)
 	for _, p := range sent {
@@ -1110,11 +1110,11 @@ func TestRelayEstablished(t *testing.T) {
 	hyMsg1 := make([]byte, header.Len, header.Len+600)
 	header.Encode(hyMsg1, header.Version, header.Handshake, header.HandshakeIX1MLKEM, 0, 1)
 	hyMsg1 = append(hyMsg1, make([]byte, 600)...)
-	hy := &hybridOutbound{
+	hy := &kemOutbound{
 		HandshakeHostInfo: HandshakeHostInfo{hostinfo: &HostInfo{vpnAddrs: []netip.Addr{target}, localIndexId: 99}},
 		outbound:          &outboundMessage{msg: hyMsg1},
 	}
-	hm.hybrid.outboundByVpn[target] = hy
+	hm.kem.outboundByVpn[target] = hy
 	require.NoError(t, hy.outbound.useFragments(99))
 	hm.relayEstablished(target, relay, send)
 	require.NotEmpty(t, sent)

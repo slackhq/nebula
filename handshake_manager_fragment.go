@@ -38,8 +38,7 @@ const (
 	maxFragSlots = 2
 )
 
-// fragTransport holds the fragment transport state embedded independently in
-// each handshake manager (ixHandshakeManager and hybridHandshakeManager).
+// fragTransport holds the fragment transport state embedded in kemHandshakeManager.
 type fragTransport struct {
 	// frag holds the fragment settings, swapped on reload.
 	frag atomic.Pointer[fragmentConfig]

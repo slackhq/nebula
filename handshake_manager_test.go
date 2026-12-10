@@ -214,8 +214,8 @@ func TestHandleIncomingDispatch(t *testing.T) {
 		h := &header.H{Type: header.Handshake, Subtype: header.MessageSubType(99), MessageCounter: 1}
 		hm.HandleIncoming(via, pkt, h)
 		assert.Empty(t, hm.ix.indexes, "no pending handshake should be created")
-		assert.Empty(t, hm.hybrid.outboundByIndex, "no pending handshake should be created")
-		assert.Empty(t, hm.hybrid.respondersByIndex, "no pending handshake should be created")
+		assert.Empty(t, hm.kem.outboundByIndex, "no pending handshake should be created")
+		assert.Empty(t, hm.kem.respondersByIndex, "no pending handshake should be created")
 	})
 
 	t.Run("stage-1 with non-zero RemoteIndex dropped", func(t *testing.T) {
@@ -436,7 +436,7 @@ func TestEndedAttemptRetryIgnored(t *testing.T) {
 
 	hm, conn := newFragTestManager(t)
 	hm.f.pki.cs.Store(cs)
-	hm.hybrid.frag.Store(&fragmentConfig{mode: fragmentNever})
+	hm.kem.frag.Store(&fragmentConfig{mode: fragmentNever})
 	hm.mainHostMap.preferredRanges.Store(&[]netip.Prefix{})
 	hm.f.relayManager = &relayManager{l: hm.l, hostmap: hm.mainHostMap}
 	vpnAddr := netip.MustParseAddr("10.0.0.2")
@@ -594,7 +594,7 @@ func TestContinueAsResponderRemoteAllowList(t *testing.T) {
 	deniedVia := ViaSender{UdpAddr: netip.MustParseAddrPort("198.51.100.5:4242")}
 	allowedVia := ViaSender{UdpAddr: netip.MustParseAddrPort("192.0.2.9:4242")}
 
-	pr := &hybridResponder{
+	pr := &kemResponder{
 		localIndex:    22,
 		remoteIndex:   11,
 		vpnAddrs:      []netip.Addr{peer},
@@ -603,21 +603,21 @@ func TestContinueAsResponderRemoteAllowList(t *testing.T) {
 		initialRemote: initialRemote,
 		startTime:     time.Now(),
 	}
-	hm.hybrid.respondersByIndex[pr.localIndex] = pr
+	hm.kem.respondersByIndex[pr.localIndex] = pr
 	hm.pendingIndexes.Store(pr.localIndex, pr)
 	stageBefore := respM.MessageIndex()
 
 	// A packet from a disallowed UDP remote must be dropped without advancing the machine or changing remote.
-	hm.hybrid.handleMsg3(deniedVia, pr, msg1, false)
-	assert.Same(t, pr, hm.hybrid.queryResponderByIndex(pr.localIndex), "pending responder must remain tracked")
+	hm.kem.handleMsg3(deniedVia, pr, msg1, false)
+	assert.Same(t, pr, hm.kem.queryResponderByIndex(pr.localIndex), "pending responder must remain tracked")
 	assert.Equal(t, stageBefore, respM.MessageIndex(), "machine must not advance on disallowed remote")
 	assert.False(t, respM.Failed())
 	assert.Equal(t, initialRemote, pr.initialRemote, "remote must not change")
 	assert.Nil(t, hm.mainHostMap.QueryVpnAddr(peer), "tunnel must not be installed")
 
 	// The same packet from an allowed UDP remote advances the machine, completes the handshake, and updates remote.
-	hm.hybrid.handleMsg3(allowedVia, pr, msg1, false)
-	assert.Nil(t, hm.hybrid.queryResponderByIndex(pr.localIndex))
+	hm.kem.handleMsg3(allowedVia, pr, msg1, false)
+	assert.Nil(t, hm.kem.queryResponderByIndex(pr.localIndex))
 	assert.Greater(t, respM.MessageIndex(), stageBefore)
 	installed := hm.mainHostMap.QueryVpnAddr(peer)
 	require.NotNil(t, installed)

@@ -87,7 +87,7 @@ type HandshakeConfig struct {
 // (map[uint32]any, synchronized against mainHostMap.Indexes via mainHostMap's lock).
 type HandshakeManager struct {
 	ix             *ixHandshakeManager
-	hybrid         *hybridHandshakeManager
+	kem            *kemHandshakeManager
 	pendingIndexes sync.Map
 
 	mainHostMap               *HostMap
@@ -248,7 +248,7 @@ func NewHandshakeManager(l *slog.Logger, mainHostMap *HostMap, lightHouse *Light
 	}
 	hm.curveLimiter, _ = ratelimit.New(1, time.Second)
 	hm.ix = newIXHandshakeManager(hm)
-	hm.hybrid = newHybridHandshakeManager(hm)
+	hm.kem = newKEMHandshakeManager(hm)
 	return hm
 }
 
@@ -263,21 +263,21 @@ func (hm *HandshakeManager) Run(ctx context.Context) {
 			return
 		case vpnIP := <-hm.trigger:
 			hm.ix.handleOutbound(vpnIP, true)
-			hm.hybrid.handleOutbound(outboundRetry{vpnAddr: vpnIP}, true)
+			hm.kem.handleOutbound(outboundRetry{vpnAddr: vpnIP}, true)
 		case now := <-clockSource.C:
 			hm.ix.tick(now)
-			hm.hybrid.tick(now)
+			hm.kem.tick(now)
 		}
 	}
 }
 
 func (hm *HandshakeManager) NextOutboundHandshakeTimerTick(now time.Time) {
 	hm.ix.nextOutboundTimerTick(now)
-	hm.hybrid.nextOutboundTimerTick(now)
+	hm.kem.nextOutboundTimerTick(now)
 }
 
 func (hm *HandshakeManager) stopFragmentTransport() {
-	hm.hybrid.stopFragmentTransport()
+	hm.kem.stopFragmentTransport()
 }
 
 func (hm *HandshakeManager) reloadFragment(c *config.C, r *config.Reload) {
@@ -298,8 +298,8 @@ func (hm *HandshakeManager) reloadFragment(c *config.C, r *config.Reload) {
 		r.Failed()
 		return
 	}
-	old := hm.hybrid.fragConfig()
-	hm.hybrid.frag.Store(&cfg)
+	old := hm.kem.fragConfig()
+	hm.kem.frag.Store(&cfg)
 	hm.l.Info("Handshake fragment settings changed",
 		"fragment", cfg.mode.String(), "oldFragment", old.mode.String(),
 		"repairDelay", cfg.repairDelay, "oldRepairDelay", old.repairDelay,
@@ -326,7 +326,7 @@ func (hm *HandshakeManager) HandleIncoming(via ViaSender, packet []byte, h *head
 		if h.MessageCounter == 1 && !hm.acceptsMsg1(via, h) {
 			return
 		}
-		hm.hybrid.handleIncoming(via, packet, h)
+		hm.kem.handleIncoming(via, packet, h)
 
 	default:
 		hm.l.Debug("dropping handshake with unsupported subtype", "from", via, "subtype", h.Subtype)
@@ -345,9 +345,9 @@ func (hm *HandshakeManager) acceptsMsg1(via ViaSender, h *header.H) bool {
 	return hm.answersPattern(via, h.Subtype)
 }
 
-// useHybridOutbound reports whether new outbound handshakes should use the
+// useKEMOutbound reports whether new outbound handshakes should use the
 // hybrid manager based on the node's currently loaded default credential.
-func (hm *HandshakeManager) useHybridOutbound() bool {
+func (hm *HandshakeManager) useKEMOutbound() bool {
 	if hm.f == nil || hm.f.pki == nil {
 		return false
 	}
@@ -379,8 +379,8 @@ func (hm *HandshakeManager) GetOrHandshake(vpnIp netip.Addr, cacheCb func(*Hands
 
 // StartHandshake will ensure a handshake is currently being attempted for the provided vpn ip.
 func (hm *HandshakeManager) StartHandshake(vpnAddr netip.Addr, cacheCb func(*HandshakeHostInfo)) *HostInfo {
-	if hm.useHybridOutbound() {
-		return hm.hybrid.startHandshake(vpnAddr, cacheCb)
+	if hm.useKEMOutbound() {
+		return hm.kem.startHandshake(vpnAddr, cacheCb)
 	}
 	return hm.ix.startHandshake(vpnAddr, cacheCb)
 }
@@ -395,12 +395,12 @@ func (hm *HandshakeManager) maybeMarkECMPDown(vpnIp netip.Addr) {
 
 func (hm *HandshakeManager) relayEstablished(target, relayAddr netip.Addr, send func([]byte) error) {
 	hm.ix.relayEstablished(target, relayAddr, send)
-	hm.hybrid.relayEstablished(target, relayAddr, send)
+	hm.kem.relayEstablished(target, relayAddr, send)
 }
 
 func (hm *HandshakeManager) DeleteHostInfo(hostinfo *HostInfo) {
 	hm.ix.deleteHostInfo(hostinfo)
-	hm.hybrid.deleteHostInfo(hostinfo)
+	hm.kem.deleteHostInfo(hostinfo)
 }
 
 // CheckAndComplete checks for any conflicts in the main hostmap and pending
@@ -425,7 +425,7 @@ func (hm *HandshakeManager) CheckAndComplete(hostinfo *HostInfo, f *Interface) (
 // unlockedCheckAndComplete performs the conflict checks and inserts hostinfo
 // into mainHostMap. Callers must hold hm.mainHostMap.Lock().
 // allowedPendingOwner, when non-nil, is the pending owner whose reservation of
-// hostinfo.localIndexId is being promoted (e.g. a hybridResponder completing on
+// hostinfo.localIndexId is being promoted (e.g. a kemResponder completing on
 // msg3) and does not count as a collision.
 func (hm *HandshakeManager) unlockedCheckAndComplete(hostinfo *HostInfo, f *Interface, allowedPendingOwner any) (*HostInfo, error) {
 	// Check if we already have a tunnel with this vpn ip
@@ -475,18 +475,18 @@ func (hm *HandshakeManager) copyPending(vpnAddr netip.Addr) *ControlHostInfo {
 	if ch := hm.ix.copyPending(vpnAddr); ch != nil {
 		return ch
 	}
-	return hm.hybrid.copyPending(vpnAddr)
+	return hm.kem.copyPending(vpnAddr)
 }
 
 func (hm *HandshakeManager) QueryVpnAddr(vpnIp netip.Addr) *HostInfo {
 	if hi := hm.ix.queryVpnAddr(vpnIp); hi != nil {
 		return hi
 	}
-	return hm.hybrid.queryVpnAddr(vpnIp)
+	return hm.kem.queryVpnAddr(vpnIp)
 }
 
 func (hm *HandshakeManager) hasPendingVpnAddr(vpnIp netip.Addr) bool {
-	return hm.ix.queryVpnIp(vpnIp) != nil || hm.hybrid.queryVpnIp(vpnIp) != nil
+	return hm.ix.queryVpnIp(vpnIp) != nil || hm.kem.queryVpnIp(vpnIp) != nil
 }
 
 func (hm *HandshakeManager) hasPendingIndex(index uint32) bool {
@@ -498,7 +498,7 @@ func (hm *HandshakeManager) QueryIndex(index uint32) *HostInfo {
 	if hi := hm.ix.queryIndexHostInfo(index); hi != nil {
 		return hi
 	}
-	return hm.hybrid.queryIndexHostInfo(index)
+	return hm.kem.queryIndexHostInfo(index)
 }
 
 func (hm *HandshakeManager) GetPreferredRanges() []netip.Prefix {
@@ -507,17 +507,17 @@ func (hm *HandshakeManager) GetPreferredRanges() []netip.Prefix {
 
 func (hm *HandshakeManager) ForEachVpnAddr(f controlEach) {
 	hm.ix.forEachVpnAddr(f)
-	hm.hybrid.forEachVpnAddr(f)
+	hm.kem.forEachVpnAddr(f)
 }
 
 func (hm *HandshakeManager) ForEachIndex(f controlEach) {
 	hm.ix.forEachIndex(f)
-	hm.hybrid.forEachIndex(f)
+	hm.kem.forEachIndex(f)
 }
 
 func (hm *HandshakeManager) EmitStats() {
-	hostLen := hm.ix.pendingHostsLen() + hm.hybrid.pendingHostsLen()
-	indexLen := hm.ix.pendingIndexesLen() + hm.hybrid.pendingIndexesLen()
+	hostLen := hm.ix.pendingHostsLen() + hm.kem.pendingHostsLen()
+	indexLen := hm.ix.pendingIndexesLen() + hm.kem.pendingIndexesLen()
 
 	metrics.GetOrRegisterGauge("hostmap.pending.hosts", nil).Update(int64(hostLen))
 	metrics.GetOrRegisterGauge("hostmap.pending.indexes", nil).Update(int64(indexLen))
