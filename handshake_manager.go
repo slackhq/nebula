@@ -698,9 +698,6 @@ func (hm *HandshakeManager) restartHandshake(hh *HandshakeHostInfo, ignoreRemote
 		return
 	}
 	remotes := hh.hostinfo.remotes
-	if remotes == nil {
-		remotes = hm.lightHouse.QueryCache([]netip.Addr{vpnAddr})
-	}
 	hm.unlockedDeleteHostInfo(hh.hostinfo)
 	newHH := hm.unlockedNewOutboundHandshake(vpnAddr, remotes, hh.startTime, hh.counter)
 	newHH.initiatingVersionOverride = hh.initiatingVersionOverride
