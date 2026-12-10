@@ -158,7 +158,6 @@ func (m *ixHandshakeManager) handleOutbound(vpnIp netip.Addr, lighthouseTriggere
 		}
 	}
 
-	stage0 := hh.stage0
 	hsFields := mLogFields(uint64(hh.machine.MessageIndex()), hh.machine.Subtype())
 
 	remotes := hostinfo.remotes.CopyAddrs(hm.mainHostMap.GetPreferredRanges())
@@ -184,7 +183,7 @@ func (m *ixHandshakeManager) handleOutbound(vpnIp netip.Addr, lighthouseTriggere
 	var sentTo []netip.AddrPort
 	hostinfo.remotes.ForEach(hm.mainHostMap.GetPreferredRanges(), func(addr netip.AddrPort, _ bool) {
 		hm.messageMetrics.Tx(header.Handshake, hh.machine.Subtype(), 1)
-		err := hm.outside.WriteTo(stage0, addr)
+		err := hm.outside.WriteTo(hh.stage0, addr)
 		if err != nil {
 			// These repeat every attempt, so match the success log below and only shout when the remotes changed
 			level := slog.LevelDebug
@@ -220,7 +219,7 @@ func (m *ixHandshakeManager) handleOutbound(vpnIp netip.Addr, lighthouseTriggere
 	}
 
 	hm.f.relayManager.StartRelays(hm.f, vpnIp, hostinfo, &hh.lastRelays, func(send func([]byte) error) error {
-		return send(stage0)
+		return send(hh.stage0)
 	})
 
 	// If a lighthouse triggered this attempt then we are still in the timer wheel and do not need to re-add
@@ -282,15 +281,13 @@ func (m *ixHandshakeManager) buildStage0Packet(hh *ixOutbound) bool {
 		true, header.HandshakeIXPSK0,
 	)
 	if err != nil {
-		hm.f.l.Error("Failed to create handshake machine",
-			"vpnAddrs", hh.hostinfo.vpnAddrs, "error", err)
+		hm.f.l.Error("Failed to create handshake machine", "vpnAddrs", hh.hostinfo.vpnAddrs, "error", err)
 		return false
 	}
 
 	msg, err := machine.Initiate(nil)
 	if err != nil {
-		hm.f.l.Error("Failed to initiate handshake",
-			"vpnAddrs", hh.hostinfo.vpnAddrs, "error", err)
+		hm.f.l.Error("Failed to initiate handshake", "vpnAddrs", hh.hostinfo.vpnAddrs, "error", err)
 		return false
 	}
 
@@ -431,8 +428,7 @@ func (m *ixHandshakeManager) continueHandshake(via ViaSender, hh *ixOutbound, pa
 
 	machine := hh.machine
 	if machine == nil {
-		f.l.Error("No handshake machine available for continuation",
-			"vpnAddrs", hostinfo.vpnAddrs, "from", via)
+		f.l.Error("No handshake machine available for continuation", "vpnAddrs", hostinfo.vpnAddrs, "from", via)
 		m.deleteOutbound(hh)
 		return
 	}
@@ -443,12 +439,10 @@ func (m *ixHandshakeManager) continueHandshake(via ViaSender, hh *ixOutbound, pa
 			hm.metricRejectedBlocklisted.Inc(1)
 		}
 		if machine.Failed() {
-			f.l.Warn("Failed to process handshake packet, abandoning",
-				"vpnAddrs", hostinfo.vpnAddrs, "from", via, "error", err)
+			f.l.Warn("Failed to process handshake packet, abandoning", "vpnAddrs", hostinfo.vpnAddrs, "from", via, "error", err)
 			m.deleteOutbound(hh)
 		} else {
-			f.l.Debug("Failed to process handshake packet",
-				"vpnAddrs", hostinfo.vpnAddrs, "from", via, "error", err)
+			f.l.Debug("Failed to process handshake packet", "vpnAddrs", hostinfo.vpnAddrs, "from", via, "error", err)
 		}
 		return
 	}
@@ -471,8 +465,7 @@ func (m *ixHandshakeManager) continueHandshake(via ViaSender, hh *ixOutbound, pa
 
 	remoteCert := result.RemoteCert
 	if remoteCert == nil {
-		f.l.Error("Handshake completed without peer certificate",
-			"vpnAddrs", hostinfo.vpnAddrs, "from", via)
+		f.l.Error("Handshake completed without peer certificate", "vpnAddrs", hostinfo.vpnAddrs, "from", via)
 		m.deleteOutbound(hh)
 		return
 	}
