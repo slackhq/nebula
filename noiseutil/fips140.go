@@ -109,7 +109,13 @@ func (c *aeadGCMFIPS140Cipher) Encrypt(out []byte, n uint64, ad, plaintext []byt
 }
 
 func (c *aeadGCMFIPS140Cipher) Decrypt(out []byte, n uint64, ad, ciphertext []byte) ([]byte, error) {
-	return c.Open(out, aeadGCMFIPS140CipherNonce(n), ciphertext, ad)
+	out, err := c.Open(out, aeadGCMFIPS140CipherNonce(n), ciphertext, ad)
+	if err != nil {
+		// flynn/noise only wraps decrypt failures in ErrHandshakeMessageRejected for its
+		// built-in ciphers; wrap here so corrupt handshake messages stay non-fatal.
+		return nil, fmt.Errorf("%w: %w", noise.ErrHandshakeMessageRejected, err)
+	}
+	return out, nil
 }
 
 func (c *aeadGCMFIPS140Cipher) EncryptDanger(out, ad, plaintext []byte, n uint64, nb []byte) ([]byte, error) {

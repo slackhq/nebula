@@ -44,7 +44,7 @@ func (c nistCurve) GenerateKeypair(rng io.Reader) (noise.DHKey, error) {
 func (c nistCurve) DH(privkey, pubkey []byte) ([]byte, error) {
 	ecdhPubKey, err := c.curve.NewPublicKey(pubkey)
 	if err != nil {
-		return nil, fmt.Errorf("unable to unmarshal pubkey: %w", err)
+		return nil, &noise.PeerDHError{Err: fmt.Errorf("unable to unmarshal pubkey: %w", err)}
 	}
 	ecdhPrivKey, err := c.curve.NewPrivateKey(privkey)
 	if err != nil {

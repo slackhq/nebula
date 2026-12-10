@@ -33,7 +33,7 @@ func (c nistP11Curve) DH(privkey, pubkey []byte) ([]byte, error) {
 	}
 	ecdhPubKey, err := c.curve.NewPublicKey(pubkey)
 	if err != nil {
-		return nil, fmt.Errorf("unable to unmarshal pubkey: %w", err)
+		return nil, &noise.PeerDHError{Err: fmt.Errorf("unable to unmarshal pubkey: %w", err)}
 	}
 
 	//this is not the most performant way to do this (a long-lived client would be better)

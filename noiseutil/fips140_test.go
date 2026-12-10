@@ -6,7 +6,9 @@ import (
 	"encoding/hex"
 	"testing"
 
+	"github.com/flynn/noise"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 // Ensure NewAESGCM validates the nonce is non-repeating
@@ -41,4 +43,46 @@ func TestNewAESGCM(t *testing.T) {
 			dst = aead.Seal([]byte{}, iv, plaintext, aad)
 		})
 	}
+}
+
+func TestCipherAESGCMFIPS140HandshakeReject(t *testing.T) {
+	suite := noise.NewCipherSuite(noise.DH25519, CipherAESGCMFIPS140, noise.HashSHA256)
+	initStatic, err := noise.DH25519.GenerateKeypair(nil)
+	require.NoError(t, err)
+	respStatic, err := noise.DH25519.GenerateKeypair(nil)
+	require.NoError(t, err)
+
+	hsI, err := noise.NewHandshakeState(noise.Config{
+		CipherSuite:   suite,
+		Pattern:       noise.HandshakeIX,
+		Initiator:     true,
+		StaticKeypair: initStatic,
+	})
+	require.NoError(t, err)
+	hsR, err := noise.NewHandshakeState(noise.Config{
+		CipherSuite:   suite,
+		Pattern:       noise.HandshakeIX,
+		Initiator:     false,
+		StaticKeypair: respStatic,
+	})
+	require.NoError(t, err)
+
+	msg1, _, _, err := hsI.WriteMessage(nil, []byte("hello"))
+	require.NoError(t, err)
+	_, _, _, err = hsR.ReadMessage(nil, msg1)
+	require.NoError(t, err)
+	msg2, _, _, err := hsR.WriteMessage(nil, []byte("world"))
+	require.NoError(t, err)
+
+	corrupt := append([]byte(nil), msg2...)
+	corrupt[len(corrupt)-1] ^= 0xff
+	_, _, _, err = hsI.ReadMessage(nil, corrupt)
+	require.ErrorIs(t, err, noise.ErrHandshakeMessageRejected)
+
+	// Handshake state must remain usable for the legitimate msg2.
+	pt, cs1, cs2, err := hsI.ReadMessage(nil, msg2)
+	require.NoError(t, err)
+	assert.Equal(t, []byte("world"), pt)
+	assert.NotNil(t, cs1)
+	assert.NotNil(t, cs2)
 }
