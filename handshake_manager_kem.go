@@ -17,6 +17,14 @@ import (
 	"github.com/slackhq/nebula/header"
 )
 
+// outboundRetry is an entry in kemHandshakeManager.OutboundHandshakeTimer.
+// Entries stay in the wheel after their attempt ends or resets, so each carries
+// its attempt number and handleOutbound skips entries that are no longer current.
+type outboundRetry struct {
+	vpnAddr netip.Addr
+	attempt uint64
+}
+
 // kemOutbound is a pending 4-message IX1+MLKEM initiator handshake.
 type kemOutbound struct {
 	HandshakeHostInfo
@@ -101,8 +109,6 @@ func (pr *kemResponder) msg3Assembly(fh fragment.Header) *fragment.Assembly {
 // Outbound initiators and pending responders are tracked in separate maps and
 // structs so neither side pays for or locks around the other's invariants.
 type kemHandshakeManager struct {
-	hm *HandshakeManager
-
 	// Mutex for interacting with outbound and responder maps.
 	// Lock order: hh/pr.Lock -> mainHostMap -> kem.Lock -> lightHouse -> RemoteList.
 	sync.RWMutex
@@ -119,14 +125,18 @@ type kemHandshakeManager struct {
 
 func newKEMHandshakeManager(hm *HandshakeManager) *kemHandshakeManager {
 	m := &kemHandshakeManager{
-		hm:                     hm,
 		outboundByVpn:          map[netip.Addr]*kemOutbound{},
 		outboundByIndex:        map[uint32]*kemOutbound{},
 		respondersByIndex:      map[uint32]*kemResponder{},
 		respondersByInitiator:  map[uint32][]*kemResponder{},
 		OutboundHandshakeTimer: NewLockingTimerWheel[outboundRetry](hm.config.tryInterval, hsTimeout(hm.config.retries, hm.config.tryInterval)),
+		fragTransport: fragTransport{
+			hm:        hm,
+			fragTable: fragment.NewTable[fragKey, fragSource](fragTableConfig),
+			cookies:   newFragCookies(time.Now()),
+		},
 	}
-	m.initFragmentTransport(hm, hm.config.fragment)
+	m.frag.Store(&hm.config.fragment)
 	return m
 }
 
@@ -149,7 +159,7 @@ func (m *kemHandshakeManager) nextOutboundTimerTick(now time.Time) {
 
 func (m *kemHandshakeManager) handleIncoming(via ViaSender, packet []byte, h *header.H) {
 	if h.Subtype == header.HandshakeIX1MLKEMFragmented {
-		if m.fragConfig().mode == fragmentNever {
+		if m.frag.Load().mode == fragmentNever {
 			m.hm.l.Debug("dropping fragmented handshake, handshakes.fragment is never", "from", via)
 			return
 		}
@@ -163,7 +173,7 @@ func (m *kemHandshakeManager) handleIncoming(via ViaSender, packet []byte, h *he
 
 func (m *kemHandshakeManager) handleMessage(via ViaSender, packet []byte, h *header.H, in inboundInfo) {
 	if h.MessageCounter == 1 {
-		m.handleMsg1(via, packet, h, in)
+		m.handleMsg1(via, packet, in)
 		return
 	}
 
@@ -407,7 +417,11 @@ func (m *kemHandshakeManager) retryBroadcast(hh *kemOutbound, retryAttempt outbo
 		return
 	}
 
-	hsFields := mLogFields(uint64(hh.machine.MessageIndex()), hh.outbound.wireSubtype(hh.machine.Subtype()))
+	subtype := header.HandshakeIX1MLKEM
+	if hh.outbound.sender != nil {
+		subtype = header.HandshakeIX1MLKEMFragmented
+	}
+	hsFields := mLogFields(uint64(hh.machine.MessageIndex()), subtype)
 	hh.lastRemotes = remotes
 
 	if len(remotes) <= 1 && hh.counter == 5 {
@@ -483,7 +497,7 @@ func (m *kemHandshakeManager) retryReturnPath(hh *kemOutbound, retryAttempt outb
 
 // setOutbound replaces hh's outbound message with msg3, bound to the return path via.
 func (m *kemHandshakeManager) setOutbound(hh *kemOutbound, msg []byte, via ViaSender) error {
-	send, err := m.hm.sendTo(via)
+	send, err := m.sendTo(via)
 	if err != nil {
 		return err
 	}
@@ -719,7 +733,7 @@ func (m *kemHandshakeManager) handleMsg4Locked(via ViaSender, hh *kemOutbound, p
 
 // Inbound responder flow
 
-func (m *kemHandshakeManager) handleMsg1(via ViaSender, packet []byte, _ *header.H, in inboundInfo) {
+func (m *kemHandshakeManager) handleMsg1(via ViaSender, packet []byte, in inboundInfo) {
 	hm := m.hm
 	f := hm.f
 	cs := f.pki.getCertState()
@@ -923,8 +937,7 @@ func (m *kemHandshakeManager) handleMsg3(via ViaSender, pr *kemResponder, packet
 }
 
 func (m *kemHandshakeManager) sendPendingMsg2(via ViaSender, pr *kemResponder, cached bool, in inboundInfo) {
-	hm := m.hm
-	f := hm.f
+	f := m.hm.f
 
 	logFields := []any{
 		"vpnAddrs", pr.vpnAddrs,
@@ -934,7 +947,7 @@ func (m *kemHandshakeManager) sendPendingMsg2(via ViaSender, pr *kemResponder, c
 		"responderIndex", pr.localIndex,
 	}
 
-	send, err := hm.sendTo(via)
+	send, err := m.sendTo(via)
 	if err != nil {
 		f.l.Error("Failed to send handshake message", append(logFields, "error", err)...)
 		return
@@ -946,13 +959,23 @@ func (m *kemHandshakeManager) sendPendingMsg2(via ViaSender, pr *kemResponder, c
 		logFields = append(logFields, "from", via)
 	}
 
-	cookieSent, err := m.transmitResponse(via, pr.msg2, pr.localIndex, pr.remoteIndex, &pr.nextSymbol, send, in, m.responderRepairWanted(pr))
-	if err != nil {
-		f.l.Error("Failed to send handshake message", append(logFields, "error", err)...)
-		return
+	now, later := [][]byte{pr.msg2}, [][]byte(nil)
+	if m.shouldFragment(len(pr.msg2), in.fragmented) {
+		now, later, err = fragmentResponse(pr.msg2, pr.localIndex, &pr.nextSymbol, in.budget())
+		if errors.Is(err, errOverBudget) {
+			key, _ := fragKeyFor(via, pr.remoteIndex)
+			m.sendCookie(via, header.HandshakeIX1MLKEMFragmented, pr.remoteIndex, key, in.received, time.Now())
+			f.l.Debug("Handshake response exceeds the amplification budget, asking the initiator to show its address", logFields...)
+			return
+		}
+		if err != nil {
+			f.l.Error("Failed to send handshake message", append(logFields, "error", err)...)
+			return
+		}
 	}
-	if cookieSent {
-		f.l.Debug("Handshake response exceeds the amplification budget, asking the initiator to show its address", logFields...)
+
+	if err := m.sendFragmented(now, later, send, m.responderRepairWanted(pr)); err != nil {
+		f.l.Error("Failed to send handshake message", append(logFields, "error", err)...)
 		return
 	}
 	f.l.Info("Handshake message sent", logFields...)
@@ -984,7 +1007,7 @@ func (m *kemHandshakeManager) sendConfirm(via ViaSender, msg []byte, hostinfo *H
 		"issuer", peerCert.Certificate.Issuer(),
 	}
 
-	send, err := hm.sendTo(via)
+	send, err := m.sendTo(via)
 	if err != nil {
 		f.l.Error("Failed to send handshake message", append(logFields, "error", err)...)
 		return
@@ -1215,7 +1238,7 @@ func (m *kemHandshakeManager) handleCookie(via ViaSender, packet []byte, h *head
 	if err != nil {
 		return
 	}
-	send, err := m.hm.sendTo(via)
+	send, err := m.sendTo(via)
 	if err != nil {
 		m.hm.l.Debug("Failed to resend handshake with cookie", "to", via, "error", err)
 		return
@@ -1430,20 +1453,6 @@ func (m *kemHandshakeManager) copyPending(vpnAddr netip.Addr) *ControlHostInfo {
 	defer m.RUnlock()
 	ch := copyHostInfo(hh.hostinfo, m.hm.mainHostMap.GetPreferredRanges())
 	return &ch
-}
-
-func (m *kemHandshakeManager) queryVpnAddr(vpnIp netip.Addr) *HostInfo {
-	if hh := m.queryOutboundByVpn(vpnIp); hh != nil {
-		return hh.hostinfo
-	}
-	return nil
-}
-
-func (m *kemHandshakeManager) queryVpnIp(vpnIp netip.Addr) *HandshakeHostInfo {
-	if hh := m.queryOutboundByVpn(vpnIp); hh != nil {
-		return &hh.HandshakeHostInfo
-	}
-	return nil
 }
 
 func (m *kemHandshakeManager) queryOutboundByVpn(vpnIp netip.Addr) *kemOutbound {

@@ -257,7 +257,7 @@ func FuzzHybridHandshakeNetwork(f *testing.F) {
 		}
 
 		respHM, respConn := newFuzzHybridManager(t, env.pool, env.respCS, fragMode)
-		defer respHM.stopFragmentTransport()
+		defer respHM.kem.stopped.Store(true)
 		if flags&8 != 0 {
 			// Put the responder's fragment table under load so unvalidated fragmented msg1
 			// packets trigger sendCookie -> handleCookie -> cookies.valid round-trips.
@@ -277,9 +277,9 @@ func FuzzHybridHandshakeNetwork(f *testing.F) {
 			}
 		}
 		initHM, initConn := newFuzzHybridManager(t, env.pool, env.initCS, fragMode)
-		defer initHM.stopFragmentTransport()
+		defer initHM.kem.stopped.Store(true)
 		rogueHM, rogueConn := newFuzzHybridManager(t, env.pool, env.rogueCS, fragMode)
-		defer rogueHM.stopFragmentTransport()
+		defer rogueHM.kem.stopped.Store(true)
 
 		respVpn := netip.MustParseAddr("10.0.0.1")
 		initVpn := netip.MustParseAddr("10.0.0.2")
@@ -524,7 +524,7 @@ func FuzzHybridResponderPackets(f *testing.F) {
 			fragMode = fragmentAlways
 		}
 		respHM, respConn := newFuzzHybridManager(t, env.pool, env.respCS, fragMode)
-		defer respHM.stopFragmentTransport()
+		defer respHM.kem.stopped.Store(true)
 
 		via := ViaSender{UdpAddr: netip.MustParseAddrPort("198.51.100.10:4242")}
 		if state&0x20 != 0 {
@@ -536,7 +536,7 @@ func FuzzHybridResponderPackets(f *testing.F) {
 		var respIndex uint32
 		if state%3 > 0 {
 			initHM, initConn := newFuzzHybridManager(t, env.pool, env.initCS, fragmentNever)
-			defer initHM.stopFragmentTransport()
+			defer initHM.kem.stopped.Store(true)
 			respVpn := netip.MustParseAddr("10.0.0.1")
 			rl := NewRemoteList([]netip.Addr{respVpn}, nil)
 			rl.addrs = []netip.AddrPort{netip.MustParseAddrPort("198.51.100.20:4242")}

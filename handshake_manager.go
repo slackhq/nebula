@@ -43,8 +43,8 @@ var (
 // a consistent (req, resp) pair.
 //
 // For classical IX, this is always (msg1, msg2).
-// For hybrid IX1+MLKEM, a completed tunnel holds (msg3, msg4).
-// Byte resp[1] carries the wire subtype so IX and hybrid managers never match each
+// For KEM IX1+MLKEM, a completed tunnel holds (msg3, msg4).
+// Byte resp[1] carries the wire subtype so IX and KEM managers never match each
 // other's exchanges when both styles run in one process.
 type handshakeExchange struct {
 	req  []byte
@@ -80,7 +80,7 @@ type HandshakeConfig struct {
 	messageMetrics *MessageMetrics
 }
 
-// HandshakeManager is the facade over the independent classical IX and hybrid
+// HandshakeManager is the facade over the independent classical IX and KEM
 // IX1+MLKEM handshake managers. Both managers can run side-by-side in one
 // process (e.g. during a curve migration); incoming packets are dispatched by
 // wire subtype and local index uniqueness is coordinated through pendingIndexes
@@ -142,14 +142,6 @@ func (hh *HandshakeHostInfo) cachePacket(l *slog.Logger, t header.MessageType, s
 			hh.hostinfo.logger(l).Debug("Packet store", "length", len(hh.packetStore), "stored", false)
 		}
 	}
-}
-
-// outboundRetry is an entry in an OutboundHandshakeTimer. Entries stay in the
-// wheel after their attempt ends, so each carries its attempt number and
-// handleOutbound skips entries for an attempt that is no longer current.
-type outboundRetry struct {
-	vpnAddr netip.Addr
-	attempt uint64
 }
 
 // ecmpGateways remembers whether each gateway of a multi-gateway route is up. A gateway is down once a handshake with
@@ -253,7 +245,7 @@ func NewHandshakeManager(l *slog.Logger, mainHostMap *HostMap, lightHouse *Light
 }
 
 func (hm *HandshakeManager) Run(ctx context.Context) {
-	defer hm.stopFragmentTransport()
+	defer hm.kem.stopped.Store(true)
 	clockSource := time.NewTicker(hm.config.tryInterval)
 	defer clockSource.Stop()
 
@@ -265,7 +257,7 @@ func (hm *HandshakeManager) Run(ctx context.Context) {
 			hm.ix.handleOutbound(vpnIP, true)
 			hm.kem.handleOutbound(outboundRetry{vpnAddr: vpnIP}, true)
 		case now := <-clockSource.C:
-			hm.ix.tick(now)
+			hm.ix.nextOutboundTimerTick(now)
 			hm.kem.tick(now)
 		}
 	}
@@ -274,10 +266,6 @@ func (hm *HandshakeManager) Run(ctx context.Context) {
 func (hm *HandshakeManager) NextOutboundHandshakeTimerTick(now time.Time) {
 	hm.ix.nextOutboundTimerTick(now)
 	hm.kem.nextOutboundTimerTick(now)
-}
-
-func (hm *HandshakeManager) stopFragmentTransport() {
-	hm.kem.stopFragmentTransport()
 }
 
 func (hm *HandshakeManager) reloadFragment(c *config.C, r *config.Reload) {
@@ -298,7 +286,7 @@ func (hm *HandshakeManager) reloadFragment(c *config.C, r *config.Reload) {
 		r.Failed()
 		return
 	}
-	old := hm.kem.fragConfig()
+	old := hm.kem.frag.Load()
 	hm.kem.frag.Store(&cfg)
 	hm.l.Info("Handshake fragment settings changed",
 		"fragment", cfg.mode.String(), "oldFragment", old.mode.String(),
@@ -346,7 +334,7 @@ func (hm *HandshakeManager) acceptsMsg1(via ViaSender, h *header.H) bool {
 }
 
 // useKEMOutbound reports whether new outbound handshakes should use the
-// hybrid manager based on the node's currently loaded default credential.
+// KEM manager based on the node's currently loaded default credential.
 func (hm *HandshakeManager) useKEMOutbound() bool {
 	if hm.f == nil || hm.f.pki == nil {
 		return false
@@ -479,14 +467,17 @@ func (hm *HandshakeManager) copyPending(vpnAddr netip.Addr) *ControlHostInfo {
 }
 
 func (hm *HandshakeManager) QueryVpnAddr(vpnIp netip.Addr) *HostInfo {
-	if hi := hm.ix.queryVpnAddr(vpnIp); hi != nil {
-		return hi
+	if hh := hm.ix.queryVpnIp(vpnIp); hh != nil {
+		return hh.hostinfo
 	}
-	return hm.kem.queryVpnAddr(vpnIp)
+	if hh := hm.kem.queryOutboundByVpn(vpnIp); hh != nil {
+		return hh.hostinfo
+	}
+	return nil
 }
 
 func (hm *HandshakeManager) hasPendingVpnAddr(vpnIp netip.Addr) bool {
-	return hm.ix.queryVpnIp(vpnIp) != nil || hm.kem.queryVpnIp(vpnIp) != nil
+	return hm.QueryVpnAddr(vpnIp) != nil
 }
 
 func (hm *HandshakeManager) hasPendingIndex(index uint32) bool {
@@ -495,8 +486,8 @@ func (hm *HandshakeManager) hasPendingIndex(index uint32) bool {
 }
 
 func (hm *HandshakeManager) QueryIndex(index uint32) *HostInfo {
-	if hi := hm.ix.queryIndexHostInfo(index); hi != nil {
-		return hi
+	if hh := hm.ix.queryIndex(index); hh != nil {
+		return hh.hostinfo
 	}
 	return hm.kem.queryIndexHostInfo(index)
 }
@@ -553,14 +544,6 @@ func hsTimeout(tries int64, interval time.Duration) time.Duration {
 
 func mLogFields(stage uint64, style header.MessageSubType) m {
 	return m{"stage": stage, "style": header.SubTypeName(header.Handshake, style)}
-}
-
-// handshakeStage returns the handshake message counter from a raw handshake packet header.
-func handshakeStage(msg []byte) uint64 {
-	if len(msg) < header.Len {
-		return 0
-	}
-	return binary.BigEndian.Uint64(msg[8:16])
 }
 
 // allowRemote reports whether a handshake packet from via is permitted by
@@ -625,22 +608,6 @@ func (hm *HandshakeManager) certVerifier() handshake.CertVerifier {
 	}
 }
 
-// patternOf returns the base handshake pattern for a subtype, stripping any fragment flag.
-func patternOf(st header.MessageSubType) header.MessageSubType {
-	if p, ok := header.FragmentedPattern(st); ok {
-		return p
-	}
-	return st
-}
-
-// patternFor returns the handshake pattern used by certificates on curve.
-func patternFor(curve cert.Curve) header.MessageSubType {
-	if curve.Hybrid() {
-		return header.HandshakeIX1MLKEM
-	}
-	return header.HandshakeIXPSK0
-}
-
 // answersPattern reports whether this node's curve matches the incoming msg1's pattern.
 func (hm *HandshakeManager) answersPattern(via ViaSender, subtype header.MessageSubType) bool {
 	if hm.f == nil || hm.f.pki == nil {
@@ -654,8 +621,14 @@ func (hm *HandshakeManager) answersPattern(via ViaSender, subtype header.Message
 	if cred == nil {
 		return true // manager logs the missing credential
 	}
-	mine := patternFor(cred.Cert.Curve())
-	theirs := patternOf(subtype)
+	mine := header.HandshakeIXPSK0
+	if cred.Cert.Curve().Hybrid() {
+		mine = header.HandshakeIX1MLKEM
+	}
+	theirs := subtype
+	if p, ok := header.FragmentedPattern(subtype); ok {
+		theirs = p
+	}
 	if mine == theirs {
 		return true
 	}
@@ -696,7 +669,7 @@ func (hm *HandshakeManager) flushPacketStore(hostinfo *HostInfo, packetStore []*
 func (hm *HandshakeManager) logCheckAndCompleteError(err error, existing, hostinfo *HostInfo, via ViaSender, subtype header.MessageSubType, stage uint64) (alreadySeen bool) {
 	f := hm.f
 	peerCert := hostinfo.ConnectionState.peerCert
-	hsFields := m{"stage": stage, "style": header.SubTypeName(header.Handshake, subtype)}
+	hsFields := mLogFields(stage, subtype)
 
 	switch err {
 	case ErrAlreadySeen:
@@ -747,24 +720,6 @@ func (hm *HandshakeManager) logCheckAndCompleteError(err error, existing, hostin
 		)
 	}
 	return false
-}
-
-// sendTo returns a function sending a packet back the way via came: directly, or through the relay it arrived on. It
-// fails when via claims a relay it does not name, so a caller that gets a function may also use via's relay.
-func (hm *HandshakeManager) sendTo(via ViaSender) (func([]byte) error, error) {
-	f := hm.f
-	if !via.IsRelayed {
-		return func(p []byte) error {
-			return f.outside.WriteTo(p, via.UdpAddr)
-		}, nil
-	}
-	if via.relay == nil {
-		return nil, errors.New("both addr and via.relay are nil")
-	}
-	return func(p []byte) error {
-		f.sendHandshakeVia(via.relayHI, via.relay, p)
-		return nil
-	}, nil
 }
 
 // sendHandshakeVia sends a handshake packet through a relay, with buffers sized for the packet rather than the mtu:

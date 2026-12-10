@@ -21,7 +21,7 @@ import (
 
 // A handshake message too big for one packet, a certificate carrying many groups, names or networks say, travels as
 // fragments: Reed-Solomon coded symbols of at most fragment.MaxPacketLen bytes each, marked by the fragmented form of
-// the handshake subtype, such as header.HandshakeIXPSK0Fragmented, so it never relies on IP fragmentation. See
+// the handshake subtype, header.HandshakeIX1MLKEMFragmented, so it never relies on IP fragmentation. See
 // handshake/fragment for the wire format. The handshake itself is unchanged: a fragmented message is reassembled into
 // the packet the handshake Machine would have received unfragmented.
 
@@ -75,16 +75,6 @@ func (o *outboundMessage) packets() (now, later [][]byte, err error) {
 	return o.sender.Attempt(fragment.DefaultRepair(o.sender.Layout().K))
 }
 
-// wireSubtype returns the subtype sent on the wire for this outbound message (fragmented or plain).
-func (o *outboundMessage) wireSubtype(base header.MessageSubType) header.MessageSubType {
-	if o != nil && o.sender != nil {
-		if f, ok := header.FragmentedSubtype(base); ok {
-			return f
-		}
-	}
-	return base
-}
-
 // useFragments sets the message to be sent as fragments from now on, with localIndex, the sender's, as their FragID.
 func (o *outboundMessage) useFragments(localIndex uint32) error {
 	s, err := fragment.NewSender(o.msg, localIndex)
@@ -95,25 +85,9 @@ func (o *outboundMessage) useFragments(localIndex uint32) error {
 	return nil
 }
 
-func (ft *fragTransport) initFragmentTransport(hm *HandshakeManager, cfg fragmentConfig) {
-	ft.hm = hm
-	ft.frag.Store(&cfg)
-	ft.fragTable = fragment.NewTable[fragKey, fragSource](fragTableConfig)
-	ft.cookies = newFragCookies(time.Now())
-}
-
-func (ft *fragTransport) stopFragmentTransport() {
-	ft.stopped.Store(true)
-}
-
 func (ft *fragTransport) tickFragmentTransport(now time.Time) {
 	ft.fragTable.Expire(now)
 	ft.cookies.tick(now)
-}
-
-// fragConfig returns the fragment settings in effect.
-func (ft *fragTransport) fragConfig() *fragmentConfig {
-	return ft.frag.Load()
 }
 
 // shouldFragment decides whether a handshake message goes as fragments: always or never as configured, and otherwise
@@ -121,7 +95,7 @@ func (ft *fragTransport) fragConfig() *fragmentConfig {
 // message to a peer that can not reassemble goes as fragments anyway when it does not fit, since a packet that size
 // would need IP fragmentation, which too many paths drop.
 func (ft *fragTransport) shouldFragment(msgLen int, answeringFragments bool) bool {
-	switch ft.fragConfig().mode {
+	switch ft.frag.Load().mode {
 	case fragmentAlways:
 		return true
 	case fragmentNever:
@@ -145,32 +119,22 @@ func (ft *fragTransport) newOutbound(msg []byte, localIndex uint32, returnPath f
 	return o, nil
 }
 
-// transmitResponse sends a responder's handshake message, transparently fragmenting it and
-// falling back to a cookie reply if the response would exceed the amplification budget.
-func (ft *fragTransport) transmitResponse(
-	via ViaSender,
-	msg []byte,
-	localIndex, remoteIndex uint32,
-	nextSymbol *atomic.Uint32,
-	send func([]byte) error,
-	in inboundInfo,
-	wanted func() bool,
-) (cookieSent bool, err error) {
-	now, later := [][]byte{msg}, [][]byte(nil)
-	if ft.shouldFragment(len(msg), in.fragmented) {
-		now, later, err = fragmentResponse(msg, localIndex, nextSymbol, in.budget())
-		if errors.Is(err, errOverBudget) {
-			subtype := header.MessageSubType(msg[1])
-			fragmented, _ := header.FragmentedSubtype(subtype)
-			key, _ := fragKeyFor(via, remoteIndex)
-			ft.sendCookie(via, fragmented, remoteIndex, key, in.received, time.Now())
-			return true, nil
-		}
-		if err != nil {
-			return false, err
-		}
+// sendTo returns a function sending a packet back the way via came: directly, or through the relay it arrived on. It
+// fails when via claims a relay it does not name, so a caller that gets a function may also use via's relay.
+func (ft *fragTransport) sendTo(via ViaSender) (func([]byte) error, error) {
+	f := ft.hm.f
+	if !via.IsRelayed {
+		return func(p []byte) error {
+			return f.outside.WriteTo(p, via.UdpAddr)
+		}, nil
 	}
-	return false, ft.sendFragmented(now, later, send, wanted)
+	if via.relay == nil {
+		return nil, errors.New("both addr and via.relay are nil")
+	}
+	return func(p []byte) error {
+		f.sendHandshakeVia(via.relayHI, via.relay, p)
+		return nil
+	}, nil
 }
 
 // sendFragmented sends packets to a peer: now immediately and later after the repair delay, if wanted reports true
@@ -186,7 +150,7 @@ func (ft *fragTransport) sendFragmented(now, later [][]byte, send func([]byte) e
 			first = err
 		}
 	}
-	switch delay := ft.fragConfig().repairDelay; {
+	switch delay := ft.frag.Load().repairDelay; {
 	case len(later) == 0:
 		// do nothing
 	case delay <= 0:
@@ -506,7 +470,7 @@ func (ft *fragTransport) sendCookie(via ViaSender, subtype header.MessageSubType
 	if received < fragCookieReplyLen {
 		return
 	}
-	send, err := ft.hm.sendTo(via)
+	send, err := ft.sendTo(via)
 	if err != nil {
 		ft.hm.l.Debug("Failed to send handshake cookie", "to", via, "error", err)
 		return

@@ -152,6 +152,13 @@ func pendingIndexes(hm *HandshakeManager) int {
 	return hm.ix.pendingIndexesLen() + hm.kem.pendingIndexesLen()
 }
 
+func handshakeStage(msg []byte) uint64 {
+	if len(msg) < header.Len {
+		return 0
+	}
+	return binary.BigEndian.Uint64(msg[8:16])
+}
+
 // A repeat of a hybrid msg1 while its responder waits for msg3 gets msg2 again, from the same responder, rather than
 // starting a second handshake under a second index.
 func TestHybridRepeatWhilePending(t *testing.T) {
@@ -159,18 +166,16 @@ func TestHybridRepeatWhilePending(t *testing.T) {
 	hm, conn := newHybridTestManager(t, ca, responder)
 	via := ViaSender{UdpAddr: netip.MustParseAddrPort("192.0.2.2:4242")}
 	msg1, _ := hybridMsg1(t, ca, initiator)
-	var h header.H
-	require.NoError(t, h.Parse(msg1))
 	in := inboundInfo{fragmented: true, validated: true}
 
-	hm.kem.handleMsg1(via, msg1, &h, in)
+	hm.kem.handleMsg1(via, msg1, in)
 	require.Equal(t, 1, pendingResponders(hm))
 	require.Equal(t, 1, pendingIndexes(hm))
 	first, n := responderFragIDs(t, conn.take())
 	require.Len(t, first, 1)
 	assert.Equal(t, 7+3, n, "msg2 went out")
 
-	hm.kem.handleMsg1(via, msg1, &h, in)
+	hm.kem.handleMsg1(via, msg1, in)
 	assert.Equal(t, 1, pendingResponders(hm), "no second pending responder")
 	assert.Equal(t, 1, pendingIndexes(hm), "no second index")
 	again, n := responderFragIDs(t, conn.take())
@@ -189,10 +194,8 @@ func TestHybridMsg3WrongCounter(t *testing.T) {
 	hm, conn := newHybridTestManager(t, ca, responder)
 	via := ViaSender{UdpAddr: netip.MustParseAddrPort("192.0.2.2:4242")}
 	msg1, im := hybridMsg1(t, ca, initiator)
-	var h header.H
-	require.NoError(t, h.Parse(msg1))
 
-	hm.kem.handleMsg1(via, msg1, &h, inboundInfo{fragmented: true, validated: true})
+	hm.kem.handleMsg1(via, msg1, inboundInfo{fragmented: true, validated: true})
 	msg3, res, err := im.ProcessPacket(nil, decodeMsg2(t, conn.take()))
 	require.NoError(t, err)
 	require.Nil(t, res)
@@ -226,11 +229,9 @@ func TestHybridRepeatAfterComplete(t *testing.T) {
 	hm, conn := newHybridTestManager(t, ca, responder)
 	via := ViaSender{UdpAddr: netip.MustParseAddrPort("192.0.2.2:4242")}
 	msg1, im := hybridMsg1(t, ca, initiator)
-	var h header.H
-	require.NoError(t, h.Parse(msg1))
 	in := inboundInfo{fragmented: true, validated: true}
 
-	hm.kem.handleMsg1(via, msg1, &h, in)
+	hm.kem.handleMsg1(via, msg1, in)
 	msg2 := decodeMsg2(t, conn.take())
 	msg3, res, err := im.ProcessPacket(nil, msg2)
 	require.NoError(t, err)
@@ -249,7 +250,7 @@ func TestHybridRepeatAfterComplete(t *testing.T) {
 	require.NotNil(t, hm.mainHostMap.QueryVpnAddr(netip.MustParseAddr("10.0.0.2")), "the tunnel is up")
 	conn.take()
 
-	hm.kem.handleMsg1(via, msg1, &h, in)
+	hm.kem.handleMsg1(via, msg1, in)
 	assert.Zero(t, pendingResponders(hm), "a repeat after completion starts nothing")
 	assert.Zero(t, pendingIndexes(hm))
 	assert.Empty(t, conn.take(), "a stale msg1 after msg3 completion draws no msg2 resend")
@@ -274,10 +275,8 @@ func TestHybridRepeatChecksPeer(t *testing.T) {
 	hm.mainHostMap.preferredRanges.Store(&preferred)
 
 	msg1, _ := hybridMsg1(t, ca, initiator)
-	var h header.H
-	require.NoError(t, h.Parse(msg1))
 	in := inboundInfo{fragmented: true, validated: true}
-	hm.kem.handleMsg1(direct, msg1, &h, in)
+	hm.kem.handleMsg1(direct, msg1, in)
 	require.Equal(t, 1, pendingResponders(hm))
 	require.NotEmpty(t, conn.take())
 	var pending *kemResponder
@@ -285,7 +284,7 @@ func TestHybridRepeatChecksPeer(t *testing.T) {
 		pending = pr
 	}
 
-	hm.kem.handleMsg1(denied, msg1, &h, in)
+	hm.kem.handleMsg1(denied, msg1, in)
 	assert.Empty(t, conn.take(), "a reassembled repeat from a denied address gets no answer")
 
 	s, err := fragment.NewSender(msg1, 777)
@@ -632,9 +631,7 @@ func TestHybridResponderMsg4(t *testing.T) {
 		hm.kem.frag.Store(&fragmentConfig{mode: mode, repairDelay: 20 * time.Millisecond})
 
 		msg1, im := hybridMsg1(t, ca, initiator)
-		var h1 header.H
-		require.NoError(t, h1.Parse(msg1))
-		hm.kem.handleMsg1(via, msg1, &h1, inboundInfo{validated: true})
+		hm.kem.handleMsg1(via, msg1, inboundInfo{validated: true})
 
 		sentMsg2 := conn.take()
 		var msg2 []byte
@@ -797,9 +794,7 @@ func TestHybridResponderMsg4(t *testing.T) {
 		msg1, err := im.Initiate(nil)
 		require.NoError(t, err)
 
-		var h1 header.H
-		require.NoError(t, h1.Parse(msg1))
-		hm.ix.beginHandshake(via, msg1, &h1)
+		hm.ix.beginHandshake(via, msg1)
 
 		require.NotNil(t, hm.mainHostMap.QueryVpnAddr(initAddr), "ix_psk0 tunnel is up")
 		sent := conn.take()
@@ -827,9 +822,7 @@ func TestHybridResponderConcurrentMsg1Lookup(t *testing.T) {
 		hm.kem.frag.Store(&fragmentConfig{mode: fragmentNever})
 
 		msg1, im := hybridMsg1(t, ca, initiator)
-		var h1 header.H
-		require.NoError(t, h1.Parse(msg1))
-		hm.kem.handleMsg1(via, msg1, &h1, inboundInfo{validated: true})
+		hm.kem.handleMsg1(via, msg1, inboundInfo{validated: true})
 
 		sentMsg2 := conn.take()
 		require.Len(t, sentMsg2, 1)
@@ -901,9 +894,7 @@ func TestHybridMsg1DoesNotPoisonRemoteList(t *testing.T) {
 
 	// Deliver an unauthenticated msg1 from attackerRemote claiming initAddr.
 	msg1, im := hybridMsg1(t, ca, initiator)
-	var h1 header.H
-	require.NoError(t, h1.Parse(msg1))
-	hm.kem.handleMsg1(ViaSender{UdpAddr: attackerRemote}, msg1, &h1, inboundInfo{validated: true})
+	hm.kem.handleMsg1(ViaSender{UdpAddr: attackerRemote}, msg1, inboundInfo{validated: true})
 
 	require.Equal(t, 1, pendingResponders(hm))
 	assert.Equal(t, []netip.AddrPort{realRemote}, rl.CopyAddrs(nil), "unauthenticated msg1 must not poison learned remotes")
@@ -1153,9 +1144,7 @@ func TestDualStyleCoexistence(t *testing.T) {
 	// Complete a hybrid responder handshake while an IX outbound handshake is pending.
 	via := ViaSender{UdpAddr: netip.MustParseAddrPort("192.0.2.2:4242")}
 	msg1, im := hybridMsg1(t, ca, hyInitCS)
-	var h1 header.H
-	require.NoError(t, h1.Parse(msg1))
-	hm.kem.handleMsg1(via, msg1, &h1, inboundInfo{validated: true})
+	hm.kem.handleMsg1(via, msg1, inboundInfo{validated: true})
 	require.Equal(t, 1, pendingResponders(hm))
 
 	var allIndexes []uint32

@@ -1,6 +1,7 @@
 package nebula
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"log/slog"
@@ -50,10 +51,6 @@ func newIXHandshakeManager(hm *HandshakeManager) *ixHandshakeManager {
 	}
 }
 
-func (m *ixHandshakeManager) tick(now time.Time) {
-	m.nextOutboundTimerTick(now)
-}
-
 func (m *ixHandshakeManager) nextOutboundTimerTick(now time.Time) {
 	m.OutboundHandshakeTimer.Advance(now)
 	for {
@@ -67,7 +64,7 @@ func (m *ixHandshakeManager) nextOutboundTimerTick(now time.Time) {
 
 func (m *ixHandshakeManager) handleIncoming(via ViaSender, packet []byte, h *header.H) {
 	if h.MessageCounter == 1 {
-		m.beginHandshake(via, packet, h)
+		m.beginHandshake(via, packet)
 		return
 	}
 
@@ -296,7 +293,7 @@ func (m *ixHandshakeManager) buildStage0Packet(hh *ixOutbound) bool {
 
 // beginHandshake handles an incoming IX stage-1 packet by creating a responder
 // Machine, completing the tunnel into mainHostMap, and sending msg2.
-func (m *ixHandshakeManager) beginHandshake(via ViaSender, packet []byte, _ *header.H) {
+func (m *ixHandshakeManager) beginHandshake(via ViaSender, packet []byte) {
 	hm := m.hm
 	f := hm.f
 	cs := f.pki.getCertState()
@@ -381,9 +378,7 @@ func (m *ixHandshakeManager) beginHandshake(via ViaSender, packet []byte, _ *hea
 	)
 
 	// packet aliases the listener's incoming buffer, so copy msg1 before storing.
-	msg1 := make([]byte, len(packet[header.Len:]))
-	copy(msg1, packet[header.Len:])
-	hostinfo.setHandshakeExchange(msg1, response)
+	hostinfo.setHandshakeExchange(bytes.Clone(packet[header.Len:]), response)
 
 	hostinfo.remotes = f.lightHouse.QueryCache(vpnAddrs)
 	if !via.IsRelayed {
@@ -662,8 +657,8 @@ func (m *ixHandshakeManager) complete(hh *ixOutbound, f *Interface) {
 		hostinfo.logger(hm.l).Info("New host shadows existing host remoteIndex", "collision", existingRemoteIndex.vpnAddrs)
 	}
 
-	m.unlockedDelete(hh)
 	hm.mainHostMap.unlockedAddHostInfo(hostinfo, f)
+	m.unlockedDelete(hh)
 	hm.ecmpGateways.markUp(hostinfo.vpnAddrs...)
 }
 
@@ -678,24 +673,12 @@ func (m *ixHandshakeManager) deleteHostInfo(hostinfo *HostInfo) {
 	defer m.Unlock()
 	for _, addr := range hostinfo.vpnAddrs {
 		if cur, ok := m.vpnIps[addr]; ok && cur.hostinfo == hostinfo {
-			delete(m.vpnIps, addr)
+			m.unlockedDelete(cur)
+			return
 		}
 	}
-	if len(m.vpnIps) == 0 {
-		m.vpnIps = map[netip.Addr]*ixOutbound{}
-	}
 	if cur, ok := m.indexes[hostinfo.localIndexId]; ok && cur.hostinfo == hostinfo {
-		delete(m.indexes, hostinfo.localIndexId)
-		m.hm.pendingIndexes.CompareAndDelete(hostinfo.localIndexId, cur)
-	}
-	if len(m.indexes) == 0 {
-		m.indexes = map[uint32]*ixOutbound{}
-	}
-	if m.hm.l.Enabled(context.Background(), slog.LevelDebug) {
-		m.hm.l.Debug("Pending hostmap hostInfo deleted",
-			"hostMap", map[string]any{"mapTotalSize": len(m.vpnIps),
-				"vpnAddrs": hostinfo.vpnAddrs, "indexNumber": hostinfo.localIndexId, "remoteIndexNumber": hostinfo.remoteIndexId},
-		)
+		m.unlockedDelete(cur)
 	}
 }
 
@@ -737,13 +720,6 @@ func (m *ixHandshakeManager) copyPending(vpnAddr netip.Addr) *ControlHostInfo {
 	return &ch
 }
 
-func (m *ixHandshakeManager) queryVpnAddr(vpnIp netip.Addr) *HostInfo {
-	if hh := m.queryVpnIp(vpnIp); hh != nil {
-		return hh.hostinfo
-	}
-	return nil
-}
-
 func (m *ixHandshakeManager) queryVpnIp(vpnIp netip.Addr) *ixOutbound {
 	m.RLock()
 	defer m.RUnlock()
@@ -754,13 +730,6 @@ func (m *ixHandshakeManager) queryIndex(index uint32) *ixOutbound {
 	m.RLock()
 	defer m.RUnlock()
 	return m.indexes[index]
-}
-
-func (m *ixHandshakeManager) queryIndexHostInfo(index uint32) *HostInfo {
-	if hh := m.queryIndex(index); hh != nil {
-		return hh.hostinfo
-	}
-	return nil
 }
 
 func (m *ixHandshakeManager) forEachVpnAddr(f controlEach) {

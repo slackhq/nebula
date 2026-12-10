@@ -112,7 +112,7 @@ func newFragTestManager(t *testing.T) (*HandshakeManager, *fragRecordingConn) {
 	// A Test sent to a tunnel by a repeat that moves it to a preferred remote looks these up.
 	hm.f.tryPromoteEvery.Store(defaultPromoteEvery)
 	hm.f.reQueryEvery.Store(defaultReQueryEvery)
-	t.Cleanup(hm.stopFragmentTransport)
+	t.Cleanup(func() { hm.kem.stopped.Store(true) })
 	return hm, conn
 }
 
@@ -190,11 +190,11 @@ func TestFragmentConfig(t *testing.T) {
 		res := c.ReloadConfigString("handshakes: {fragment: always, repair_delay: 25ms}")
 		require.NoError(t, res.Err)
 		assert.False(t, res.Failed)
-		assert.Equal(t, fragmentConfig{mode: fragmentAlways, repairDelay: 25 * time.Millisecond}, *hm.kem.fragConfig())
+		assert.Equal(t, fragmentConfig{mode: fragmentAlways, repairDelay: 25 * time.Millisecond}, *hm.kem.frag.Load())
 
 		res = c.ReloadConfigString("handshakes: {fragment: always}")
 		require.NoError(t, res.Err)
-		assert.Equal(t, hm.config.tryInterval/repairDelayDivisor, hm.kem.fragConfig().repairDelay, "unset, it follows the retry interval in effect")
+		assert.Equal(t, hm.config.tryInterval/repairDelayDivisor, hm.kem.frag.Load().repairDelay, "unset, it follows the retry interval in effect")
 
 		res = c.ReloadConfigString("handshakes: {fragment: always, repair_delay: -1ms}")
 		require.NoError(t, res.Err)
@@ -203,7 +203,7 @@ func TestFragmentConfig(t *testing.T) {
 		res = c.ReloadConfigString("handshakes: {fragment: sometimes}")
 		require.NoError(t, res.Err)
 		assert.True(t, res.Failed, "a bad mode fails the reload")
-		assert.Equal(t, fragmentAlways, hm.kem.fragConfig().mode, "and keeps what was running")
+		assert.Equal(t, fragmentAlways, hm.kem.frag.Load().mode, "and keeps what was running")
 	})
 }
 
@@ -1059,7 +1059,7 @@ func TestSendFragmentedDelayedRepair(t *testing.T) {
 	assert.Equal(t, int64(1), counter.Count()-before, "and not counted")
 
 	// Nothing goes out after the transport stops.
-	hm.stopFragmentTransport()
+	hm.kem.stopped.Store(true)
 	before = counter.Count()
 	require.NoError(t, hm.kem.sendFragmented(now, later, send, hm.kem.responderRepairWanted(pr)))
 	assert.Len(t, conn.take(), 1)
