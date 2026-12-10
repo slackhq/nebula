@@ -18,8 +18,7 @@ import (
 type ixOutbound struct {
 	HandshakeHostInfo
 
-	ready  bool   // Has stage0 been built
-	stage0 []byte // Initiator's msg1 packet, resent on each retry
+	stage0 []byte // Initiator's msg1 packet, nil until built, resent on each retry
 }
 
 // ixHandshakeManager handles classical 2-message Noise IX handshakes
@@ -73,8 +72,7 @@ func (m *ixHandshakeManager) handleIncoming(via ViaSender, packet []byte, h *hea
 	}
 
 	// Continuation message must match a pending handshake by index.
-	// Anything else is an orphaned packet (e.g., late retransmit after
-	// timeout) and is dropped.
+	// Anything else is an orphaned packet (e.g., late retransmit after timeout) and is dropped.
 	if hh := m.queryIndex(h.RemoteIndex); hh != nil {
 		m.continueHandshake(via, hh, packet)
 	}
@@ -151,7 +149,7 @@ func (m *ixHandshakeManager) handleOutbound(vpnIp netip.Addr, lighthouseTriggere
 	hh.counter++
 
 	// Check if we have a handshake packet to transmit yet
-	if !hh.ready {
+	if hh.stage0 == nil {
 		if !m.buildStage0Packet(hh) {
 			m.OutboundHandshakeTimer.Add(vpnIp, hm.config.tryInterval*time.Duration(hh.counter))
 			return
@@ -252,7 +250,7 @@ func (m *ixHandshakeManager) relayEstablished(target, relayAddr netip.Addr, send
 	}
 	hh.Lock()
 	defer hh.Unlock()
-	if m.queryVpnIp(target) != hh || !hh.ready {
+	if m.queryVpnIp(target) != hh || hh.stage0 == nil {
 		return
 	}
 	hh.hostinfo.logger(m.hm.l).Info("Send handshake via new relay", "relay", relayAddr)
@@ -293,7 +291,6 @@ func (m *ixHandshakeManager) buildStage0Packet(hh *ixOutbound) bool {
 
 	hh.stage0 = msg
 	hh.machine = machine
-	hh.ready = true
 	return true
 }
 
@@ -662,9 +659,7 @@ func (m *ixHandshakeManager) complete(hh *ixOutbound, f *Interface) {
 
 	existingRemoteIndex, found := hm.mainHostMap.RemoteIndexes[hostinfo.remoteIndexId]
 	if found && existingRemoteIndex != nil {
-		hostinfo.logger(hm.l).Info("New host shadows existing host remoteIndex",
-			"collision", existingRemoteIndex.vpnAddrs,
-		)
+		hostinfo.logger(hm.l).Info("New host shadows existing host remoteIndex", "collision", existingRemoteIndex.vpnAddrs)
 	}
 
 	m.unlockedDelete(hh)

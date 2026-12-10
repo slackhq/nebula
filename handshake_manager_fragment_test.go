@@ -1100,7 +1100,6 @@ func TestRelayEstablished(t *testing.T) {
 	assert.Empty(t, sent)
 
 	ixHH.stage0 = ixStage0
-	ixHH.ready = true
 	hm.relayEstablished(target, relay, send)
 	require.Len(t, sent, 1)
 	assert.Equal(t, ixStage0, sent[0])
