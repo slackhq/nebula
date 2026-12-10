@@ -1,5 +1,5 @@
-//go:build e2e_testing
-// +build e2e_testing
+//go:build e2e_testing && !fips140v1.0
+// +build e2e_testing,!fips140v1.0
 
 package e2e
 
@@ -70,7 +70,7 @@ func (ft *fragmentTally) observe(p *udp.Packet) {
 	ft.Lock()
 	defer ft.Unlock()
 	switch {
-	case h.MessageCounter == 0 && h.Subtype == header.HandshakeIXPSK0Fragmented:
+	case h.MessageCounter == 0 && h.Subtype == header.HandshakeIX1MLKEMFragmented:
 		ft.cookies++
 	case fh != nil:
 		ft.fragments++
@@ -107,7 +107,7 @@ func routeUntilData(t *testing.T, r *router.R, to *nebula.Control, timeout time.
 	})
 }
 
-// groupsOf returns n groups of about 40 bytes each, enough of them to make a certificate bigger than one packet.
+// groupsOf returns n groups of about 40 bytes each, enough of them to make a certificate much bigger than one packet.
 func groupsOf(n int) []string {
 	groups := make([]string, n)
 	for i := range groups {
@@ -116,10 +116,10 @@ func groupsOf(n int) []string {
 	return groups
 }
 
-// newGroupsServer is a node whose certificate carries the given groups.
+// newGroupsServer is a hybrid node whose certificate carries the given groups.
 func newGroupsServer(ca cert.Certificate, caKey []byte, name, network string, groups []string, overrides m) (*nebula.Control, []netip.Prefix, netip.AddrPort) {
 	now := time.Now()
-	crt, _, keyPEM, _ := cert_test.NewTestCert(cert.Version2, cert.Curve_CURVE25519, ca, caKey, name, now, now.Add(5*time.Minute), []netip.Prefix{netip.MustParsePrefix(network)}, nil, groups)
+	crt, _, keyPEM, _ := cert_test.NewTestCert(cert.Version2, cert.Curve_Ed25519_MLKEM768_MLDSA65, ca, caKey, name, now, now.Add(5*time.Minute), []netip.Prefix{netip.MustParsePrefix(network)}, nil, groups)
 	control, vpn, udpAddr, _ := newServer([]cert.Certificate{ca}, []cert.Certificate{crt}, keyPEM, overrides)
 	return control, vpn, udpAddr
 }
@@ -128,10 +128,10 @@ func fragmentMode(mode string) m {
 	return m{"handshakes": m{"fragment": mode}}
 }
 
-// newFragmentPair builds two nodes with certificates of the given groups, me initiating to them.
+// newFragmentPair builds two hybrid nodes with certificates of the given groups, me initiating to them.
 func newFragmentPair(t *testing.T, myGroups, theirGroups []string, mine, theirs m) (myControl, theirControl *nebula.Control, myVpn, theirVpn []netip.Prefix, r *router.R) {
 	t.Helper()
-	ca, _, caKey, _ := cert_test.NewTestCaCert(cert.Version2, cert.Curve_CURVE25519, time.Now(), time.Now().Add(10*time.Minute), nil, nil, nil)
+	ca, _, caKey, _ := cert_test.NewTestCaCert(cert.Version2, cert.Curve_Ed25519_MLKEM768_MLDSA65, time.Now(), time.Now().Add(10*time.Minute), nil, nil, nil)
 	myControl, myVpn, _ = newGroupsServer(ca, caKey, "me", "10.128.0.1/24", myGroups, mine)
 	theirControl, theirVpn, theirUdp := newGroupsServer(ca, caKey, "them", "10.128.0.2/24", theirGroups, theirs)
 	myControl.InjectLightHouseAddr(theirVpn[0].Addr(), theirUdp)
@@ -160,78 +160,19 @@ func TestFragmentedHandshake_BigCerts(t *testing.T) {
 	defer r.RenderFlow()
 	tally := handshakeAndCheck(t, myControl, theirControl, myVpn, theirVpn, r)
 	assert.Positive(t, tally.fragments)
-	assert.Zero(t, tally.single, "neither message fits one packet")
 	assert.LessOrEqual(t, tally.maxFragment, fragment.MaxPacketLen)
 	myControl.Stop()
 	theirControl.Stop()
 }
 
-// Small certificates go as one packet, as before.
-func TestFragmentedHandshake_SmallCertsAuto(t *testing.T) {
-	t.Parallel()
-	myControl, theirControl, myVpn, theirVpn, r := newFragmentPair(t, nil, nil, nil, nil)
-	defer r.RenderFlow()
-	tally := handshakeAndCheck(t, myControl, theirControl, myVpn, theirVpn, r)
-	assert.Zero(t, tally.fragments)
-	assert.Positive(t, tally.single)
-	myControl.Stop()
-	theirControl.Stop()
-}
-
-// always fragments every message, and a responder answers a fragmented msg1 in fragments.
+// always fragments every handshake message (except fixed-size msg4 confirm).
 func TestFragmentedHandshake_Always(t *testing.T) {
 	t.Parallel()
 	myControl, theirControl, myVpn, theirVpn, r := newFragmentPair(t, nil, nil, fragmentMode("always"), nil)
 	defer r.RenderFlow()
 	tally := handshakeAndCheck(t, myControl, theirControl, myVpn, theirVpn, r)
 	assert.Positive(t, tally.fragments)
-	assert.Zero(t, tally.single)
-	myControl.Stop()
-	theirControl.Stop()
-}
-
-// never sends every message as one packet, as big as it is.
-func TestFragmentedHandshake_Never(t *testing.T) {
-	t.Parallel()
-	myControl, theirControl, myVpn, theirVpn, r := newFragmentPair(t, groupsOf(50), groupsOf(50), fragmentMode("never"), fragmentMode("never"))
-	defer r.RenderFlow()
-	tally := handshakeAndCheck(t, myControl, theirControl, myVpn, theirVpn, r)
-	assert.Zero(t, tally.fragments)
-	assert.Greater(t, tally.maxSingle, fragment.MaxPacketLen)
-	myControl.Stop()
-	theirControl.Stop()
-}
-
-// A node that never fragments meets an auto one as an older node would: its big msg1 goes as one packet, and a msg2
-// that fits one packet comes back as one.
-func TestFragmentedHandshake_NeverMeetsAuto(t *testing.T) {
-	t.Parallel()
-	myControl, theirControl, myVpn, theirVpn, r := newFragmentPair(t, groupsOf(50), nil, fragmentMode("never"), nil)
-	defer r.RenderFlow()
-	tally := handshakeAndCheck(t, myControl, theirControl, myVpn, theirVpn, r)
-	assert.Zero(t, tally.fragments)
-	assert.Greater(t, tally.maxSingle, fragment.MaxPacketLen, "msg1")
-	myControl.Stop()
-	theirControl.Stop()
-}
-
-// A node that never fragments does not reassemble either: an auto node's big msg1 goes to it as fragments, which it
-// drops unanswered.
-func TestFragmentedHandshake_NeverDropsFragments(t *testing.T) {
-	t.Parallel()
-	myControl, theirControl, myVpn, theirVpn, r := newFragmentPair(t, groupsOf(50), nil, nil, fragmentMode("never"))
-	defer r.RenderFlow()
-	var tally fragmentTally
-	answered := false
-	myControl.InjectTunPacket(BuildTunUDPPacket(theirVpn[0].Addr(), 80, myVpn[0].Addr(), 80, []byte("Hi from me")))
-	up := r.RouteForAllExitFuncOrTimeout(time.Second, func(p *udp.Packet, receiver *nebula.Control) router.ExitType {
-		tally.observe(p)
-		answered = answered || receiver == myControl
-		return router.KeepRouting
-	})
-	assert.False(t, up)
-	assert.Positive(t, tally.fragments, "msg1")
-	assert.False(t, answered)
+	assert.LessOrEqual(t, tally.maxFragment, fragment.MaxPacketLen)
 	myControl.Stop()
 	theirControl.Stop()
 }
@@ -241,11 +182,10 @@ func TestFragmentedHandshake_NeverDropsFragments(t *testing.T) {
 // fragments with the cookie, and gets the answer.
 func TestFragmentedHandshake_CookieForBigResponse(t *testing.T) {
 	t.Parallel()
-	myControl, theirControl, myVpn, theirVpn, r := newFragmentPair(t, nil, groupsOf(120), nil, nil)
+	myControl, theirControl, myVpn, theirVpn, r := newFragmentPair(t, nil, groupsOf(300), nil, nil)
 	defer r.RenderFlow()
 	tally := handshakeAndCheck(t, myControl, theirControl, myVpn, theirVpn, r)
 	assert.Positive(t, tally.cookies, "the responder asked for a cookie")
-	assert.Positive(t, tally.single, "the first msg1 was one packet")
 	assert.Positive(t, tally.fragments, "the retry with the cookie, and msg2")
 	myControl.Stop()
 	theirControl.Stop()
@@ -255,7 +195,7 @@ func TestFragmentedHandshake_CookieForBigResponse(t *testing.T) {
 // within that resend, rather than at its next scheduled retry.
 func TestFragmentedHandshake_CookieResendAnsweredAtOnce(t *testing.T) {
 	t.Parallel()
-	myControl, theirControl, myVpn, theirVpn, r := newFragmentPair(t, nil, groupsOf(120), fragmentMode("always"), nil)
+	myControl, theirControl, myVpn, theirVpn, r := newFragmentPair(t, nil, groupsOf(300), fragmentMode("always"), nil)
 	defer r.RenderFlow()
 
 	cookieFragments, attempt := 0, 0
@@ -293,7 +233,7 @@ func TestFragmentedHandshake_SourceQuotaFull(t *testing.T) {
 	// One fragment each of 32 two-fragment messages, the per-source quota, refreshed by nothing and never completed.
 	neighbor := netip.AddrPortFrom(myControl.GetUDPAddr().Addr(), myControl.GetUDPAddr().Port()+1)
 	for i := range 32 {
-		pkt := header.Encode(make([]byte, header.Len, header.Len+2000), header.Version, header.Handshake, header.HandshakeIXPSK0, 0, 1)
+		pkt := header.Encode(make([]byte, header.Len, header.Len+2000), header.Version, header.Handshake, header.HandshakeIX1MLKEM, 0, 1)
 		s, err := fragment.NewSender(append(pkt, make([]byte, 2000)...), uint32(0x7000_0000+i))
 		require.NoError(t, err)
 		now, _, err := s.Attempt(0)
@@ -313,7 +253,7 @@ func TestFragmentedHandshake_SourceQuotaFull(t *testing.T) {
 	theirControl.Stop()
 }
 
-// When the first msg2 is lost, the initiator's retry is reassembled and answered with the msg2 the responder already
+// When the first msg2 is lost, the initiator's retry is answered with the msg2 the responder already
 // sent, in fresh symbols, rather than starting a second handshake.
 func TestFragmentedHandshake_LostResponse(t *testing.T) {
 	t.Parallel()
@@ -356,7 +296,7 @@ func TestFragmentedHandshake_LostResponse(t *testing.T) {
 // Fragments go through relays too, and each relayed fragment fits the IPv6 minimum MTU.
 func TestFragmentedHandshake_Relayed(t *testing.T) {
 	t.Parallel()
-	ca, _, caKey, _ := cert_test.NewTestCaCert(cert.Version2, cert.Curve_CURVE25519, time.Now(), time.Now().Add(10*time.Minute), nil, nil, nil)
+	ca, _, caKey, _ := cert_test.NewTestCaCert(cert.Version2, cert.Curve_Ed25519_MLKEM768_MLDSA65, time.Now(), time.Now().Add(10*time.Minute), nil, nil, nil)
 	useRelays := m{"relay": m{"use_relays": true}}
 	amRelay := m{"relay": m{"am_relay": true}}
 	myControl, myVpn, _ := newGroupsServer(ca, caKey, "me     ", "10.128.0.1/24", groupsOf(50), useRelays)

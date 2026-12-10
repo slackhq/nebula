@@ -328,14 +328,15 @@ func TestHybridAnswersPattern(t *testing.T) {
 	assert.False(t, classical.answersPattern(via, header.HandshakeIX1MLKEM))
 	assert.False(t, classical.answersPattern(via, header.HandshakeIX1MLKEMFragmented))
 
-	// A classical node drops a hybrid msg1 fragment before it reaches the table, a hybrid node a classical one.
+	// A classical node drops a hybrid msg1 fragment before it reaches the table, a hybrid node drops a classical msg1.
 	p, h := hybridMsg1Fragment(t, 7)
 	classical.HandleIncoming(via, p, h)
 	assert.Zero(t, classical.hybrid.fragTable.Len())
-	assert.Zero(t, classical.ix.fragTable.Len())
-	p, h = msg1Fragment(t, 8, nil)
-	hybrid.HandleIncoming(via, p, h)
-	assert.Zero(t, hybrid.ix.fragTable.Len())
+	ixMsg1 := header.Encode(make([]byte, header.Len, header.Len+100), header.Version, header.Handshake, header.HandshakeIXPSK0, 0, 1)
+	ixMsg1 = append(ixMsg1, make([]byte, 100)...)
+	var ih header.H
+	require.NoError(t, ih.Parse(ixMsg1))
+	hybrid.HandleIncoming(via, ixMsg1, &ih)
 	assert.Zero(t, hybrid.hybrid.fragTable.Len())
 
 	// Hybrid fragments reach the table on a hybrid node, unless handshakes.fragment is never, as for any pattern.
@@ -783,7 +784,6 @@ func TestHybridResponderMsg4(t *testing.T) {
 
 		hm, conn := newHybridTestManager(t, ca, respCS)
 		delay := defaultHandshakeConfig.fragment.repairDelay
-		hm.ix.frag.Store(&fragmentConfig{mode: fragmentAuto, repairDelay: delay})
 
 		pool := cert.NewCAPool()
 		require.NoError(t, pool.AddCA(ca))
@@ -798,7 +798,7 @@ func TestHybridResponderMsg4(t *testing.T) {
 
 		var h1 header.H
 		require.NoError(t, h1.Parse(msg1))
-		hm.ix.handleMsg1(via, msg1, &h1, inboundInfo{validated: true})
+		hm.ix.beginHandshake(via, msg1, &h1)
 
 		require.NotNil(t, hm.mainHostMap.QueryVpnAddr(initAddr), "ix_psk0 tunnel is up")
 		sent := conn.take()
@@ -1152,10 +1152,17 @@ func TestDualStyleCoexistence(t *testing.T) {
 	hm.HandleIncoming(via, msg3, &h3)
 	require.NotNil(t, hm.mainHostMap.QueryVpnAddr(netip.MustParseAddr("10.0.0.2")))
 
-	// IX's alreadyAnswered must not match Hybrid's (msg3, msg4) exchange on mainHostMap.
-	existingIX, respIX := hm.ix.alreadyAnswered(netip.MustParseAddr("10.0.0.2"), msg3[header.Len:])
-	assert.Nil(t, existingIX)
-	assert.Nil(t, respIX)
+	// IX's CheckAndComplete must not treat Hybrid's (msg3, msg4) exchange on mainHostMap as an IX msg1 repeat.
+	fakeIX := &HostInfo{
+		localIndexId:      123456,
+		remoteIndexId:     777,
+		lastHandshakeTime: 0,
+		vpnAddrs:          []netip.Addr{netip.MustParseAddr("10.0.0.2")},
+		ConnectionState:   &ConnectionState{},
+	}
+	fakeIX.setHandshakeExchange(msg3[header.Len:], header.Encode(make([]byte, header.Len), header.Version, header.Handshake, header.HandshakeIXPSK0, 777, 2))
+	_, err = hm.CheckAndComplete(fakeIX, hm.f)
+	assert.NotErrorIs(t, err, ErrAlreadySeen)
 
 	// ECMP stays up if one manager times out while the other still has a pending attempt for the same gateway.
 	sharedGW := netip.MustParseAddr("10.0.0.50")

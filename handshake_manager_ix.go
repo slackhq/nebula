@@ -1,7 +1,6 @@
 package nebula
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"log/slog"
@@ -12,80 +11,72 @@ import (
 
 	"github.com/slackhq/nebula/cert"
 	"github.com/slackhq/nebula/handshake"
-	"github.com/slackhq/nebula/handshake/fragment"
 	"github.com/slackhq/nebula/header"
 )
 
+// ixOutbound is a pending classical 2-message Noise IX initiator handshake.
+type ixOutbound struct {
+	HandshakeHostInfo
+
+	ready  bool   // Has stage0 been built
+	stage0 []byte // Initiator's msg1 packet, resent on each retry
+}
+
 // ixHandshakeManager handles classical 2-message Noise IX handshakes
-// (HandshakeIXPSK0 / HandshakeIXPSK0Fragmented).
+// (HandshakeIXPSK0), matching the pre-fragmentation IX behavior of f3552b53
+// plus immediate send on relay establishment (#2088).
 //
-// Outbound initiators are tracked in vpnIps and indexes (1:1 once msg1 is built).
-// Responders are stateless in this manager: a valid msg1 completes directly into mainHostMap
-// and caches (msg1, msg2) on the resulting HostInfo for repeat detection.
+// Outbound initiators are tracked in vpnIps and indexes (1:1 once stage0 is
+// built). Responders are stateless in this manager: a valid msg1 completes
+// directly into mainHostMap and caches (msg1, msg2) on the resulting HostInfo
+// for repeat detection.
 type ixHandshakeManager struct {
 	hm *HandshakeManager
 
 	// Mutex for interacting with vpnIps and indexes.
 	// Lock order: hh.Lock -> mainHostMap -> ix.Lock -> lightHouse -> RemoteList.
 	sync.RWMutex
-	vpnIps   map[netip.Addr]*HandshakeHostInfo
-	indexes  map[uint32]*HandshakeHostInfo
-	attempts uint64
+	vpnIps  map[netip.Addr]*ixOutbound
+	indexes map[uint32]*ixOutbound
 
-	OutboundHandshakeTimer *LockingTimerWheel[outboundRetry]
-
-	fragTransport
+	OutboundHandshakeTimer *LockingTimerWheel[netip.Addr]
 }
 
 func newIXHandshakeManager(hm *HandshakeManager) *ixHandshakeManager {
-	m := &ixHandshakeManager{
+	return &ixHandshakeManager{
 		hm:                     hm,
-		vpnIps:                 map[netip.Addr]*HandshakeHostInfo{},
-		indexes:                map[uint32]*HandshakeHostInfo{},
-		OutboundHandshakeTimer: NewLockingTimerWheel[outboundRetry](hm.config.tryInterval, hsTimeout(hm.config.retries, hm.config.tryInterval)),
+		vpnIps:                 map[netip.Addr]*ixOutbound{},
+		indexes:                map[uint32]*ixOutbound{},
+		OutboundHandshakeTimer: NewLockingTimerWheel[netip.Addr](hm.config.tryInterval, hsTimeout(hm.config.retries, hm.config.tryInterval)),
 	}
-	m.initFragmentTransport(hm.config.fragment)
-	return m
 }
 
 func (m *ixHandshakeManager) tick(now time.Time) {
 	m.nextOutboundTimerTick(now)
-	m.tickFragmentTransport(now)
 }
 
 func (m *ixHandshakeManager) nextOutboundTimerTick(now time.Time) {
 	m.OutboundHandshakeTimer.Advance(now)
 	for {
-		r, has := m.OutboundHandshakeTimer.Purge()
+		vpnIp, has := m.OutboundHandshakeTimer.Purge()
 		if !has {
 			break
 		}
-		m.handleOutbound(r, false)
+		m.handleOutbound(vpnIp, false)
 	}
 }
 
 func (m *ixHandshakeManager) handleIncoming(via ViaSender, packet []byte, h *header.H) {
-	if h.Subtype == header.HandshakeIXPSK0Fragmented {
-		if m.fragConfig().mode == fragmentNever {
-			m.hm.l.Debug("dropping fragmented handshake, handshakes.fragment is never", "from", via)
-			return
-		}
-		if msg, in, ok := m.reassemble(via, packet, h); ok {
-			m.handleMessage(via, msg, h, in)
-		}
+	if h.MessageCounter == 1 {
+		m.beginHandshake(via, packet, h)
 		return
 	}
-	m.handleMessage(via, packet, h, inboundInfo{validated: via.IsRelayed, received: len(packet)})
-}
 
-func (m *ixHandshakeManager) handleMessage(via ViaSender, packet []byte, h *header.H, in inboundInfo) {
-	switch h.MessageCounter {
-	case 1:
-		m.handleMsg1(via, packet, h, in)
-	case 2:
-		if hh := m.queryIndex(h.RemoteIndex); hh != nil {
-			m.handleMsg2(via, hh, packet)
-		}
+	// Continuation message must match a pending handshake by index.
+	// Anything else is an orphaned packet (e.g., late retransmit after
+	// timeout) and is dropped.
+	if hh := m.queryIndex(h.RemoteIndex); hh != nil {
+		m.continueHandshake(via, hh, packet)
 	}
 }
 
@@ -94,24 +85,34 @@ func (m *ixHandshakeManager) startHandshake(vpnAddr netip.Addr, cacheCb func(*Ha
 	m.Lock()
 
 	if hh, ok := m.vpnIps[vpnAddr]; ok {
+		// We are already trying to handshake with this vpn ip
 		if cacheCb != nil {
-			cacheCb(hh)
+			cacheCb(&hh.HandshakeHostInfo)
 		}
 		m.Unlock()
 		return hh.hostinfo
 	}
 
-	hh := m.unlockedNewOutbound(vpnAddr, hm.lightHouse.QueryCache([]netip.Addr{vpnAddr}), time.Now(), 0)
+	hostinfo := newOutboundHostInfo(vpnAddr, hm.lightHouse.QueryCache([]netip.Addr{vpnAddr}))
+	hh := &ixOutbound{
+		HandshakeHostInfo: HandshakeHostInfo{
+			hostinfo:  hostinfo,
+			startTime: time.Now(),
+		},
+	}
+	m.vpnIps[vpnAddr] = hh
 	hm.metricInitiated.Inc(1)
+	m.OutboundHandshakeTimer.Add(vpnAddr, hm.config.tryInterval)
 
 	if cacheCb != nil {
-		cacheCb(hh)
+		cacheCb(&hh.HandshakeHostInfo)
 	}
 
 	// If this is a static host, we don't need to wait for the HostQueryReply
-	// We can trigger the handshake right now.
+	// We can trigger the handshake right now
 	_, doTrigger := hm.lightHouse.GetStaticHostList()[vpnAddr]
 	if !doTrigger {
+		// Add any calculated remotes, and trigger early handshake if one found
 		doTrigger = hm.lightHouse.addCalculatedRemotes(vpnAddr)
 	}
 
@@ -124,99 +125,111 @@ func (m *ixHandshakeManager) startHandshake(vpnAddr netip.Addr, cacheCb func(*Ha
 
 	m.Unlock()
 	hm.lightHouse.QueryServer(vpnAddr)
-	// If this host came from a static_map hostname its addresses may have moved, retries will pick up anything new.
-	hh.hostinfo.remotes.ResolveHostnames()
-	return hh.hostinfo
+	// If this host came from a static_map hostname its addresses may have moved, retries will pick up anything new
+	hostinfo.remotes.ResolveHostnames()
+	return hostinfo
 }
 
-// unlockedNewOutbound creates and registers a new pending IX initiator handshake for vpnAddr.
-// Callers must hold m.Lock() and ensure m.vpnIps[vpnAddr] is absent.
-func (m *ixHandshakeManager) unlockedNewOutbound(vpnAddr netip.Addr, remotes *RemoteList, startTime time.Time, counter int64) *HandshakeHostInfo {
-	m.attempts++
-	hh := &HandshakeHostInfo{
-		hostinfo:  newOutboundHostInfo(vpnAddr, remotes),
-		startTime: startTime,
-		attempt:   m.attempts,
-		counter:   counter,
-	}
-	m.vpnIps[vpnAddr] = hh
-	m.OutboundHandshakeTimer.Add(outboundRetry{vpnAddr: vpnAddr, attempt: hh.attempt}, m.hm.config.tryInterval*time.Duration(max(counter, 1)))
-	return hh
-}
-
-// restartHandshake atomically replaces hh with a fresh initiator attempt carrying its
-// retry budget and queued packets, or times it out once retries are exhausted.
-// Callers must hold hh.Lock().
-func (m *ixHandshakeManager) restartHandshake(hh *HandshakeHostInfo) {
-	vpnAddr := hh.hostinfo.vpnAddrs[0]
-	if hh.counter >= m.hm.config.retries {
-		m.timeoutHandshake(hh, vpnAddr)
-		return
-	}
-
-	m.Lock()
-	if m.vpnIps[vpnAddr] != hh {
-		m.Unlock()
-		return
-	}
-	remotes := hh.hostinfo.remotes
-	m.unlockedDelete(hh)
-	newHH := m.unlockedNewOutbound(vpnAddr, remotes, hh.startTime, hh.counter)
-	newHH.initiatingVersionOverride = hh.initiatingVersionOverride
-	newHH.packetStore = hh.packetStore
-	hh.packetStore = nil
-	m.Unlock()
-
-	m.hm.lightHouse.QueryServer(vpnAddr)
-	remotes.ResolveHostnames()
-}
-
-func (m *ixHandshakeManager) handshakeForRetry(retryAttempt outboundRetry, lighthouseTriggered bool) *HandshakeHostInfo {
-	m.RLock()
-	defer m.RUnlock()
-	hh := m.vpnIps[retryAttempt.vpnAddr]
-	if hh == nil || (!lighthouseTriggered && hh.attempt != retryAttempt.attempt) {
-		return nil
-	}
-	return hh
-}
-
-func (m *ixHandshakeManager) handleOutbound(retryAttempt outboundRetry, lighthouseTriggered bool) {
-	hh := m.handshakeForRetry(retryAttempt, lighthouseTriggered)
+func (m *ixHandshakeManager) handleOutbound(vpnIp netip.Addr, lighthouseTriggered bool) {
+	hh := m.queryVpnIp(vpnIp)
 	if hh == nil {
 		return
 	}
 	hh.Lock()
 	defer hh.Unlock()
 
-	if m.queryVpnIp(retryAttempt.vpnAddr) != hh {
+	hm := m.hm
+	hostinfo := hh.hostinfo
+
+	// If we are out of time, clean up
+	if hh.counter >= hm.config.retries {
+		m.timeoutHandshake(hh, vpnIp)
 		return
 	}
 
-	if hh.counter >= m.hm.config.retries {
-		m.timeoutHandshake(hh, retryAttempt.vpnAddr)
-		return
-	}
-
+	// Increment the counter to increase our delay, linear backoff
 	hh.counter++
 
-	if hh.outbound == nil {
-		if !m.buildMsg1(hh) {
-			if hh.machine != nil {
-				// Failed after attaching the Machine; abandon immediately rather than
-				// spinning empty retries until timeout.
-				m.deleteOutbound(hh)
-				return
-			}
-			m.OutboundHandshakeTimer.Add(retryAttempt, m.hm.config.tryInterval*time.Duration(hh.counter))
+	// Check if we have a handshake packet to transmit yet
+	if !hh.ready {
+		if !m.buildStage0Packet(hh) {
+			m.OutboundHandshakeTimer.Add(vpnIp, hm.config.tryInterval*time.Duration(hh.counter))
 			return
 		}
 	}
 
-	m.retryBroadcast(hh, retryAttempt, lighthouseTriggered)
+	stage0 := hh.stage0
+	hsFields := mLogFields(uint64(hh.machine.MessageIndex()), hh.machine.Subtype())
+
+	remotes := hostinfo.remotes.CopyAddrs(hm.mainHostMap.GetPreferredRanges())
+	remotesHaveChanged := !slices.Equal(remotes, hh.lastRemotes)
+
+	// We only care about a lighthouse trigger if we have new remotes to send to.
+	// This is a very specific optimization for a fast lighthouse reply.
+	if lighthouseTriggered && !remotesHaveChanged {
+		// If we didn't return here a lighthouse could cause us to aggressively send handshakes
+		return
+	}
+
+	hh.lastRemotes = remotes
+
+	// This will generate a load of queries for hosts with only 1 ip
+	// (such as ones registered to the lighthouse with only a private IP)
+	// So we only do it one time after attempting 5 handshakes already.
+	if len(remotes) <= 1 && hh.counter == 5 {
+		hm.lightHouse.QueryServer(vpnIp)
+	}
+
+	// Send the handshake to all known ips, stage 2 takes care of assigning the hostinfo.remote based on the first to reply
+	var sentTo []netip.AddrPort
+	hostinfo.remotes.ForEach(hm.mainHostMap.GetPreferredRanges(), func(addr netip.AddrPort, _ bool) {
+		hm.messageMetrics.Tx(header.Handshake, hh.machine.Subtype(), 1)
+		err := hm.outside.WriteTo(stage0, addr)
+		if err != nil {
+			// These repeat every attempt, so match the success log below and only shout when the remotes changed
+			level := slog.LevelDebug
+			if remotesHaveChanged {
+				level = slog.LevelError
+			}
+
+			hostinfo.logger(hm.l).Log(context.Background(), level, "Failed to send handshake message",
+				"udpAddr", addr,
+				"initiatorIndex", hostinfo.localIndexId,
+				"handshake", hsFields,
+				"error", err,
+			)
+		} else {
+			sentTo = append(sentTo, addr)
+		}
+	})
+
+	// Don't be too noisy or confusing if we fail to send a handshake - if we don't get through we'll eventually log a timeout,
+	// so only log when the list of remotes has changed
+	if remotesHaveChanged {
+		hostinfo.logger(hm.l).Info("Handshake message sent",
+			"udpAddrs", sentTo,
+			"initiatorIndex", hostinfo.localIndexId,
+			"handshake", hsFields,
+		)
+	} else if hm.l.Enabled(context.Background(), slog.LevelDebug) {
+		hostinfo.logger(hm.l).Debug("Handshake message sent",
+			"udpAddrs", sentTo,
+			"initiatorIndex", hostinfo.localIndexId,
+			"handshake", hsFields,
+		)
+	}
+
+	hm.f.relayManager.StartRelays(hm.f, vpnIp, hostinfo, &hh.lastRelays, func(send func([]byte) error) error {
+		return send(stage0)
+	})
+
+	// If a lighthouse triggered this attempt then we are still in the timer wheel and do not need to re-add
+	if !lighthouseTriggered {
+		m.OutboundHandshakeTimer.Add(vpnIp, hm.config.tryInterval*time.Duration(hh.counter))
+	}
 }
 
-func (m *ixHandshakeManager) timeoutHandshake(hh *HandshakeHostInfo, vpnIp netip.Addr) {
+func (m *ixHandshakeManager) timeoutHandshake(hh *ixOutbound, vpnIp netip.Addr) {
 	hm := m.hm
 	fields := []any{
 		"udpAddrs", hh.hostinfo.remotes.CopyAddrs(hm.mainHostMap.GetPreferredRanges()),
@@ -232,11 +245,26 @@ func (m *ixHandshakeManager) timeoutHandshake(hh *HandshakeHostInfo, vpnIp netip
 	hm.maybeMarkECMPDown(vpnIp)
 }
 
-func (m *ixHandshakeManager) buildMsg1(hh *HandshakeHostInfo) bool {
-	if hh.machine != nil {
-		return false
+// relayEstablished sends the pending IX handshake through a relay that just came up (#2088).
+func (m *ixHandshakeManager) relayEstablished(target, relayAddr netip.Addr, send func([]byte) error) {
+	hh := m.queryVpnIp(target)
+	if hh == nil {
+		return
 	}
+	hh.Lock()
+	defer hh.Unlock()
+	if m.queryVpnIp(target) != hh || !hh.ready {
+		return
+	}
+	hh.hostinfo.logger(m.hm.l).Info("Send handshake via new relay", "relay", relayAddr)
+	m.hm.messageMetrics.Tx(header.Handshake, header.HandshakeIXPSK0, 1)
+	if err := send(hh.stage0); err != nil {
+		hh.hostinfo.logger(m.hm.l).Debug("Failed to send handshake via new relay", "relay", relayAddr, "error", err)
+	}
+}
 
+// buildStage0Packet creates the initial handshake packet for the initiator.
+func (m *ixHandshakeManager) buildStage0Packet(hh *ixOutbound) bool {
 	hm := m.hm
 	cs := hm.f.pki.getCertState()
 	v := selectInitVersion(cs, hh.initiatingVersionOverride, hh.hostinfo.vpnAddrs)
@@ -259,7 +287,6 @@ func (m *ixHandshakeManager) buildMsg1(hh *HandshakeHostInfo) bool {
 		return false
 	}
 
-	hh.machine = machine
 	msg, err := machine.Initiate(nil)
 	if err != nil {
 		hm.f.l.Error("Failed to initiate handshake",
@@ -267,126 +294,15 @@ func (m *ixHandshakeManager) buildMsg1(hh *HandshakeHostInfo) bool {
 		return false
 	}
 
-	outbound, err := m.newOutbound(msg, hh.hostinfo.localIndexId, nil)
-	if err != nil {
-		hm.f.l.Error("Failed to fragment handshake",
-			"vpnAddrs", hh.hostinfo.vpnAddrs, "error", err)
-		return false
-	}
-
-	hh.outbound = outbound
+	hh.stage0 = msg
+	hh.machine = machine
+	hh.ready = true
 	return true
 }
 
-func (m *ixHandshakeManager) retryBroadcast(hh *HandshakeHostInfo, retryAttempt outboundRetry, lighthouseTriggered bool) {
-	hm := m.hm
-	vpnIp := retryAttempt.vpnAddr
-	hostinfo := hh.hostinfo
-
-	remotes := hostinfo.remotes.CopyAddrs(hm.mainHostMap.GetPreferredRanges())
-	remotesHaveChanged := !slices.Equal(remotes, hh.lastRemotes)
-
-	if lighthouseTriggered && !remotesHaveChanged {
-		return
-	}
-
-	hsFields := mLogFields(uint64(hh.machine.MessageIndex()), hh.outbound.wireSubtype(hh.machine.Subtype()))
-	hh.lastRemotes = remotes
-
-	// Re-query the lighthouse once at attempt 5 if we only know <= 1 remote,
-	// in case our initial query raced with the peer registering.
-	if len(remotes) <= 1 && hh.counter == 5 {
-		hm.lightHouse.QueryServer(vpnIp)
-	}
-
-	now, later, err := hh.outbound.packets()
-	if err != nil {
-		hostinfo.logger(hm.l).Error("Failed to fragment handshake", "error", err)
-		m.OutboundHandshakeTimer.Add(retryAttempt, hm.config.tryInterval*time.Duration(hh.counter))
-		return
-	}
-
-	wanted := m.outboundRepairWanted(hh)
-	var sentTo []netip.AddrPort
-	hostinfo.remotes.ForEach(hm.mainHostMap.GetPreferredRanges(), func(addr netip.AddrPort, _ bool) {
-		sendErr := m.sendFragmented(hm, now, later, func(p []byte) error {
-			return hm.outside.WriteTo(p, addr)
-		}, wanted)
-		if sendErr != nil {
-			level := slog.LevelDebug
-			if remotesHaveChanged {
-				level = slog.LevelError
-			}
-			hostinfo.logger(hm.l).Log(context.Background(), level, "Failed to send handshake message",
-				"udpAddr", addr,
-				"initiatorIndex", hostinfo.localIndexId,
-				"handshake", hsFields,
-				"error", sendErr,
-			)
-		} else {
-			sentTo = append(sentTo, addr)
-		}
-	})
-	hm.f.relayManager.StartRelays(hm.f, vpnIp, hostinfo, &hh.lastRelays, func(send func([]byte) error) error {
-		return m.sendFragmented(hm, now, later, send, wanted)
-	})
-
-	if remotesHaveChanged {
-		hostinfo.logger(hm.l).Info("Handshake message sent",
-			"udpAddrs", sentTo,
-			"initiatorIndex", hostinfo.localIndexId,
-			"handshake", hsFields,
-		)
-	} else if hm.l.Enabled(context.Background(), slog.LevelDebug) {
-		hostinfo.logger(hm.l).Debug("Handshake message sent",
-			"udpAddrs", sentTo,
-			"initiatorIndex", hostinfo.localIndexId,
-			"handshake", hsFields,
-		)
-	}
-
-	// A lighthouse trigger doesn't remove the existing timer entry, so don't double-add.
-	if !lighthouseTriggered {
-		m.OutboundHandshakeTimer.Add(retryAttempt, hm.config.tryInterval*time.Duration(hh.counter))
-	}
-}
-
-func (m *ixHandshakeManager) outboundRepairWanted(hh *HandshakeHostInfo) func() bool {
-	idx := hh.hostinfo.localIndexId
-	return func() bool {
-		return m.queryIndex(idx) == hh
-	}
-}
-
-func (m *ixHandshakeManager) responderRepairWanted(hostinfo *HostInfo) func() bool {
-	return func() bool {
-		return m.hm.mainHostMap.QueryIndex(hostinfo.localIndexId) == hostinfo
-	}
-}
-
-func (m *ixHandshakeManager) relayEstablished(target, relayAddr netip.Addr, send func([]byte) error) {
-	hh := m.queryVpnIp(target)
-	if hh == nil {
-		return
-	}
-	hh.Lock()
-	defer hh.Unlock()
-	if m.queryVpnIp(target) != hh || hh.outbound == nil {
-		return
-	}
-	now, later, err := hh.outbound.packets()
-	if err != nil {
-		return
-	}
-	hh.hostinfo.logger(m.hm.l).Info("Send handshake via new relay", "relay", relayAddr)
-	if err := m.sendFragmented(m.hm, now, later, send, m.outboundRepairWanted(hh)); err != nil {
-		hh.hostinfo.logger(m.hm.l).Debug("Failed to send handshake via new relay", "relay", relayAddr, "error", err)
-	}
-}
-
-// handleMsg1 processes an incoming IX stage-1 packet, completes the responder
-// tunnel directly into mainHostMap, and sends msg2.
-func (m *ixHandshakeManager) handleMsg1(via ViaSender, packet []byte, _ *header.H, in inboundInfo) {
+// beginHandshake handles an incoming IX stage-1 packet by creating a responder
+// Machine, completing the tunnel into mainHostMap, and sending msg2.
+func (m *ixHandshakeManager) beginHandshake(via ViaSender, packet []byte, _ *header.H) {
 	hm := m.hm
 	f := hm.f
 	cs := f.pki.getCertState()
@@ -418,7 +334,9 @@ func (m *ixHandshakeManager) handleMsg1(via ViaSender, packet []byte, _ *header.
 		f.l.Log(context.Background(), level, "Failed to process handshake packet", "from", via, "error", err)
 		return
 	}
+
 	if result == nil {
+		f.l.Error("multi-message handshake responder is not supported", "from", via)
 		return
 	}
 
@@ -433,19 +351,6 @@ func (m *ixHandshakeManager) handleMsg1(via ViaSender, packet []byte, _ *header.
 		return
 	}
 
-	// Fast-path: answer repeats of msg1 with the original msg2 without allocating a HostInfo.
-	rawMsg1 := packet[header.Len:]
-	if existing, resp := m.alreadyAnswered(vpnAddrs[0], rawMsg1); existing != nil {
-		m.answerAlreadySeen(via, existing, resp, in)
-		return
-	}
-
-	// A reassembled msg1 is owned exclusively; an unfragmented one aliases the listener's buffer.
-	msg1 := rawMsg1
-	if !in.fragmented {
-		msg1 = bytes.Clone(msg1)
-	}
-
 	connState, err := newConnectionStateFromResult(result)
 	if err != nil {
 		f.l.Error("Discarding handshake with an invalid message index", "error", err, "vpnAddrs", vpnAddrs)
@@ -453,24 +358,17 @@ func (m *ixHandshakeManager) handleMsg1(via ViaSender, packet []byte, _ *header.
 	}
 
 	hostinfo := &HostInfo{
+		ConnectionState:   connState,
 		localIndexId:      result.LocalIndex,
 		remoteIndexId:     result.RemoteIndex,
-		lastHandshakeTime: result.HandshakeTime,
 		vpnAddrs:          vpnAddrs,
-		ConnectionState:   connState,
-		remotes:           hm.lightHouse.QueryCache(vpnAddrs),
+		lastHandshakeTime: result.HandshakeTime,
 		relayState: RelayState{
 			relays:         nil,
 			relayForByAddr: map[netip.Addr]*Relay{},
 			relayForByIdx:  map[uint32]*Relay{},
 		},
 	}
-	hostinfo.setHandshakeExchange(msg1, response)
-	if !via.IsRelayed {
-		addr := via.UdpAddr
-		hostinfo.remote.Store(&addr)
-	}
-	hostinfo.buildNetworks(f.myVpnNetworksTable, remoteCert.Certificate)
 
 	msg := "Handshake message received"
 	if !anyVpnAddrsInCommon {
@@ -483,36 +381,39 @@ func (m *ixHandshakeManager) handleMsg1(via ViaSender, packet []byte, _ *header.
 		"certVersion", remoteCert.Certificate.Version(),
 		"fingerprint", remoteCert.Fingerprint,
 		"issuer", remoteCert.Certificate.Issuer(),
-		"initiatorIndex", hostinfo.remoteIndexId,
-		"responderIndex", hostinfo.localIndexId,
+		"initiatorIndex", result.RemoteIndex,
+		"responderIndex", result.LocalIndex,
 		"handshake", mLogFields(uint64(machine.MessageIndex()), machine.Subtype()),
 	)
 
+	// packet aliases the listener's incoming buffer, so copy msg1 before storing.
+	msg1 := make([]byte, len(packet[header.Len:]))
+	copy(msg1, packet[header.Len:])
+	hostinfo.setHandshakeExchange(msg1, response)
+
+	hostinfo.remotes = f.lightHouse.QueryCache(vpnAddrs)
+	if !via.IsRelayed {
+		hostinfo.SetRemote(via.UdpAddr)
+	}
+	hostinfo.buildNetworks(f.myVpnNetworksTable, remoteCert.Certificate)
+
 	existing, err := hm.CheckAndComplete(hostinfo, f)
 	if err != nil {
-		if hm.logCheckAndCompleteError(err, existing, hostinfo, via, header.HandshakeIXPSK0, result.MessageIndex) {
-			if ex := existing.handshakeExchange.Load(); ex != nil {
-				m.answerAlreadySeen(via, existing, ex.resp, in)
-			}
-		}
+		m.handleCheckAndCompleteError(err, existing, hostinfo, via)
 		return
 	}
 
-	if !via.IsRelayed {
-		hostinfo.remotes.LearnRemote(hostinfo.vpnAddrs[0], via.UdpAddr)
-	}
-	hostinfo.remotes.RefreshFromHandshake(hostinfo.vpnAddrs)
-	if f.lightHouse.IsAnyLighthouseAddr(hostinfo.vpnAddrs) {
+	m.sendHandshakeResponse(via, response, hostinfo, false)
+	hostinfo.remotes.RefreshFromHandshake(vpnAddrs)
+
+	// Don't wait for UpdateWorker
+	if f.lightHouse.IsAnyLighthouseAddr(vpnAddrs) {
 		f.lightHouse.TriggerUpdate()
 	}
-
-	m.sendMsg2(via, response, hostinfo, false, in)
 }
 
-// handleMsg2 processes an incoming IX stage-2 packet for a pending initiator.
-// Noise IX msg2 proves possession of the responder's static key via `es`, so
-// the peer certificate is authenticated when ProcessPacket succeeds.
-func (m *ixHandshakeManager) handleMsg2(via ViaSender, hh *HandshakeHostInfo, packet []byte) {
+// continueHandshake feeds an incoming IX stage-2 packet to a pending initiator Machine.
+func (m *ixHandshakeManager) continueHandshake(via ViaSender, hh *ixOutbound, packet []byte) {
 	hm := m.hm
 	f := hm.f
 
@@ -536,7 +437,7 @@ func (m *ixHandshakeManager) handleMsg2(via ViaSender, hh *HandshakeHostInfo, pa
 		return
 	}
 
-	_, result, err := machine.ProcessPacket(nil, packet)
+	response, result, err := machine.ProcessPacket(nil, packet)
 	if err != nil {
 		if errors.Is(err, cert.ErrBlockListed) {
 			hm.metricRejectedBlocklisted.Inc(1)
@@ -551,6 +452,11 @@ func (m *ixHandshakeManager) handleMsg2(via ViaSender, hh *HandshakeHostInfo, pa
 		}
 		return
 	}
+
+	if response != nil {
+		m.sendHandshakeResponse(via, response, hostinfo, false)
+	}
+
 	if result == nil {
 		return
 	}
@@ -565,11 +471,13 @@ func (m *ixHandshakeManager) handleMsg2(via ViaSender, hh *HandshakeHostInfo, pa
 
 	remoteCert := result.RemoteCert
 	if remoteCert == nil {
-		f.l.Error("Handshake completed without peer certificate", "vpnAddrs", hostinfo.vpnAddrs, "from", via)
+		f.l.Error("Handshake completed without peer certificate",
+			"vpnAddrs", hostinfo.vpnAddrs, "from", via)
 		m.deleteOutbound(hh)
 		return
 	}
 
+	vpnNetworks := remoteCert.Certificate.Networks()
 	hostinfo.remoteIndexId = result.RemoteIndex
 	hostinfo.lastHandshakeTime = result.HandshakeTime
 
@@ -579,16 +487,38 @@ func (m *ixHandshakeManager) handleMsg2(via ViaSender, hh *HandshakeHostInfo, pa
 		hostinfo.relayState.InsertRelayTo(via.relayHI.vpnAddrs[0])
 	}
 
+	// Verify correct host responded (initiator check)
+	vpnAddrs := make([]netip.Addr, len(vpnNetworks))
+	correctHostResponded := false
+	anyVpnAddrsInCommon := false
 	hsField := mLogFields(uint64(machine.MessageIndex()), machine.Subtype())
-	vpnAddrs, anyVpnAddrsInCommon, ok := hm.extractPeerVpnAddrs(via, remoteCert, "handshake", hsField)
-	if !ok {
-		m.deleteOutbound(hh)
-		return
+	for i, network := range vpnNetworks {
+		if f.myVpnAddrsTable.Contains(network.Addr()) {
+			f.l.Error("Refusing to handshake with myself",
+				"vpnNetworks", vpnNetworks,
+				"from", via,
+				"certName", remoteCert.Certificate.Name(),
+				"certVersion", remoteCert.Certificate.Version(),
+				"fingerprint", remoteCert.Fingerprint,
+				"issuer", remoteCert.Certificate.Issuer(),
+				"handshake", hsField,
+			)
+			m.deleteOutbound(hh)
+			return
+		}
+		vpnAddrs[i] = network.Addr()
+		if hostinfo.vpnAddrs[0] == network.Addr() {
+			correctHostResponded = true
+		}
+		if f.myVpnNetworksTable.Contains(network.Addr()) {
+			anyVpnAddrsInCommon = true
+		}
 	}
-	if !slices.Contains(vpnAddrs, hostinfo.vpnAddrs[0]) {
+
+	if !correctHostResponded {
 		f.l.Info("Incorrect host responded to handshake",
 			"intendedVpnAddrs", hostinfo.vpnAddrs,
-			"haveVpnNetworks", remoteCert.Certificate.Networks(),
+			"haveVpnNetworks", vpnNetworks,
 			"from", via,
 			"certName", remoteCert.Certificate.Name(),
 			"certVersion", remoteCert.Certificate.Version(),
@@ -596,18 +526,19 @@ func (m *ixHandshakeManager) handleMsg2(via ViaSender, hh *HandshakeHostInfo, pa
 			"issuer", remoteCert.Certificate.Issuer(),
 			"handshake", hsField,
 		)
-		hostinfo.remotes.BlockRemote(via)
-		m.restartHandshake(hh)
-		// sendCloseTunnel may take the hostmap lock, so run it outside restartHandshake's lock.
+
+		m.deleteOutbound(hh)
+		m.startHandshake(hostinfo.vpnAddrs[0], func(newHH *HandshakeHostInfo) {
+			newHH.hostinfo.remotes.BlockRemote(via)
+			newHH.packetStore = hh.packetStore
+			hh.packetStore = []*cachedPacket{}
+		})
+		// sendCloseTunnel may take the hostmap lock, so it must not run under the handshake
+		// manager lock that startHandshake holds around the callback.
 		hostinfo.vpnAddrs = vpnAddrs
 		f.sendCloseTunnel(hostinfo)
 		return
 	}
-
-	hostinfo.vpnAddrs = vpnAddrs
-	hostinfo.buildNetworks(f.myVpnNetworksTable, remoteCert.Certificate)
-
-	m.complete(hh, f)
 
 	duration := time.Since(hh.startTime).Nanoseconds()
 	msg := "Handshake message received"
@@ -628,22 +559,29 @@ func (m *ixHandshakeManager) handleMsg2(via ViaSender, hh *HandshakeHostInfo, pa
 		"sentCachedPackets", len(hh.packetStore),
 	)
 
+	hostinfo.vpnAddrs = vpnAddrs
+	hostinfo.buildNetworks(f.myVpnNetworksTable, remoteCert.Certificate)
+
+	m.complete(hh, f)
+
 	hm.flushPacketStore(hostinfo, hh.packetStore)
 
 	hostinfo.remotes.RefreshFromHandshake(vpnAddrs)
 	f.metricHandshakes.Update(duration)
 
+	// Don't wait for UpdateWorker
 	if f.lightHouse.IsAnyLighthouseAddr(vpnAddrs) {
 		f.lightHouse.TriggerUpdate()
 	}
 }
 
-func (m *ixHandshakeManager) sendMsg2(via ViaSender, msg []byte, hostinfo *HostInfo, cached bool, in inboundInfo) {
+func (m *ixHandshakeManager) sendHandshakeResponse(via ViaSender, msg []byte, hostinfo *HostInfo, cached bool) {
 	if msg == nil {
 		return
 	}
-	hm := m.hm
-	f := hm.f
+
+	f := m.hm.f
+	f.messageMetrics.Tx(header.Handshake, header.MessageSubType(msg[1]), 1)
 
 	logFields := []any{
 		"vpnAddrs", hostinfo.vpnAddrs,
@@ -662,208 +600,41 @@ func (m *ixHandshakeManager) sendMsg2(via ViaSender, msg []byte, hostinfo *HostI
 		)
 	}
 
-	send, err := hm.sendTo(via)
-	if err != nil {
-		f.l.Error("Failed to send handshake message", append(logFields, "error", err)...)
-		return
-	}
-	if via.IsRelayed {
-		logFields = append(logFields, "relay", via.relayHI.vpnAddrs[0])
-		hostinfo.relayState.InsertRelayTo(via.relayHI.vpnAddrs[0])
-		via.relayHI.relayState.UpdateRelayForByIdxState(via.relay.LocalIndex, Established)
-	} else {
-		logFields = append(logFields, "from", via)
-	}
-
-	cookieSent, err := m.transmitResponse(hm, via, msg, hostinfo.localIndexId, hostinfo.remoteIndexId, &hostinfo.handshakeNextSymbol, send, in, m.responderRepairWanted(hostinfo))
-	if err != nil {
-		f.l.Error("Failed to send handshake message", append(logFields, "error", err)...)
-		return
-	}
-	if cookieSent {
-		f.l.Debug("Handshake response exceeds the amplification budget, asking the initiator to show its address", logFields...)
-		return
-	}
-	f.l.Info("Handshake message sent", logFields...)
-}
-
-func (m *ixHandshakeManager) answerAlreadySeen(via ViaSender, existing *HostInfo, msg2 []byte, in inboundInfo) {
-	if msg2 == nil {
-		return
-	}
-	if existing.ConnectionState.heardFromPeer(2) {
-		return
-	}
-	if !m.hm.allowRemote(via, existing.vpnAddrs) {
-		return
-	}
-	if existing.SetRemoteIfPreferred(m.hm.mainHostMap, via) {
-		m.hm.f.SendMessageToVpnAddr(header.Test, header.TestRequest, existing.vpnAddrs[0], []byte(""), make([]byte, 12, 12), make([]byte, mtu))
-	}
-	m.sendMsg2(via, msg2, existing, true, in)
-}
-
-func (m *ixHandshakeManager) alreadyAnswered(addr netip.Addr, msg1 []byte) (*HostInfo, []byte) {
-	m.hm.mainHostMap.RLock()
-	defer m.hm.mainHostMap.RUnlock()
-	for _, hostinfo := range m.hm.mainHostMap.unlockedGetHostList(addr) {
-		if ex := hostinfo.handshakeExchange.Load(); ex != nil && ex.subtype() == header.HandshakeIXPSK0 && bytes.Equal(ex.req, msg1) {
-			return hostinfo, ex.resp
-		}
-	}
-	return nil, nil
-}
-
-// Fragmentation & cookie handling for IX
-
-func (m *ixHandshakeManager) reassemble(via ViaSender, packet []byte, h *header.H) (msg []byte, in inboundInfo, ok bool) {
-	if h.MessageCounter == fragCookieCounter {
-		m.handleCookie(via, packet, h)
-		return nil, in, false
-	}
-
-	fh, sym, err := fragment.Parse(packet[header.Len:])
-	if err != nil {
-		m.hm.l.Debug("dropping malformed handshake fragment", "from", via, "error", err)
-		return nil, in, false
-	}
-
-	switch h.MessageCounter {
-	case 1:
-		now := time.Now()
-		key, src := fragKeyFor(via, fh.FragID)
-		if m.answerRepeatMsg1(via, fh, sym, len(packet), now) {
-			return nil, in, false
-		}
-		validated := via.IsRelayed || (fh.HasCookie() && m.cookies.valid(key, fh.Cookie, now))
-		if validated && !via.IsRelayed {
-			src = fragSource{addr: via.UdpAddr}
-		}
-		if m.fragTable.Load() >= fragCookieLoad && !validated {
-			m.sendCookie(m.hm, via, h.Subtype, fh.FragID, key, len(packet), now)
-			return nil, in, false
-		}
-		res, err := m.fragTable.Add(key, src, now, fh, sym)
-		if errors.Is(err, fragment.ErrSourceQuota) && !validated {
-			m.sendCookie(m.hm, via, h.Subtype, fh.FragID, key, len(packet), now)
-			return nil, in, false
-		}
+	if !via.IsRelayed {
+		fields := append(logFields, "from", via)
+		err := f.outside.WriteTo(msg, via.UdpAddr)
 		if err != nil {
-			m.hm.l.Debug("dropping handshake fragment", "from", via, "error", err)
-			return nil, in, false
+			f.l.Error("Failed to send handshake message", append(fields, "error", err)...)
+		} else {
+			f.l.Info("Handshake message sent", fields...)
 		}
-		if res == nil {
-			return nil, in, false
-		}
-		in = inboundInfo{fragmented: true, validated: validated, received: res.Received}
-		return reassembled(h, res.Packet), in, true
-
-	case 2:
-		if hh := m.queryIndex(h.RemoteIndex); hh != nil {
-			msg, ok = m.collectMsg2Fragment(via, hh, h, fh, sym)
-			return msg, inboundInfo{fragmented: true}, ok
-		}
-		return nil, in, false
-
-	default:
-		return nil, in, false
-	}
-}
-
-func (m *ixHandshakeManager) answerRepeatMsg1(via ViaSender, fh fragment.Header, sym []byte, received int, now time.Time) bool {
-	hostinfo := m.hm.mainHostMap.QueryReverseIndex(fh.FragID)
-	if hostinfo == nil {
-		return false
-	}
-	ex := hostinfo.handshakeExchange.Load()
-	if ex == nil || ex.subtype() != header.HandshakeIXPSK0 || !fragment.Matches(ex.req, fh, sym) {
-		return false
-	}
-	l, err := fh.Layout()
-	if err != nil {
-		return false
-	}
-	key, _ := fragKeyFor(via, fh.FragID)
-	got, answer := m.fragTable.Repeat(key, now, received, l.K)
-	if !answer {
-		return true
-	}
-	validated := via.IsRelayed || (fh.HasCookie() && m.cookies.valid(key, fh.Cookie, now))
-	m.answerAlreadySeen(via, hostinfo, ex.resp, inboundInfo{fragmented: true, validated: validated, received: got})
-	return true
-}
-
-func (m *ixHandshakeManager) collectMsg2Fragment(via ViaSender, hh *HandshakeHostInfo, h *header.H, fh fragment.Header, sym []byte) ([]byte, bool) {
-	hh.Lock()
-	defer hh.Unlock()
-	if m.queryIndex(hh.hostinfo.localIndexId) != hh || hh.machine == nil {
-		return nil, false
-	}
-	assembler := hh.slotFor(fh)
-	if assembler == nil {
-		return nil, false
-	}
-	ready, err := assembler.Add(fh, sym)
-	if err != nil || !ready {
-		return nil, false
-	}
-	pkt, err := assembler.Decode(make([]byte, header.Len))
-	hh.dropSlot(assembler)
-	if err != nil {
-		m.hm.l.Debug("failed to decode handshake fragments", "from", via, "error", err)
-		return nil, false
-	}
-	return reassembled(h, pkt), true
-}
-
-func (m *ixHandshakeManager) handleCookie(via ViaSender, packet []byte, h *header.H) {
-	if len(packet) != fragCookieReplyLen {
-		return
-	}
-	hh := m.queryIndex(h.RemoteIndex)
-	if hh == nil {
-		return
-	}
-	hh.Lock()
-	defer hh.Unlock()
-	if m.queryIndex(hh.hostinfo.localIndexId) != hh || hh.outbound == nil {
-		return
-	}
-	if hh.outbound.sender == nil {
-		if err := hh.outbound.useFragments(hh.hostinfo.localIndexId); err != nil {
-			m.hm.l.Debug("Failed to fragment handshake for a cookie", "to", via, "error", err)
+	} else {
+		if via.relay == nil {
+			f.l.Error("Handshake send failed: both addr and via.relay are nil.")
 			return
 		}
+		hostinfo.relayState.InsertRelayTo(via.relayHI.vpnAddrs[0])
+		via.relayHI.relayState.UpdateRelayForByIdxState(via.relay.LocalIndex, Established)
+		f.SendVia(via.relayHI, via.relay, msg, make([]byte, 12), make([]byte, mtu), false, 0)
+		f.l.Info("Handshake message sent", append(logFields, "relay", via.relayHI.vpnAddrs[0])...)
 	}
-	var c fragment.Cookie
-	copy(c[:], packet[header.Len:])
-	hh.outbound.sender.SetCookie(c)
+}
 
-	if !via.IsRelayed && !slices.Contains(hh.lastRemotes, via.UdpAddr) {
-		return
-	}
-	now := time.Now()
-	if now.Sub(hh.cookieResendAt) < m.hm.config.tryInterval {
-		return
-	}
-	hh.cookieResendAt = now
-	pkts, later, err := hh.outbound.packets()
-	if err != nil {
-		return
-	}
-	send, err := m.hm.sendTo(via)
-	if err != nil {
-		m.hm.l.Debug("Failed to resend handshake with cookie", "to", via, "error", err)
-		return
-	}
-	if err := m.sendFragmented(m.hm, pkts, later, send, m.outboundRepairWanted(hh)); err != nil {
-		m.hm.l.Debug("Failed to resend handshake with cookie", "to", via, "error", err)
+func (m *ixHandshakeManager) handleCheckAndCompleteError(err error, existing, hostinfo *HostInfo, via ViaSender) {
+	if m.hm.logCheckAndCompleteError(err, existing, hostinfo, via, header.HandshakeIXPSK0, 1) {
+		f := m.hm.f
+		if existing.SetRemoteIfPreferred(f.hostMap, via) {
+			f.SendMessageToVpnAddr(header.Test, header.TestRequest, hostinfo.vpnAddrs[0], []byte(""), make([]byte, 12, 12), make([]byte, mtu))
+		}
+		if ex := existing.handshakeExchange.Load(); ex != nil && ex.resp != nil {
+			m.sendHandshakeResponse(via, ex.resp, existing, true)
+		}
 	}
 }
 
 // Index & map management
 
-func (m *ixHandshakeManager) allocateIndex(hh *HandshakeHostInfo) (uint32, error) {
+func (m *ixHandshakeManager) allocateIndex(hh *ixOutbound) (uint32, error) {
 	hm := m.hm
 	hm.mainHostMap.RLock()
 	defer hm.mainHostMap.RUnlock()
@@ -888,7 +659,7 @@ func (m *ixHandshakeManager) allocateIndex(hh *HandshakeHostInfo) (uint32, error
 	return 0, errors.New("failed to generate unique localIndexId")
 }
 
-func (m *ixHandshakeManager) complete(hh *HandshakeHostInfo, f *Interface) {
+func (m *ixHandshakeManager) complete(hh *ixOutbound, f *Interface) {
 	hm := m.hm
 	hostinfo := hh.hostinfo
 	hm.mainHostMap.Lock()
@@ -908,7 +679,7 @@ func (m *ixHandshakeManager) complete(hh *HandshakeHostInfo, f *Interface) {
 	hm.ecmpGateways.markUp(hostinfo.vpnAddrs...)
 }
 
-func (m *ixHandshakeManager) deleteOutbound(hh *HandshakeHostInfo) {
+func (m *ixHandshakeManager) deleteOutbound(hh *ixOutbound) {
 	m.Lock()
 	m.unlockedDelete(hh)
 	m.Unlock()
@@ -923,14 +694,14 @@ func (m *ixHandshakeManager) deleteHostInfo(hostinfo *HostInfo) {
 		}
 	}
 	if len(m.vpnIps) == 0 {
-		m.vpnIps = map[netip.Addr]*HandshakeHostInfo{}
+		m.vpnIps = map[netip.Addr]*ixOutbound{}
 	}
 	if cur, ok := m.indexes[hostinfo.localIndexId]; ok && cur.hostinfo == hostinfo {
 		delete(m.indexes, hostinfo.localIndexId)
 		m.hm.pendingIndexes.CompareAndDelete(hostinfo.localIndexId, cur)
 	}
 	if len(m.indexes) == 0 {
-		m.indexes = map[uint32]*HandshakeHostInfo{}
+		m.indexes = map[uint32]*ixOutbound{}
 	}
 	if m.hm.l.Enabled(context.Background(), slog.LevelDebug) {
 		m.hm.l.Debug("Pending hostmap hostInfo deleted",
@@ -940,7 +711,7 @@ func (m *ixHandshakeManager) deleteHostInfo(hostinfo *HostInfo) {
 	}
 }
 
-func (m *ixHandshakeManager) unlockedDelete(hh *HandshakeHostInfo) {
+func (m *ixHandshakeManager) unlockedDelete(hh *ixOutbound) {
 	hostinfo := hh.hostinfo
 	for _, addr := range hostinfo.vpnAddrs {
 		if cur, ok := m.vpnIps[addr]; ok && cur == hh {
@@ -948,14 +719,14 @@ func (m *ixHandshakeManager) unlockedDelete(hh *HandshakeHostInfo) {
 		}
 	}
 	if len(m.vpnIps) == 0 {
-		m.vpnIps = map[netip.Addr]*HandshakeHostInfo{}
+		m.vpnIps = map[netip.Addr]*ixOutbound{}
 	}
 	if cur, ok := m.indexes[hostinfo.localIndexId]; ok && cur == hh {
 		delete(m.indexes, hostinfo.localIndexId)
 		m.hm.pendingIndexes.CompareAndDelete(hostinfo.localIndexId, hh)
 	}
 	if len(m.indexes) == 0 {
-		m.indexes = map[uint32]*HandshakeHostInfo{}
+		m.indexes = map[uint32]*ixOutbound{}
 	}
 	if m.hm.l.Enabled(context.Background(), slog.LevelDebug) {
 		m.hm.l.Debug("Pending hostmap hostInfo deleted",
@@ -985,13 +756,13 @@ func (m *ixHandshakeManager) queryVpnAddr(vpnIp netip.Addr) *HostInfo {
 	return nil
 }
 
-func (m *ixHandshakeManager) queryVpnIp(vpnIp netip.Addr) *HandshakeHostInfo {
+func (m *ixHandshakeManager) queryVpnIp(vpnIp netip.Addr) *ixOutbound {
 	m.RLock()
 	defer m.RUnlock()
 	return m.vpnIps[vpnIp]
 }
 
-func (m *ixHandshakeManager) queryIndex(index uint32) *HandshakeHostInfo {
+func (m *ixHandshakeManager) queryIndex(index uint32) *ixOutbound {
 	m.RLock()
 	defer m.RUnlock()
 	return m.indexes[index]

@@ -21,12 +21,17 @@ import (
 type hybridOutbound struct {
 	HandshakeHostInfo
 
+	attempt  uint64           // Monotonic outbound attempt ID
+	outbound *outboundMessage // Current outbound message (msg1 broadcast or msg3 on return path)
+
 	// ignoredRemotes are UDP addresses skipped for this handshake attempt after an
 	// unauthenticated wrong-host or self-cert msg2 (IX1+MLKEM msg2 does not yet
 	// prove possession of the responder's static key). Kept per-attempt rather than
 	// calling RemoteList.BlockRemote so a spoofed msg2 cannot permanently blackhole
 	// a real peer's address in the shared RemoteList.
 	ignoredRemotes []netip.AddrPort
+
+	fragPeerState
 }
 
 // awaitingMsg4 reports whether the initiator has processed a valid msg2 and is
@@ -228,9 +233,9 @@ func (m *hybridHandshakeManager) unlockedNewOutbound(vpnAddr netip.Addr, remotes
 		HandshakeHostInfo: HandshakeHostInfo{
 			hostinfo:  newOutboundHostInfo(vpnAddr, remotes),
 			startTime: startTime,
-			attempt:   m.attempts,
 			counter:   counter,
 		},
+		attempt: m.attempts,
 	}
 	m.outboundByVpn[vpnAddr] = hh
 	m.OutboundHandshakeTimer.Add(outboundRetry{vpnAddr: vpnAddr, attempt: hh.attempt}, m.hm.config.tryInterval*time.Duration(max(counter, 1)))

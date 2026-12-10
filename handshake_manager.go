@@ -116,7 +116,6 @@ type HandshakeHostInfo struct {
 	sync.Mutex
 
 	startTime                 time.Time        // Time that we first started trying with this handshake
-	attempt                   uint64           // Monotonic outbound attempt ID
 	initiatingVersionOverride cert.Version     // Optional non-default cert version for this handshake
 	counter                   int64            // Number of times the current outbound message has been tried
 	lastRemotes               []netip.AddrPort // Remotes sent to during the previous broadcast attempt
@@ -125,9 +124,6 @@ type HandshakeHostInfo struct {
 
 	hostinfo *HostInfo
 	machine  *handshake.Machine
-	outbound *outboundMessage // Current outbound message, resent on each retry
-
-	fragPeerState
 }
 
 func (hh *HandshakeHostInfo) cachePacket(l *slog.Logger, t header.MessageType, st header.MessageSubType, packet []byte, f packetCallback, m *cachedPacketMetrics) {
@@ -266,7 +262,7 @@ func (hm *HandshakeManager) Run(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case vpnIP := <-hm.trigger:
-			hm.ix.handleOutbound(outboundRetry{vpnAddr: vpnIP}, true)
+			hm.ix.handleOutbound(vpnIP, true)
 			hm.hybrid.handleOutbound(outboundRetry{vpnAddr: vpnIP}, true)
 		case now := <-clockSource.C:
 			hm.ix.tick(now)
@@ -281,7 +277,6 @@ func (hm *HandshakeManager) NextOutboundHandshakeTimerTick(now time.Time) {
 }
 
 func (hm *HandshakeManager) stopFragmentTransport() {
-	hm.ix.stopFragmentTransport()
 	hm.hybrid.stopFragmentTransport()
 }
 
@@ -303,8 +298,7 @@ func (hm *HandshakeManager) reloadFragment(c *config.C, r *config.Reload) {
 		r.Failed()
 		return
 	}
-	old := hm.ix.fragConfig()
-	hm.ix.frag.Store(&cfg)
+	old := hm.hybrid.fragConfig()
 	hm.hybrid.frag.Store(&cfg)
 	hm.l.Info("Handshake fragment settings changed",
 		"fragment", cfg.mode.String(), "oldFragment", old.mode.String(),
@@ -322,7 +316,7 @@ func (hm *HandshakeManager) HandleIncoming(via ViaSender, packet []byte, h *head
 	}
 
 	switch h.Subtype {
-	case header.HandshakeIXPSK0, header.HandshakeIXPSK0Fragmented:
+	case header.HandshakeIXPSK0:
 		if h.MessageCounter == 1 && !hm.acceptsMsg1(via, h) {
 			return
 		}

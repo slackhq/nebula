@@ -24,7 +24,6 @@ func outboundTestHandshake(t *testing.T, hm *HandshakeManager, target netip.Addr
 	var sent [][]byte
 	hh := &hybridOutbound{
 		HandshakeHostInfo: HandshakeHostInfo{
-			attempt: 1,
 			counter: 1,
 			machine: testMachine(t, true),
 			hostinfo: &HostInfo{
@@ -32,11 +31,12 @@ func outboundTestHandshake(t *testing.T, hm *HandshakeManager, target netip.Addr
 				localIndexId: 99,
 				remotes:      hm.lightHouse.QueryCache([]netip.Addr{target}),
 			},
-			outbound: &outboundMessage{msg: msg, sendOnReturnPath: func(p []byte) error {
-				sent = append(sent, p)
-				return nil
-			}},
 		},
+		attempt: 1,
+		outbound: &outboundMessage{msg: msg, sendOnReturnPath: func(p []byte) error {
+			sent = append(sent, p)
+			return nil
+		}},
 	}
 	hm.hybrid.outboundByIndex[99] = hh
 	hm.pendingIndexes.Store(uint32(99), hh)
@@ -186,45 +186,58 @@ func TestAwaitingMsg4(t *testing.T) {
 }
 
 func TestBuildInitialPacketFailure(t *testing.T) {
+	if !cert.Curve_Ed25519_MLKEM768_MLDSA65.Known() {
+		t.Skip("Ed25519_MLKEM768_MLDSA65 curve not compiled in this build")
+	}
 	target := netip.MustParseAddr("10.0.0.2")
 
 	t.Run("missing credential keeps retrying", func(t *testing.T) {
 		hm, _ := newFragTestManager(t)
 		hm.f.pki.cs.Store(&CertState{initiatingVersion: cert.Version2})
 
-		hh := &HandshakeHostInfo{
-			attempt:  1,
-			hostinfo: &HostInfo{vpnAddrs: []netip.Addr{target}, remotes: hm.lightHouse.QueryCache([]netip.Addr{target})},
+		hh := &hybridOutbound{
+			HandshakeHostInfo: HandshakeHostInfo{
+				hostinfo: &HostInfo{vpnAddrs: []netip.Addr{target}, remotes: hm.lightHouse.QueryCache([]netip.Addr{target})},
+			},
+			attempt: 1,
 		}
-		hm.ix.vpnIps[target] = hh
+		hm.hybrid.outboundByVpn[target] = hh
 		retry := outboundRetry{vpnAddr: target, attempt: 1}
 
-		hm.ix.handleOutbound(retry, false)
-		assert.Same(t, hh, hm.ix.queryVpnIp(target), "handshake stays pending to retry")
+		hm.hybrid.handleOutbound(retry, false)
+		assert.Same(t, hh, hm.hybrid.queryOutboundByVpn(target), "handshake stays pending to retry")
 		assert.Nil(t, hh.machine)
-		assert.Equal(t, 1, testCountTimerWheelEntries(hm.ix.OutboundHandshakeTimer))
+		assert.Equal(t, 1, testCountTimerWheelEntries(hm.hybrid.OutboundHandshakeTimer))
 	})
 
 	t.Run("fatal failure after machine is attached abandons immediately", func(t *testing.T) {
+		ca, _, caKey, _ := cert_test.NewTestCaCert(cert.Version2, cert.Curve_Ed25519_MLKEM768_MLDSA65, time.Time{}, time.Time{}, nil, nil, nil)
+		c, _, keyPEM, _ := cert_test.NewTestCert(cert.Version2, cert.Curve_Ed25519_MLKEM768_MLDSA65, ca, caKey, "me", time.Time{}, time.Time{}, []netip.Prefix{netip.MustParsePrefix("10.0.0.1/24")}, nil, nil)
+		key, _, curve, err := cert.UnmarshalPrivateKeyFromPEM(keyPEM)
+		require.NoError(t, err)
+		cs, err := newCertState(cert.Version2, nil, c, false, curve, key, "aes")
+		require.NoError(t, err)
+
 		hm, _ := newFragTestManager(t)
-		cs := hm.f.pki.getCertState()
 		badCred := *cs.v2Credential
 		// Oversized cert bytes exceed Noise's max message size, causing machine.Initiate(nil) to fail
 		// after hh.machine is attached.
 		badCred.Bytes = make([]byte, 70000)
 		hm.f.pki.cs.Store(&CertState{initiatingVersion: cert.Version2, v2Credential: &badCred})
 
-		hh := &HandshakeHostInfo{
-			attempt:  1,
-			hostinfo: &HostInfo{vpnAddrs: []netip.Addr{target}, remotes: hm.lightHouse.QueryCache([]netip.Addr{target})},
+		hh := &hybridOutbound{
+			HandshakeHostInfo: HandshakeHostInfo{
+				hostinfo: &HostInfo{vpnAddrs: []netip.Addr{target}, remotes: hm.lightHouse.QueryCache([]netip.Addr{target})},
+			},
+			attempt: 1,
 		}
-		hm.ix.vpnIps[target] = hh
+		hm.hybrid.outboundByVpn[target] = hh
 		retry := outboundRetry{vpnAddr: target, attempt: 1}
 
-		hm.ix.handleOutbound(retry, false)
+		hm.hybrid.handleOutbound(retry, false)
 		assert.NotNil(t, hh.machine, "machine was attached before failure")
-		assert.Nil(t, hm.ix.queryVpnIp(target), "pending handshake deleted immediately")
-		assert.Empty(t, hm.ix.indexes, "allocated index cleaned up")
-		assert.Zero(t, testCountTimerWheelEntries(hm.ix.OutboundHandshakeTimer), "not re-added to timer wheel")
+		assert.Nil(t, hm.hybrid.queryOutboundByVpn(target), "pending handshake deleted immediately")
+		assert.Empty(t, hm.hybrid.outboundByIndex, "allocated index cleaned up")
+		assert.Zero(t, testCountTimerWheelEntries(hm.hybrid.OutboundHandshakeTimer), "not re-added to timer wheel")
 	})
 }

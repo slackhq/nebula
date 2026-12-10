@@ -265,10 +265,6 @@ type HostInfo struct {
 	// responder hostinfo, used to detect and re-answer repeated initiator messages.
 	handshakeExchange atomic.Pointer[handshakeExchange]
 
-	// handshakeNextSymbol is the next fragment symbol index a responder offers when it resends a fragmented
-	// handshake response, so every resend carries symbols it has not sent before.
-	handshakeNextSymbol atomic.Uint32
-
 	// nextLHQuery is the earliest we can ask the lighthouse for new information.
 	// This is used to limit lighthouse re-queries in chatty clients
 	nextLHQuery atomic.Int64

@@ -288,19 +288,19 @@ func TestBlocklistedHandshakeLogLevelAndCounter(t *testing.T) {
 
 	h := &header.H{}
 	require.NoError(t, h.Parse(packet))
-	hm.ix.handleMsg1(via, packet, h, inboundInfo{})
+	hm.ix.beginHandshake(via, packet, h)
 	entry := findEntry(t, handler.entries, "Failed to process handshake packet")
 	assert.Equal(t, slog.LevelDebug, entry.Level)
 	require.ErrorIs(t, entry.Attrs["error"].(error), cert.ErrBlockListed)
 	assert.Equal(t, int64(1), hm.metricRejectedBlocklisted.Count())
 
 	handler.entries = nil
-	hm.ix.handleMsg1(via, nil, h, inboundInfo{})
+	hm.ix.beginHandshake(via, nil, h)
 	entry = findEntry(t, handler.entries, "Failed to process handshake packet")
 	assert.Equal(t, slog.LevelError, entry.Level)
 	assert.Equal(t, int64(1), hm.metricRejectedBlocklisted.Count())
 
-	// The initiator sees the same rejection in handleMsg2, after a
+	// The initiator sees the same rejection in continueHandshake, after a
 	// responder has accepted its first packet and sent a valid reply.
 	cleanPool := ct.NewTestCAPool(ca)
 	responder, err := handshake.NewMachine(cert.Version2,
@@ -320,14 +320,16 @@ func TestBlocklistedHandshakeLogLevelAndCounter(t *testing.T) {
 	initiatingHM := NewHandshakeManager(logger, nil, nil, nil, defaultHandshakeConfig)
 	initiatingHM.metricRejectedBlocklisted = metrics.NewCounter()
 	initiatingHM.f = &Interface{l: logger}
-	hh := &HandshakeHostInfo{
-		machine:  initiator,
-		hostinfo: &HostInfo{localIndexId: 1, vpnAddrs: []netip.Addr{netip.MustParseAddr("10.0.0.2")}},
+	hh := &ixOutbound{
+		HandshakeHostInfo: HandshakeHostInfo{
+			machine:  initiator,
+			hostinfo: &HostInfo{localIndexId: 1, vpnAddrs: []netip.Addr{netip.MustParseAddr("10.0.0.2")}},
+		},
 	}
 	initiatingHM.ix.indexes[1] = hh
 	initiatingHM.pendingIndexes.Store(uint32(1), hh)
 	via.IsRelayed = true // skip the remote allow list before certificate validation
-	initiatingHM.ix.handleMsg2(via, hh, response)
+	initiatingHM.ix.continueHandshake(via, hh, response)
 	assert.Equal(t, int64(1), initiatingHM.metricRejectedBlocklisted.Count())
 	assert.True(t, initiator.Failed())
 	assert.Empty(t, initiatingHM.ix.indexes, "a handshake whose Machine failed is no longer pending")
@@ -419,10 +421,22 @@ func TestECMPGateways(t *testing.T) {
 	assert.Len(t, g.up, 1)
 }
 
-// A retry left in the timer wheel by an ended attempt must not make the next attempt to the same host send msg1 twice
-// in one tick.
+// A retry left in the timer wheel by an ended hybrid attempt must not make the next attempt to the same host send msg1
+// twice in one tick.
 func TestEndedAttemptRetryIgnored(t *testing.T) {
+	if !cert.Curve_Ed25519_MLKEM768_MLDSA65.Known() {
+		t.Skip("Ed25519_MLKEM768_MLDSA65 curve not compiled in this build")
+	}
+	ca, _, caKey, _ := ct.NewTestCaCert(cert.Version2, cert.Curve_Ed25519_MLKEM768_MLDSA65, time.Time{}, time.Time{}, nil, nil, nil)
+	c, _, keyPEM, _ := ct.NewTestCert(cert.Version2, cert.Curve_Ed25519_MLKEM768_MLDSA65, ca, caKey, "me", time.Time{}, time.Time{}, []netip.Prefix{netip.MustParsePrefix("10.0.0.1/24")}, nil, nil)
+	key, _, curve, err := cert.UnmarshalPrivateKeyFromPEM(keyPEM)
+	require.NoError(t, err)
+	cs, err := newCertState(cert.Version2, nil, c, false, curve, key, "aes")
+	require.NoError(t, err)
+
 	hm, conn := newFragTestManager(t)
+	hm.f.pki.cs.Store(cs)
+	hm.hybrid.frag.Store(&fragmentConfig{mode: fragmentNever})
 	hm.mainHostMap.preferredRanges.Store(&[]netip.Prefix{})
 	hm.f.relayManager = &relayManager{l: hm.l, hostmap: hm.mainHostMap}
 	vpnAddr := netip.MustParseAddr("10.0.0.2")
