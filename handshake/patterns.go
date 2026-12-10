@@ -28,7 +28,7 @@ type subtypeInfo struct {
 	// composite static keys and need certificates on a hybrid curve on both
 	// sides; every other pattern refuses them.
 	withKEM    bool
-	kemPattern noise.MLKEMPattern
+	kemPattern noise.KEMPattern
 }
 
 // validate enforces that every handshake pattern ends on a responder message
@@ -102,7 +102,7 @@ var subtypeInfos = map[header.MessageSubType]subtypeInfo{
 	// decrypts, so neither side exposes transport keys until both sides are verified.
 	header.HandshakeIX1MLKEM: {
 		withKEM:    true,
-		kemPattern: noise.MLKEMPatternIX1,
+		kemPattern: noise.KEMPatternIX1,
 		msgs: []msgFlags{
 			{expectsPayload: true, expectsCert: true},
 			{expectsPayload: true, expectsCert: true},

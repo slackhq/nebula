@@ -16,7 +16,7 @@ type curveSuite struct {
 	dhPKCS11 noise.DHFunc
 	// kem, on a hybrid curve, is the hybrid KEM its handshakes run. Its keys, the KEM key followed by the DH key, are
 	// laid out as the curve's host keys are.
-	kem noise.MLKEM
+	kem noise.KEM
 	// fragmentationRequired marks a curve with a handshake message too big to travel as one packet at all: bigger
 	// than the largest datagram nebula reads, udp.MTU. A node on such a curve has to send and reassemble fragments.
 	fragmentationRequired bool
