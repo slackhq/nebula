@@ -1550,20 +1550,15 @@ func (hm *HandshakeManager) checkInitiatorPeerCert(via ViaSender, hh *HandshakeH
 	f := hm.f
 	hostinfo := hh.hostinfo
 	hsField := m{"stage": uint64(machine.MessageIndex()), "style": header.SubTypeName(header.Handshake, machine.Subtype())}
-	restartIgnoring := func() {
-		var ignore netip.AddrPort
-		if authenticated {
-			hostinfo.remotes.BlockRemote(via)
-		} else if !via.IsRelayed {
-			ignore = via.UdpAddr
-		}
-		hm.restartHandshake(hh, ignore)
+	var ignore netip.AddrPort
+	if !authenticated && !via.IsRelayed {
+		ignore = via.UdpAddr
 	}
 
 	vpnAddrs, anyVpnAddrsInCommon, ok := hm.extractPeerVpnAddrs(via, remoteCert, "handshake", hsField)
 	if !ok {
 		if !authenticated {
-			restartIgnoring()
+			hm.restartHandshake(hh, ignore)
 		} else {
 			hm.DeleteHostInfo(hostinfo)
 		}
@@ -1582,9 +1577,12 @@ func (hm *HandshakeManager) checkInitiatorPeerCert(via ViaSender, hh *HandshakeH
 			"handshake", hsField,
 		)
 
-		restartIgnoring()
 		if authenticated {
-			// sendCloseTunnel may take the hostmap lock, so run it outside StartHandshake's lock.
+			hostinfo.remotes.BlockRemote(via)
+		}
+		hm.restartHandshake(hh, ignore)
+		if authenticated {
+			// sendCloseTunnel may take the hostmap lock, so run it outside restartHandshake's lock.
 			hostinfo.vpnAddrs = vpnAddrs
 			f.sendCloseTunnel(hostinfo)
 		}
