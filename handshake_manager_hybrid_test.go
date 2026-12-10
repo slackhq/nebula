@@ -1121,12 +1121,12 @@ func TestDualStyleCoexistence(t *testing.T) {
 		localIndexId: ixIdx,
 		vpnAddrs:     []netip.Addr{netip.MustParseAddr("10.0.0.99")},
 	}, hm.f)
-	assert.ErrorIs(t, err, ErrLocalIndexCollision)
+	require.ErrorIs(t, err, ErrLocalIndexCollision)
 	_, err = hm.CheckAndComplete(&HostInfo{
 		localIndexId: hyIdx,
 		vpnAddrs:     []netip.Addr{netip.MustParseAddr("10.0.0.98")},
 	}, hm.f)
-	assert.ErrorIs(t, err, ErrLocalIndexCollision)
+	require.ErrorIs(t, err, ErrLocalIndexCollision)
 
 	// Complete a hybrid responder handshake while an IX outbound handshake is pending.
 	via := ViaSender{UdpAddr: netip.MustParseAddrPort("192.0.2.2:4242")}
@@ -1162,7 +1162,7 @@ func TestDualStyleCoexistence(t *testing.T) {
 	}
 	fakeIX.setHandshakeExchange(msg3[header.Len:], header.Encode(make([]byte, header.Len), header.Version, header.Handshake, header.HandshakeIXPSK0, 777, 2))
 	_, err = hm.CheckAndComplete(fakeIX, hm.f)
-	assert.NotErrorIs(t, err, ErrAlreadySeen)
+	require.NotErrorIs(t, err, ErrAlreadySeen)
 
 	// ECMP stays up if one manager times out while the other still has a pending attempt for the same gateway.
 	sharedGW := netip.MustParseAddr("10.0.0.50")

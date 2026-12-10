@@ -5,7 +5,6 @@ package nebula
 import (
 	"bytes"
 	"context"
-	"io"
 	"log/slog"
 	"net/netip"
 	"testing"
@@ -108,7 +107,7 @@ func newFuzzRelayVia(hm *HandshakeManager, peerAddr netip.Addr) ViaSender {
 
 func newFuzzHybridManager(tb testing.TB, pool *cert.CAPool, cs *CertState, fragMode fragmentMode) (*HandshakeManager, *fragRecordingConn) {
 	tb.Helper()
-	l := slog.New(slog.NewTextHandler(io.Discard, nil))
+	l := slog.New(slog.DiscardHandler)
 	conn := &fragRecordingConn{}
 	cfg := defaultHandshakeConfig
 	// Keep repairDelay 0 so fuzz iterations never spawn background AfterFunc timers.
