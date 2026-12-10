@@ -706,7 +706,8 @@ func (hm *HandshakeManager) restartHandshake(hh *HandshakeHostInfo, ignoreRemote
 	newHH.initiatingVersionOverride = hh.initiatingVersionOverride
 	newHH.packetStore = hh.packetStore
 	hh.packetStore = nil
-	newHH.ignoredRemotes = slices.Clone(hh.ignoredRemotes)
+	newHH.ignoredRemotes = hh.ignoredRemotes
+	hh.ignoredRemotes = nil
 	if ignoreRemote.IsValid() && !slices.Contains(newHH.ignoredRemotes, ignoreRemote) {
 		newHH.ignoredRemotes = append(newHH.ignoredRemotes, ignoreRemote)
 	}
