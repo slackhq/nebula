@@ -1004,3 +1004,157 @@ func TestHybridUnauthenticatedMsg2DoesNotBlockRemote(t *testing.T) {
 		})
 	}
 }
+
+// TestHybridUnauthenticatedMsg2BoundedRestarts verifies that repeated wrong-host msg2s
+// (from varying spoofed UDP addresses or via a relay) carry the attempt's retry budget
+// across restarts and time out cleanly at hm.config.retries instead of looping forever.
+func TestHybridUnauthenticatedMsg2BoundedRestarts(t *testing.T) {
+	ca, _, caKey, _ := cert_test.NewTestCaCert(cert.Version2, cert.Curve_Ed25519_MLKEM768_MLDSA65, time.Time{}, time.Time{}, nil, nil, nil)
+	mk := func(name, network string) *CertState {
+		c, _, keyPEM, _ := cert_test.NewTestCert(cert.Version2, cert.Curve_Ed25519_MLKEM768_MLDSA65, ca, caKey, name, time.Time{}, time.Time{}, []netip.Prefix{netip.MustParsePrefix(network)}, nil, nil)
+		key, _, curve, err := cert.UnmarshalPrivateKeyFromPEM(keyPEM)
+		require.NoError(t, err)
+		cs, err := newCertState(cert.Version2, nil, c, false, curve, key, "aes")
+		require.NoError(t, err)
+		return cs
+	}
+	initCS := mk("initiator", "10.0.0.2/24")
+	otherCS := mk("other", "10.0.0.3/24")
+	respAddr := netip.MustParseAddr("10.0.0.1")
+
+	pool := cert.NewCAPool()
+	require.NoError(t, pool.AddCA(ca))
+	verifier := func(c cert.Certificate) (*cert.CachedCertificate, error) {
+		return pool.VerifyCertificate(time.Now(), c)
+	}
+
+	buildMsg2 := func(t *testing.T, msg1 []byte) []byte {
+		t.Helper()
+		rm, err := handshake.NewMachine(cert.Version2, otherCS.GetCredential, verifier, func() (uint32, error) { return 888, nil }, false, header.HandshakeIX1MLKEM)
+		require.NoError(t, err)
+		msg2, res, err := rm.ProcessPacket(nil, msg1)
+		require.NoError(t, err)
+		require.Nil(t, res)
+		return msg2
+	}
+
+	for _, relayed := range []bool{false, true} {
+		name := "varying direct remotes"
+		if relayed {
+			name = "relayed wrong responder"
+		}
+		t.Run(name, func(t *testing.T) {
+			hm, _ := newHybridTestManager(t, ca, initCS)
+			hm.frag.Store(&fragmentConfig{mode: fragmentNever})
+			hm.config.retries = 3
+			hm.f.relayManager = NewRelayManager(t.Context(), hm.l, hm.mainHostMap, config.NewC(hm.l))
+
+			rl := hm.lightHouse.QueryCache([]netip.Addr{respAddr})
+			rl.LearnRemote(respAddr, netip.MustParseAddrPort("192.0.2.1:4242"))
+
+			hm.StartHandshake(respAddr, nil)
+			timedOutBefore := hm.metricTimedOut.Count()
+
+			for i := int64(1); i <= hm.config.retries; i++ {
+				hh := hm.queryVpnIp(respAddr)
+				require.NotNil(t, hh, "attempt %d should still be pending", i)
+				hm.handleOutbound(outboundRetry{vpnAddr: respAddr, attempt: hh.attempt}, false)
+				require.Equal(t, i, hh.counter)
+
+				via := ViaSender{UdpAddr: netip.AddrPortFrom(netip.MustParseAddr("192.0.2.10"), uint16(4000+i))}
+				if relayed {
+					via = ViaSender{IsRelayed: true}
+				}
+				hm.continueAsInitiator(via, hh, buildMsg2(t, hh.outbound.msg))
+
+				if i < hm.config.retries {
+					nextHH := hm.queryVpnIp(respAddr)
+					require.NotNil(t, nextHH, "should restart before retry budget is exhausted")
+					assert.Equal(t, i, nextHH.counter, "counter must carry across restarts")
+					if !relayed {
+						assert.Len(t, nextHH.ignoredRemotes, int(i))
+					}
+				}
+			}
+
+			assert.Nil(t, hm.queryVpnIp(respAddr), "handshake must time out once retry budget is exhausted")
+			hm.RLock()
+			assert.Empty(t, hm.indexes)
+			hm.RUnlock()
+			assert.Equal(t, int64(1), hm.metricTimedOut.Count()-timedOutBefore)
+		})
+	}
+}
+
+// TestHybridRestartConcurrentStartHandshake verifies that concurrent StartHandshake callers
+// caching packets cannot race with or lose packets during restartHandshake.
+func TestHybridRestartConcurrentStartHandshake(t *testing.T) {
+	ca, _, caKey, _ := cert_test.NewTestCaCert(cert.Version2, cert.Curve_Ed25519_MLKEM768_MLDSA65, time.Time{}, time.Time{}, nil, nil, nil)
+	mk := func(name, network string) *CertState {
+		c, _, keyPEM, _ := cert_test.NewTestCert(cert.Version2, cert.Curve_Ed25519_MLKEM768_MLDSA65, ca, caKey, name, time.Time{}, time.Time{}, []netip.Prefix{netip.MustParsePrefix(network)}, nil, nil)
+		key, _, curve, err := cert.UnmarshalPrivateKeyFromPEM(keyPEM)
+		require.NoError(t, err)
+		cs, err := newCertState(cert.Version2, nil, c, false, curve, key, "aes")
+		require.NoError(t, err)
+		return cs
+	}
+	initCS := mk("initiator", "10.0.0.2/24")
+	otherCS := mk("other", "10.0.0.3/24")
+	respAddr := netip.MustParseAddr("10.0.0.1")
+
+	pool := cert.NewCAPool()
+	require.NoError(t, pool.AddCA(ca))
+	verifier := func(c cert.Certificate) (*cert.CachedCertificate, error) {
+		return pool.VerifyCertificate(time.Now(), c)
+	}
+
+	hm, _ := newHybridTestManager(t, ca, initCS)
+	hm.frag.Store(&fragmentConfig{mode: fragmentNever})
+	hm.config.retries = 20
+
+	hm.StartHandshake(respAddr, nil)
+
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+				hm.StartHandshake(respAddr, func(hh *HandshakeHostInfo) {
+					if len(hh.packetStore) < maxCachedPackets {
+						hh.packetStore = append(hh.packetStore, &cachedPacket{packet: []byte("pkt")})
+					}
+				})
+			}
+		}
+	}()
+
+	for i := 0; i < 10; i++ {
+		hh := hm.queryVpnIp(respAddr)
+		require.NotNil(t, hh)
+		hh.Lock()
+		ok := hm.buildInitialPacket(hh)
+		msg1 := hh.outbound.msg
+		hh.Unlock()
+		require.True(t, ok)
+
+		rm, err := handshake.NewMachine(cert.Version2, otherCS.GetCredential, verifier, func() (uint32, error) { return 888, nil }, false, header.HandshakeIX1MLKEM)
+		require.NoError(t, err)
+		msg2, _, err := rm.ProcessPacket(nil, msg1)
+		require.NoError(t, err)
+
+		via := ViaSender{UdpAddr: netip.AddrPortFrom(netip.MustParseAddr("192.0.2.20"), uint16(5000+i))}
+		hm.continueAsInitiator(via, hh, msg2)
+	}
+
+	close(stop)
+	wg.Wait()
+
+	finalHH := hm.queryVpnIp(respAddr)
+	require.NotNil(t, finalHH)
+	assert.NotEmpty(t, finalHH.packetStore)
+}

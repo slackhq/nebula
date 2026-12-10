@@ -625,27 +625,8 @@ func (hm *HandshakeManager) StartHandshake(vpnAddr netip.Addr, cacheCb func(*Han
 		return hh.hostinfo
 	}
 
-	hostinfo := &HostInfo{
-		vpnAddrs: []netip.Addr{vpnAddr},
-		// Attached here so a pending hostinfo never exists without one: SetRemote dereferences
-		// it, and create-tunnel -address can reach SetRemote before the handshake loop runs.
-		remotes: hm.lightHouse.QueryCache([]netip.Addr{vpnAddr}),
-		relayState: RelayState{
-			relays:         nil,
-			relayForByAddr: map[netip.Addr]*Relay{},
-			relayForByIdx:  map[uint32]*Relay{},
-		},
-	}
-
-	hm.attempts++
-	hh := &HandshakeHostInfo{
-		hostinfo:  hostinfo,
-		startTime: time.Now(),
-		attempt:   hm.attempts,
-	}
-	hm.vpnIps[vpnAddr] = hh
+	hh := hm.unlockedNewOutboundHandshake(vpnAddr, hm.lightHouse.QueryCache([]netip.Addr{vpnAddr}), time.Now(), 0)
 	hm.metricInitiated.Inc(1)
-	hm.OutboundHandshakeTimer.Add(outboundRetry{vpnAddr: vpnAddr, attempt: hh.attempt}, hm.config.tryInterval)
 
 	if cacheCb != nil {
 		cacheCb(hh)
@@ -669,8 +650,70 @@ func (hm *HandshakeManager) StartHandshake(vpnAddr netip.Addr, cacheCb func(*Han
 	hm.Unlock()
 	hm.lightHouse.QueryServer(vpnAddr)
 	// If this host came from a static_map hostname its addresses may have moved, retries will pick up anything new
-	hostinfo.remotes.ResolveHostnames()
-	return hostinfo
+	hh.hostinfo.remotes.ResolveHostnames()
+	return hh.hostinfo
+}
+
+// unlockedNewOutboundHandshake creates and registers a new pending initiator handshake for vpnAddr.
+// Callers must hold hm.Lock() and ensure hm.vpnIps[vpnAddr] is absent.
+func (hm *HandshakeManager) unlockedNewOutboundHandshake(vpnAddr netip.Addr, remotes *RemoteList, startTime time.Time, counter int64) *HandshakeHostInfo {
+	hostinfo := &HostInfo{
+		vpnAddrs: []netip.Addr{vpnAddr},
+		// Attached here so a pending hostinfo never exists without one: SetRemote dereferences
+		// it, and create-tunnel -address can reach SetRemote before the handshake loop runs.
+		remotes: remotes,
+		relayState: RelayState{
+			relays:         nil,
+			relayForByAddr: map[netip.Addr]*Relay{},
+			relayForByIdx:  map[uint32]*Relay{},
+		},
+	}
+
+	hm.attempts++
+	hh := &HandshakeHostInfo{
+		hostinfo:  hostinfo,
+		startTime: startTime,
+		attempt:   hm.attempts,
+		counter:   counter,
+	}
+	hm.vpnIps[vpnAddr] = hh
+	hm.OutboundHandshakeTimer.Add(outboundRetry{vpnAddr: vpnAddr, attempt: hh.attempt}, hm.config.tryInterval*time.Duration(max(counter, 1)))
+	return hh
+}
+
+// restartHandshake atomically replaces hh with a fresh initiator handshake carrying its
+// retry budget, queued packets, and ignored remotes (adding ignoreRemote if valid), or
+// times it out once retries are exhausted.
+// Callers must hold hh.Lock().
+func (hm *HandshakeManager) restartHandshake(hh *HandshakeHostInfo, ignoreRemote netip.AddrPort) {
+	vpnAddr := hh.hostinfo.vpnAddrs[0]
+	if hh.counter >= hm.config.retries {
+		hm.timeoutHandshake(hh, vpnAddr)
+		return
+	}
+
+	hm.Lock()
+	if hm.vpnIps[vpnAddr] != hh {
+		hm.Unlock()
+		return
+	}
+	remotes := hh.hostinfo.remotes
+	if remotes == nil {
+		remotes = hm.lightHouse.QueryCache([]netip.Addr{vpnAddr})
+	}
+	hm.unlockedDeleteHostInfo(hh.hostinfo)
+	newHH := hm.unlockedNewOutboundHandshake(vpnAddr, remotes, hh.startTime, hh.counter)
+	newHH.initiatingVersionOverride = hh.initiatingVersionOverride
+	newHH.packetStore = hh.packetStore
+	hh.packetStore = nil
+	newHH.ignoredRemotes = slices.Clone(hh.ignoredRemotes)
+	if ignoreRemote.IsValid() && !slices.Contains(newHH.ignoredRemotes, ignoreRemote) {
+		newHH.ignoredRemotes = append(newHH.ignoredRemotes, ignoreRemote)
+	}
+	hm.Unlock()
+
+	hm.lightHouse.QueryServer(vpnAddr)
+	remotes.ResolveHostnames()
 }
 
 var (
@@ -1235,9 +1278,6 @@ func (hm *HandshakeManager) continueAsResponder(via ViaSender, hh *HandshakeHost
 	if !hm.allowRemote(via, hostinfo.vpnAddrs) {
 		return
 	}
-	if !via.IsRelayed && slices.Contains(hh.ignoredRemotes, via.UdpAddr) {
-		return
-	}
 
 	response, result, err := hh.machine.ProcessPacket(nil, packet)
 	if err != nil {
@@ -1511,19 +1551,13 @@ func (hm *HandshakeManager) checkInitiatorPeerCert(via ViaSender, hh *HandshakeH
 	hostinfo := hh.hostinfo
 	hsField := m{"stage": uint64(machine.MessageIndex()), "style": header.SubTypeName(header.Handshake, machine.Subtype())}
 	restartIgnoring := func() {
-		hm.DeleteHostInfo(hostinfo)
-		hm.StartHandshake(hostinfo.vpnAddrs[0], func(newHH *HandshakeHostInfo) {
-			if authenticated {
-				newHH.hostinfo.remotes.BlockRemote(via)
-			} else {
-				newHH.ignoredRemotes = slices.Clone(hh.ignoredRemotes)
-				if !via.IsRelayed && !slices.Contains(newHH.ignoredRemotes, via.UdpAddr) {
-					newHH.ignoredRemotes = append(newHH.ignoredRemotes, via.UdpAddr)
-				}
-			}
-			newHH.packetStore = hh.packetStore
-			hh.packetStore = []*cachedPacket{}
-		})
+		var ignore netip.AddrPort
+		if authenticated {
+			hostinfo.remotes.BlockRemote(via)
+		} else if !via.IsRelayed {
+			ignore = via.UdpAddr
+		}
+		hm.restartHandshake(hh, ignore)
 	}
 
 	vpnAddrs, anyVpnAddrsInCommon, ok := hm.extractPeerVpnAddrs(via, remoteCert, "handshake", hsField)
