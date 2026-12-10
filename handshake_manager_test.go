@@ -71,7 +71,7 @@ func Test_NewHandshakeManagerVpnIp(t *testing.T) {
 	assert.NotContains(t, blah.ix.vpnIps, ip)
 }
 
-func testCountTimerWheelEntries(tw *LockingTimerWheel[outboundRetry]) (c int) {
+func testCountTimerWheelEntries[T any](tw *LockingTimerWheel[T]) (c int) {
 	for _, i := range tw.t.wheel {
 		n := i.Head
 		for n != nil {
@@ -214,8 +214,7 @@ func TestHandleIncomingDispatch(t *testing.T) {
 		h := &header.H{Type: header.Handshake, Subtype: header.MessageSubType(99), MessageCounter: 1}
 		hm.HandleIncoming(via, pkt, h)
 		assert.Empty(t, hm.ix.indexes, "no pending handshake should be created")
-		assert.Empty(t, hm.kem.outboundByIndex, "no pending handshake should be created")
-		assert.Empty(t, hm.kem.respondersByIndex, "no pending handshake should be created")
+		assert.Zero(t, hm.kem.pendingIndexesLen(), "no pending handshake should be created")
 	})
 
 	t.Run("stage-1 with non-zero RemoteIndex dropped", func(t *testing.T) {
@@ -434,7 +433,6 @@ func TestEndedAttemptRetryIgnored(t *testing.T) {
 
 	hm, conn := newFragTestManager(t)
 	hm.f.pki.cs.Store(cs)
-	hm.kem.frag.Store(&fragmentConfig{mode: fragmentNever})
 	hm.mainHostMap.preferredRanges.Store(&[]netip.Prefix{})
 	hm.f.relayManager = &relayManager{l: hm.l, hostmap: hm.mainHostMap}
 	vpnAddr := netip.MustParseAddr("10.0.0.2")
@@ -463,14 +461,15 @@ func TestEndedAttemptRetryIgnored(t *testing.T) {
 	}
 
 	first := start()
-	require.Equal(t, 1, untilSent(), "the first attempt sends msg1")
+	firstN := untilSent()
+	require.Positive(t, firstN, "the first attempt sends msg1")
 	require.Equal(t, int64(1), first.counter)
 
 	// The first attempt ends with its retry still in the wheel, and a new one starts.
 	hm.DeleteHostInfo(first.hostinfo)
 	second := start()
 	require.NotSame(t, first, second)
-	assert.Equal(t, 1, untilSent(), "the new attempt sends msg1 once")
+	assert.Equal(t, firstN, untilSent(), "the new attempt sends msg1 once")
 	assert.Equal(t, int64(1), second.counter, "and counts one try")
 }
 
@@ -593,29 +592,31 @@ func TestContinueAsResponderRemoteAllowList(t *testing.T) {
 	allowedVia := ViaSender{UdpAddr: netip.MustParseAddrPort("192.0.2.9:4242")}
 
 	pr := &kemResponder{
-		localIndex:    22,
-		remoteIndex:   11,
-		vpnAddrs:      []netip.Addr{peer},
-		machine:       respM,
-		msg1:          msg1[header.Len:],
-		initialRemote: initialRemote,
-		startTime:     time.Now(),
+		localIndex:  22,
+		remoteIndex: 11,
+		vpnAddrs:    []netip.Addr{peer},
+		machine:     respM,
+		msg1:        msg1[header.Len:],
+		from:        ViaSender{UdpAddr: initialRemote},
 	}
-	hm.kem.respondersByIndex[pr.localIndex] = pr
-	hm.pendingIndexes.Store(pr.localIndex, pr)
+	addTestResponder(hm, pr)
 	stageBefore := respM.MessageIndex()
 
 	// A packet from a disallowed UDP remote must be dropped without advancing the machine or changing remote.
-	hm.kem.handleMsg3(deniedVia, pr, msg1, false)
-	assert.Same(t, pr, hm.kem.queryResponderByIndex(pr.localIndex), "pending responder must remain tracked")
+	pr.Lock()
+	hm.kem.readMsg3(deniedVia, pr, msg1)
+	pr.Unlock()
+	assert.Same(t, pr, hm.kem.pending(pr.localIndex), "pending responder must remain tracked")
 	assert.Equal(t, stageBefore, respM.MessageIndex(), "machine must not advance on disallowed remote")
 	assert.False(t, respM.Failed())
-	assert.Equal(t, initialRemote, pr.initialRemote, "remote must not change")
+	assert.Equal(t, initialRemote, pr.from.UdpAddr, "remote must not change")
 	assert.Nil(t, hm.mainHostMap.QueryVpnAddr(peer), "tunnel must not be installed")
 
 	// The same packet from an allowed UDP remote advances the machine, completes the handshake, and updates remote.
-	hm.kem.handleMsg3(allowedVia, pr, msg1, false)
-	assert.Nil(t, hm.kem.queryResponderByIndex(pr.localIndex))
+	pr.Lock()
+	hm.kem.readMsg3(allowedVia, pr, msg1)
+	pr.Unlock()
+	assert.Nil(t, hm.kem.pending(pr.localIndex))
 	assert.Greater(t, respM.MessageIndex(), stageBefore)
 	installed := hm.mainHostMap.QueryVpnAddr(peer)
 	require.NotNil(t, installed)

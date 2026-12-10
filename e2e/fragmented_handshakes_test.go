@@ -40,7 +40,7 @@ func handshakeOf(p *udp.Packet) (*header.H, *fragment.Header) {
 	if h.Type != header.Handshake {
 		return nil, nil
 	}
-	if _, fragmented := header.FragmentedPattern(h.Subtype); !fragmented || h.MessageCounter == 0 {
+	if h.Subtype != header.HandshakeIX1MLKEM || h.MessageCounter == 0 || h.MessageCounter == 4 {
 		return h, nil
 	}
 	// A relayed packet still has the relay's AEAD tag on the end.
@@ -70,7 +70,7 @@ func (ft *fragmentTally) observe(p *udp.Packet) {
 	ft.Lock()
 	defer ft.Unlock()
 	switch {
-	case h.MessageCounter == 0 && h.Subtype == header.HandshakeIX1MLKEMFragmented:
+	case h.MessageCounter == 0 && h.Subtype == header.HandshakeIX1MLKEM:
 		ft.cookies++
 	case fh != nil:
 		ft.fragments++
@@ -124,10 +124,6 @@ func newGroupsServer(ca cert.Certificate, caKey []byte, name, network string, gr
 	return control, vpn, udpAddr
 }
 
-func fragmentMode(mode string) m {
-	return m{"handshakes": m{"fragment": mode}}
-}
-
 // newFragmentPair builds two hybrid nodes with certificates of the given groups, me initiating to them.
 func newFragmentPair(t *testing.T, myGroups, theirGroups []string, mine, theirs m) (myControl, theirControl *nebula.Control, myVpn, theirVpn []netip.Prefix, r *router.R) {
 	t.Helper()
@@ -165,10 +161,10 @@ func TestFragmentedHandshake_BigCerts(t *testing.T) {
 	theirControl.Stop()
 }
 
-// always fragments every handshake message (except fixed-size msg4 confirm).
-func TestFragmentedHandshake_Always(t *testing.T) {
+// Default hybrid certificates also travel as fragments (except fixed-size msg4 confirm).
+func TestFragmentedHandshake_DefaultCerts(t *testing.T) {
 	t.Parallel()
-	myControl, theirControl, myVpn, theirVpn, r := newFragmentPair(t, nil, nil, fragmentMode("always"), nil)
+	myControl, theirControl, myVpn, theirVpn, r := newFragmentPair(t, nil, nil, nil, nil)
 	defer r.RenderFlow()
 	tally := handshakeAndCheck(t, myControl, theirControl, myVpn, theirVpn, r)
 	assert.Positive(t, tally.fragments)
@@ -195,7 +191,7 @@ func TestFragmentedHandshake_CookieForBigResponse(t *testing.T) {
 // within that resend, rather than at its next scheduled retry.
 func TestFragmentedHandshake_CookieResendAnsweredAtOnce(t *testing.T) {
 	t.Parallel()
-	myControl, theirControl, myVpn, theirVpn, r := newFragmentPair(t, nil, groupsOf(300), fragmentMode("always"), nil)
+	myControl, theirControl, myVpn, theirVpn, r := newFragmentPair(t, nil, groupsOf(300), nil, nil)
 	defer r.RenderFlow()
 
 	cookieFragments, attempt := 0, 0

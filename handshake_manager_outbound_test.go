@@ -8,71 +8,83 @@ import (
 	"github.com/slackhq/nebula/cert"
 	"github.com/slackhq/nebula/cert_test"
 	"github.com/slackhq/nebula/handshake"
+	"github.com/slackhq/nebula/handshake/fragment"
 	"github.com/slackhq/nebula/header"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
-// outboundTestHandshake returns a hybrid initiator's handshake with target whose outbound message is msg3, bound to
-// a path that records what it is given.
-func outboundTestHandshake(t *testing.T, hm *HandshakeManager, target netip.Addr) (*kemOutbound, *[][]byte) {
+// awaitMsg4TestHandshake returns a hybrid initiator's handshake with target that has read msg2: its flight is msg3,
+// bound to a path that records what it is given.
+func awaitMsg4TestHandshake(t *testing.T, hm *HandshakeManager, target netip.Addr) (*kemInitiator, *[][]byte) {
 	t.Helper()
 	msg := make([]byte, header.Len, header.Len+100)
 	header.Encode(msg, header.Version, header.Handshake, header.HandshakeIX1MLKEM, 7, 3)
 	msg = append(msg, make([]byte, 100)...)
 
 	var sent [][]byte
-	hh := &kemOutbound{
-		HandshakeHostInfo: HandshakeHostInfo{
-			counter: 1,
-			machine: testMachine(t, true),
-			hostinfo: &HostInfo{
-				vpnAddrs:     []netip.Addr{target},
-				localIndexId: 99,
-				remotes:      hm.lightHouse.QueryCache([]netip.Addr{target}),
-			},
-		},
-		attempt: 1,
-		outbound: &outboundMessage{msg: msg, sendOnReturnPath: func(p []byte) error {
-			sent = append(sent, p)
-			return nil
-		}},
-	}
-	hm.kem.outboundByIndex[99] = hh
-	hm.pendingIndexes.Store(uint32(99), hh)
-	return hh, &sent
+	hs := testInitiator(hm, target)
+	hs.hostinfo.localIndexId = 99
+	hs.machine = testMachine(t, true)
+	hs.counter = 1
+	hs.timer = 1
+	hs.phase = kemAwaitMsg4
+	fl, err := newFlight(msg, 99, func(p []byte) error {
+		sent = append(sent, p)
+		return nil
+	})
+	require.NoError(t, err)
+	hs.flight = fl
+	addTestInitiator(hm, hs)
+	return hs, &sent
 }
 
-// A message an initiator wrote after its first is what its retries send, by the one path it is bound to, for as many
+// The message an initiator wrote after its first is what its tries send, by the one path it is bound to, for as many
 // tries as a first message gets.
-func TestRetrySendsOutboundMessage(t *testing.T) {
+func TestRetrySendsMsg3(t *testing.T) {
 	hm, conn := newFragTestManager(t)
 	target := netip.MustParseAddr("10.0.0.2")
-	hh, sent := outboundTestHandshake(t, hm, target)
-	hm.kem.outboundByVpn[target] = hh
-	retry := outboundRetry{vpnAddr: target, attempt: 1}
+	hs, sent := awaitMsg4TestHandshake(t, hm, target)
+	try := kemRetry{hs: hs, timer: hs.timer}
 
-	hm.kem.handleOutbound(retry, false)
-	require.Len(t, *sent, 1)
-	assert.Equal(t, hh.outbound.msg, (*sent)[0])
+	hm.kem.retry(try)
+	n := len(*sent)
+	require.Positive(t, n)
+	for _, p := range *sent {
+		var h header.H
+		require.NoError(t, h.Parse(p))
+		assert.Equal(t, header.HandshakeIX1MLKEM, h.Subtype)
+		assert.Equal(t, uint32(7), h.RemoteIndex)
+		assert.Equal(t, uint64(3), h.MessageCounter)
+		fh, _, err := fragment.Parse(p[header.Len:])
+		require.NoError(t, err)
+		assert.Equal(t, uint32(99), fh.FragID)
+	}
 	assert.Empty(t, conn.take(), "it goes nowhere else")
-	assert.Equal(t, int64(2), hh.counter)
-	assert.Equal(t, 1, testCountTimerWheelEntries(hm.kem.OutboundHandshakeTimer), "and is tried again later")
+	assert.Equal(t, int64(2), hs.counter)
+	assert.Equal(t, 1, testCountTimerWheelEntries(hm.kem.retryTimer), "and is tried again later")
 
 	// New addresses from a lighthouse are no use to a message bound to a path, and do not cost it a try.
-	hm.kem.handleOutbound(outboundRetry{vpnAddr: target}, true)
-	assert.Len(t, *sent, 1)
-	assert.Equal(t, int64(2), hh.counter)
+	hm.kem.trigger(target)
+	assert.Len(t, *sent, n)
+	assert.Equal(t, int64(2), hs.counter)
 
-	// A retry left over from an earlier attempt at this peer is not this handshake's.
-	hm.kem.handleOutbound(outboundRetry{vpnAddr: target, attempt: 7}, false)
-	assert.Len(t, *sent, 1)
+	// The try that was just used is not the handshake's next one.
+	hm.kem.retry(try)
+	assert.Len(t, *sent, n)
+	assert.Equal(t, int64(2), hs.counter)
 
-	hh.counter = hm.config.retries
-	hm.kem.handleOutbound(retry, false)
-	assert.Len(t, *sent, 1)
-	assert.Nil(t, hm.kem.queryOutboundByVpn(target), "out of tries, it is given up")
-	assert.Nil(t, hm.kem.queryOutboundByIndex(99))
+	hs.counter = hm.config.retries
+	hm.kem.retry(kemRetry{hs: hs, timer: hs.timer})
+	assert.Len(t, *sent, n)
+	assert.Nil(t, hm.kem.initiator(target), "out of tries, it is given up")
+	assert.Nil(t, hm.kem.pending(99))
+	assert.Equal(t, kemEnded, hs.phase)
+	assert.Zero(t, pendingIndexes(hm))
+
+	// Nor is a try of a handshake that ended.
+	hm.kem.retry(kemRetry{hs: hs, timer: hs.timer})
+	assert.Len(t, *sent, n)
 }
 
 // awaitingMsg4HybridInitiator drives a real HandshakeIX1MLKEM initiator Machine through msg2->msg3,
@@ -120,38 +132,37 @@ func awaitingMsg4HybridInitiator(t *testing.T) (*handshake.Machine, *handshake.M
 	return initM, respM, msg3
 }
 
-// An initiator waiting for msg4 stays pending in vpnIps and indexes (out of mainHostMap)
-// until msg4 decrypts; if msg4 never arrives, timeout cleans up without touching any existing tunnel.
+// An initiator waiting for msg4 has no tunnel: it stays pending, out of the main hostmap, until msg4 reads. If msg4
+// never arrives the handshake is given up without touching a tunnel that was already there.
 func TestAwaitingMsg4(t *testing.T) {
 	target := netip.MustParseAddr("10.0.0.2")
 	via := ViaSender{UdpAddr: netip.MustParseAddrPort("192.0.2.1:4242")}
-	awaiting := func(t *testing.T) (*HandshakeManager, *kemOutbound, *[][]byte, outboundRetry) {
+	awaiting := func(t *testing.T) (*HandshakeManager, *kemInitiator, *[][]byte) {
 		hm, _ := newFragTestManager(t)
 		hm.f.hostMap = hm.mainHostMap
 		hm.f.lightHouse = hm.lightHouse
-		hh, sent := outboundTestHandshake(t, hm, target)
-		initM, _, _ := awaitingMsg4HybridInitiator(t)
-		hh.machine = initM
-		hm.kem.outboundByVpn[target] = hh
-		return hm, hh, sent, outboundRetry{vpnAddr: target, attempt: 1}
+		hs, sent := awaitMsg4TestHandshake(t, hm, target)
+		hs.machine, _, _ = awaitingMsg4HybridInitiator(t)
+		return hm, hs, sent
 	}
 
 	t.Run("out of tries without an existing tunnel marks ECMP down", func(t *testing.T) {
-		hm, hh, sent, retry := awaiting(t)
+		hm, hs, sent := awaiting(t)
 		require.True(t, hm.ecmpGateways.isUp(target))
 		before := hm.metricTimedOut.Count()
-		hh.counter = hm.config.retries
-		hm.kem.handleOutbound(retry, false)
-		assert.Nil(t, hm.kem.queryOutboundByVpn(target))
-		assert.Nil(t, hm.kem.queryOutboundByIndex(99))
+		hs.counter = hm.config.retries
+		hm.kem.retry(kemRetry{hs: hs, timer: hs.timer})
+		assert.Nil(t, hm.kem.initiator(target))
+		assert.Nil(t, hm.kem.pending(99))
 		assert.Nil(t, hm.mainHostMap.QueryIndex(99))
 		assert.False(t, hm.ecmpGateways.isUp(target), "ECMP gateway marked down when no active tunnel remains")
 		assert.Equal(t, int64(1), hm.metricTimedOut.Count()-before)
+		assert.True(t, hs.packetStore == nil)
 		assert.Empty(t, *sent)
 	})
 
 	t.Run("out of tries preserves an existing healthy tunnel and ECMP gateway state", func(t *testing.T) {
-		hm, hh, sent, retry := awaiting(t)
+		hm, hs, sent := awaiting(t)
 		require.True(t, hm.ecmpGateways.isUp(target))
 
 		existing := &HostInfo{
@@ -165,79 +176,94 @@ func TestAwaitingMsg4(t *testing.T) {
 		hm.mainHostMap.unlockedAddHostInfo(existing, hm.f)
 		hm.mainHostMap.Unlock()
 
-		hh.counter = hm.config.retries
-		hm.kem.handleOutbound(retry, false)
+		hs.counter = hm.config.retries
+		hm.kem.retry(kemRetry{hs: hs, timer: hs.timer})
 
-		assert.Nil(t, hm.kem.queryOutboundByVpn(target))
-		assert.Nil(t, hm.kem.queryOutboundByIndex(99))
+		assert.Nil(t, hm.kem.initiator(target))
+		assert.Nil(t, hm.kem.pending(99))
 		assert.Nil(t, hm.mainHostMap.QueryIndex(99))
 		assert.Same(t, existing, hm.mainHostMap.QueryVpnAddr(target), "existing tunnel remains active")
 		assert.True(t, hm.ecmpGateways.isUp(target), "ECMP gateway stays up while existing tunnel is active")
 		assert.Empty(t, *sent)
 	})
 
-	t.Run("a late or corrupt message does not kill the machine", func(t *testing.T) {
-		hm, hh, _, _ := awaiting(t)
-		bad := header.Encode(make([]byte, header.Len+50), header.Version, header.Handshake, header.HandshakeIX1MLKEM, 99, 2)
-		hm.kem.handleInitiatorContinuation(via, hh, 99, bad)
-		assert.Same(t, hh, hm.kem.queryOutboundByIndex(99), "a late copy of msg2 does not disturb it")
-		assert.False(t, hh.machine.Failed())
+	t.Run("only msg4 is read", func(t *testing.T) {
+		hm, hs, _ := awaiting(t)
+		deliver := func(counter uint64) {
+			pkt := header.Encode(make([]byte, header.Len+50), header.Version, header.Handshake, header.HandshakeIX1MLKEM, 99, counter)
+			var h header.H
+			require.NoError(t, h.Parse(pkt))
+			hm.HandleIncoming(via, pkt, &h)
+		}
+		// A late copy of msg2, by another path say, is not what the handshake waits for.
+		deliver(2)
+		// Something that claims to be msg4 and is not does not read, and costs nothing but the look.
+		deliver(4)
+		assert.Same(t, hs, hm.kem.pending(99))
+		assert.Equal(t, kemAwaitMsg4, hs.phase)
+		assert.False(t, hs.machine.Failed())
+		assert.Nil(t, hm.mainHostMap.QueryVpnAddr(target))
+	})
+
+	t.Run("a tunnel torn down by hand ends the handshake", func(t *testing.T) {
+		hm, hs, _ := awaiting(t)
+		flight := hs.flight
+		hm.DeleteHostInfo(hs.hostinfo)
+		assert.Nil(t, hm.kem.initiator(target))
+		assert.Nil(t, hm.kem.pending(99))
+		assert.Equal(t, kemEnded, hs.phase)
+		assert.False(t, flight.wantsRepair(), "repairs of its message are dropped")
 	})
 }
 
-func TestBuildInitialPacketFailure(t *testing.T) {
+// A msg1 that can not be written yet, or at all, leaves the handshake pending without an index: every try starts
+// over, and the handshake is given up when it has had its tries, as one that was never answered is. Giving up at
+// once would have the next packet for the peer start it again.
+func TestMsg1CanNotBeWritten(t *testing.T) {
 	if !cert.Curve_Ed25519_MLKEM768_MLDSA65.Known() {
 		t.Skip("Ed25519_MLKEM768_MLDSA65 curve not compiled in this build")
 	}
 	target := netip.MustParseAddr("10.0.0.2")
 
-	t.Run("missing credential keeps retrying", func(t *testing.T) {
-		hm, _ := newFragTestManager(t)
-		hm.f.pki.cs.Store(&CertState{initiatingVersion: cert.Version2})
+	ca, _, caKey, _ := cert_test.NewTestCaCert(cert.Version2, cert.Curve_Ed25519_MLKEM768_MLDSA65, time.Time{}, time.Time{}, nil, nil, nil)
+	c, _, keyPEM, _ := cert_test.NewTestCert(cert.Version2, cert.Curve_Ed25519_MLKEM768_MLDSA65, ca, caKey, "me", time.Time{}, time.Time{}, []netip.Prefix{netip.MustParsePrefix("10.0.0.1/24")}, nil, nil)
+	key, _, curve, err := cert.UnmarshalPrivateKeyFromPEM(keyPEM)
+	require.NoError(t, err)
+	cs, err := newCertState(cert.Version2, nil, c, false, curve, key, "aes")
+	require.NoError(t, err)
+	// A certificate too big for a handshake message: the Machine takes an index, then fails to write msg1.
+	tooBig := *cs.v2Credential
+	tooBig.Bytes = make([]byte, 70000)
 
-		hh := &kemOutbound{
-			HandshakeHostInfo: HandshakeHostInfo{
-				hostinfo: &HostInfo{vpnAddrs: []netip.Addr{target}, remotes: hm.lightHouse.QueryCache([]netip.Addr{target})},
-			},
-			attempt: 1,
-		}
-		hm.kem.outboundByVpn[target] = hh
-		retry := outboundRetry{vpnAddr: target, attempt: 1}
+	for name, state := range map[string]*CertState{
+		"no certificate":           {initiatingVersion: cert.Version2},
+		"a message noise will not": {initiatingVersion: cert.Version2, v2Credential: &tooBig},
+	} {
+		t.Run(name, func(t *testing.T) {
+			hm, conn := newFragTestManager(t)
+			hm.f.pki.cs.Store(state)
+			hm.f.hostMap = hm.mainHostMap
+			require.True(t, hm.ecmpGateways.isUp(target))
+			before := hm.metricTimedOut.Count()
 
-		hm.kem.handleOutbound(retry, false)
-		assert.Same(t, hh, hm.kem.queryOutboundByVpn(target), "handshake stays pending to retry")
-		assert.Nil(t, hh.machine)
-		assert.Equal(t, 1, testCountTimerWheelEntries(hm.kem.OutboundHandshakeTimer))
-	})
+			hs := testInitiator(hm, target)
+			addTestInitiator(hm, hs)
+			for try := int64(1); try <= hm.config.retries; try++ {
+				hm.kem.retry(kemRetry{hs: hs, timer: hs.timer})
+				assert.Equal(t, try, hs.counter)
+				assert.Same(t, hs, hm.kem.initiator(target), "the handshake stays pending")
+				assert.Equal(t, kemIdle, hs.phase)
+				assert.Nil(t, hs.machine)
+				assert.Zero(t, pendingIndexes(hm), "holding no index")
+				assert.Zero(t, hs.hostinfo.localIndexId)
+			}
+			assert.Equal(t, int(hm.config.retries), testCountTimerWheelEntries(hm.kem.retryTimer), "a try was set after each")
+			assert.Empty(t, conn.take())
 
-	t.Run("fatal failure after machine is attached abandons immediately", func(t *testing.T) {
-		ca, _, caKey, _ := cert_test.NewTestCaCert(cert.Version2, cert.Curve_Ed25519_MLKEM768_MLDSA65, time.Time{}, time.Time{}, nil, nil, nil)
-		c, _, keyPEM, _ := cert_test.NewTestCert(cert.Version2, cert.Curve_Ed25519_MLKEM768_MLDSA65, ca, caKey, "me", time.Time{}, time.Time{}, []netip.Prefix{netip.MustParsePrefix("10.0.0.1/24")}, nil, nil)
-		key, _, curve, err := cert.UnmarshalPrivateKeyFromPEM(keyPEM)
-		require.NoError(t, err)
-		cs, err := newCertState(cert.Version2, nil, c, false, curve, key, "aes")
-		require.NoError(t, err)
-
-		hm, _ := newFragTestManager(t)
-		badCred := *cs.v2Credential
-		// Oversized cert bytes exceed Noise's max message size, causing machine.Initiate(nil) to fail
-		// after hh.machine is attached.
-		badCred.Bytes = make([]byte, 70000)
-		hm.f.pki.cs.Store(&CertState{initiatingVersion: cert.Version2, v2Credential: &badCred})
-
-		hh := &kemOutbound{
-			HandshakeHostInfo: HandshakeHostInfo{
-				hostinfo: &HostInfo{vpnAddrs: []netip.Addr{target}, remotes: hm.lightHouse.QueryCache([]netip.Addr{target})},
-			},
-			attempt: 1,
-		}
-		hm.kem.outboundByVpn[target] = hh
-		retry := outboundRetry{vpnAddr: target, attempt: 1}
-
-		hm.kem.handleOutbound(retry, false)
-		assert.NotNil(t, hh.machine, "machine was attached before failure")
-		assert.Nil(t, hm.kem.queryOutboundByVpn(target), "pending handshake deleted immediately")
-		assert.Empty(t, hm.kem.outboundByIndex, "allocated index cleaned up")
-		assert.Zero(t, testCountTimerWheelEntries(hm.kem.OutboundHandshakeTimer), "not re-added to timer wheel")
-	})
+			hm.kem.retry(kemRetry{hs: hs, timer: hs.timer})
+			assert.Nil(t, hm.kem.initiator(target), "out of tries, it is given up")
+			assert.Equal(t, int64(1), hm.metricTimedOut.Count()-before)
+			assert.False(t, hm.ecmpGateways.isUp(target))
+		})
+	}
 }

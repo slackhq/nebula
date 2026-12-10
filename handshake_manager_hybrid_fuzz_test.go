@@ -105,13 +105,13 @@ func newFuzzRelayVia(hm *HandshakeManager, peerAddr netip.Addr) ViaSender {
 	}
 }
 
-func newFuzzHybridManager(tb testing.TB, pool *cert.CAPool, cs *CertState, fragMode fragmentMode) (*HandshakeManager, *fragRecordingConn) {
+func newFuzzHybridManager(tb testing.TB, pool *cert.CAPool, cs *CertState) (*HandshakeManager, *fragRecordingConn) {
 	tb.Helper()
 	l := slog.New(slog.DiscardHandler)
 	conn := &fragRecordingConn{}
 	cfg := defaultHandshakeConfig
-	// Keep repairDelay 0 so fuzz iterations never spawn background AfterFunc timers.
-	cfg.fragment = fragmentConfig{mode: fragMode}
+	// Keep repairDelay 0 so fuzz iterations send repairs inline without waiting on timers.
+	cfg.repairDelay = 0
 	lh := newTestLighthouse()
 	lh.remoteAllowList.Store(&RemoteAllowList{})
 	hostMap := newHostMap(l)
@@ -230,7 +230,7 @@ func assertTunnelsMatch(t *testing.T, initHI, respHI *HostInfo) {
 // FuzzHybridHandshakeNetwork drives an initiator and responder HandshakeManager
 // through the 4-message HandshakeIX1MLKEM exchange over an adversarial network
 // that drops, duplicates, reorders, corrupts, truncates, injects packets, and
-// triggers retries. Both unfragmented and fragmented transports are exercised.
+// triggers retries.
 func FuzzHybridHandshakeNetwork(f *testing.F) {
 	env := newFuzzHybridEnv(f)
 
@@ -241,23 +241,13 @@ func FuzzHybridHandshakeNetwork(f *testing.F) {
 	f.Add(uint8(1), []byte{1, 0, 2, 0, 5, 0, 3, 0, 4, 0, 0, 0}, []byte{0, 20, 0x01})
 	f.Add(uint8(4), []byte{8, 0, 9, 0, 10, 0, 0, 0, 0, 0}, []byte{1, 12})
 	f.Add(uint8(5), []byte{2, 3, 4, 5, 6, 7, 8, 9, 10, 0}, []byte{0x10, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3})
-	// Cookie pressure mode (flags&8 != 0) with fragmentAuto (flags%3 == 1 -> 10).
-	f.Add(uint8(10), []byte{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}, []byte{})
-	f.Add(uint8(10), []byte{0, 4, 0, 7, 0, 9, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}, []byte{0, 16, 0xff})
+	// Cookie pressure mode (flags&8 != 0).
+	f.Add(uint8(8), []byte{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}, []byte{})
+	f.Add(uint8(8), []byte{0, 4, 0, 7, 0, 9, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}, []byte{0, 16, 0xff})
 
 	f.Fuzz(func(t *testing.T, flags uint8, ops []byte, inject []byte) {
-		var fragMode fragmentMode
-		switch flags % 3 {
-		case 0:
-			fragMode = fragmentNever
-		case 1:
-			fragMode = fragmentAuto
-		default:
-			fragMode = fragmentAlways
-		}
-
-		respHM, respConn := newFuzzHybridManager(t, env.pool, env.respCS, fragMode)
-		defer respHM.kem.stopped.Store(true)
+		respHM, respConn := newFuzzHybridManager(t, env.pool, env.respCS)
+		defer respHM.kem.stop()
 		if flags&8 != 0 {
 			// Put the responder's fragment table under load so unvalidated fragmented msg1
 			// packets trigger sendCookie -> handleCookie -> cookies.valid round-trips.
@@ -276,10 +266,10 @@ func FuzzHybridHandshakeNetwork(f *testing.F) {
 				)
 			}
 		}
-		initHM, initConn := newFuzzHybridManager(t, env.pool, env.initCS, fragMode)
-		defer initHM.kem.stopped.Store(true)
-		rogueHM, rogueConn := newFuzzHybridManager(t, env.pool, env.rogueCS, fragMode)
-		defer rogueHM.kem.stopped.Store(true)
+		initHM, initConn := newFuzzHybridManager(t, env.pool, env.initCS)
+		defer initHM.kem.stop()
+		rogueHM, rogueConn := newFuzzHybridManager(t, env.pool, env.rogueCS)
+		defer rogueHM.kem.stop()
 
 		respVpn := netip.MustParseAddr("10.0.0.1")
 		initVpn := netip.MustParseAddr("10.0.0.2")
@@ -320,11 +310,11 @@ func FuzzHybridHandshakeNetwork(f *testing.F) {
 				},
 			})
 		})
-		hh := initHM.kem.queryOutboundByVpn(respVpn)
+		hh := initHM.kem.initiator(respVpn)
 		if hh == nil {
 			t.Fatal("StartHandshake did not create pending entry")
 		}
-		initHM.kem.handleOutbound(outboundRetry{vpnAddr: respVpn, attempt: hh.attempt}, false)
+		initHM.kem.retry(kemRetry{hs: hh, timer: hh.timer})
 
 		type queuedPkt struct {
 			toResp bool
@@ -407,9 +397,13 @@ func FuzzHybridHandshakeNetwork(f *testing.F) {
 					fuzzDeliver(initHM, p.via, bad)
 				}
 			case 5:
-				// Trigger an initiator outbound retry on whatever handshake is currently pending.
-				if cur := initHM.kem.queryOutboundByVpn(respVpn); cur != nil {
-					initHM.kem.handleOutbound(outboundRetry{vpnAddr: respVpn, attempt: cur.attempt}, op&0x10 != 0)
+				// Have whatever handshake is currently pending try again, or hear from a lighthouse.
+				if cur := initHM.kem.initiator(respVpn); cur != nil {
+					if op&0x10 != 0 {
+						initHM.kem.trigger(respVpn)
+					} else {
+						initHM.kem.retry(kemRetry{hs: cur, timer: cur.timer})
+					}
 				}
 			case 6:
 				// Inject fuzz-crafted bytes to responder or initiator, optionally from an alternate path.
@@ -450,9 +444,8 @@ func FuzzHybridHandshakeNetwork(f *testing.F) {
 			case 9:
 				// Advance simulated clock and run fragment/cookie/pending-responder maintenance ticks.
 				now = now.Add(time.Duration(1+int(op>>4)*5) * time.Second)
-				respHM.kem.tickFragmentTransport(now)
-				respHM.kem.expirePendingResponders(now)
-				initHM.kem.tickFragmentTransport(now)
+				respHM.kem.expire(now)
+				initHM.kem.expire(now)
 			case 10:
 				// Trigger relayEstablished on the initiator so msg1 is sent via a relay callback.
 				initHM.relayEstablished(respVpn, relayVpn, func(p []byte) error {
@@ -461,6 +454,11 @@ func FuzzHybridHandshakeNetwork(f *testing.F) {
 				})
 			}
 			drain()
+
+			// Invariant: what each manager holds for its pending handshakes agrees with itself, and no index leaks.
+			checkKEMInvariants(t, initHM)
+			checkKEMInvariants(t, respHM)
+			checkKEMInvariants(t, rogueHM)
 
 			// Invariant: initiator must never flush queued packets before installing the new tunnel.
 			initHI := initHM.mainHostMap.QueryVpnAddr(respVpn)
@@ -502,10 +500,9 @@ func FuzzHybridResponderPackets(f *testing.F) {
 	f.Add(uint8(2), make([]byte, header.Len+32))
 	for _, st := range []header.MessageSubType{
 		header.HandshakeIX1MLKEM,
-		header.HandshakeIX1MLKEMFragmented,
 		header.HandshakeIXPSK0,
 	} {
-		for _, ctr := range []uint64{1, 2, 3, 4} {
+		for _, ctr := range []uint64{0, 1, 2, 3, 4} {
 			pkt := header.Encode(make([]byte, header.Len+32), header.Version, header.Handshake, st, 1000, ctr)
 			f.Add(uint8(0), pkt)
 			f.Add(uint8(1), pkt)
@@ -514,17 +511,8 @@ func FuzzHybridResponderPackets(f *testing.F) {
 	}
 
 	f.Fuzz(func(t *testing.T, state uint8, raw []byte) {
-		var fragMode fragmentMode
-		switch (state >> 6) % 3 {
-		case 0:
-			fragMode = fragmentNever
-		case 1:
-			fragMode = fragmentAuto
-		default:
-			fragMode = fragmentAlways
-		}
-		respHM, respConn := newFuzzHybridManager(t, env.pool, env.respCS, fragMode)
-		defer respHM.kem.stopped.Store(true)
+		respHM, respConn := newFuzzHybridManager(t, env.pool, env.respCS)
+		defer respHM.kem.stop()
 
 		via := ViaSender{UdpAddr: netip.MustParseAddrPort("198.51.100.10:4242")}
 		if state&0x20 != 0 {
@@ -535,15 +523,15 @@ func FuzzHybridResponderPackets(f *testing.F) {
 		// using a real initiator HandshakeManager so target indexes exist.
 		var respIndex uint32
 		if state%3 > 0 {
-			initHM, initConn := newFuzzHybridManager(t, env.pool, env.initCS, fragmentNever)
-			defer initHM.kem.stopped.Store(true)
+			initHM, initConn := newFuzzHybridManager(t, env.pool, env.initCS)
+			defer initHM.kem.stop()
 			respVpn := netip.MustParseAddr("10.0.0.1")
 			rl := NewRemoteList([]netip.Addr{respVpn}, nil)
 			rl.addrs = []netip.AddrPort{netip.MustParseAddrPort("198.51.100.20:4242")}
 			initHM.lightHouse.addrMap[respVpn] = rl
 			initHM.StartHandshake(respVpn, nil)
-			hh := initHM.kem.queryOutboundByVpn(respVpn)
-			initHM.kem.handleOutbound(outboundRetry{vpnAddr: respVpn, attempt: hh.attempt}, false)
+			hh := initHM.kem.initiator(respVpn)
+			initHM.kem.retry(kemRetry{hs: hh, timer: hh.timer})
 			for _, p := range initConn.take() {
 				fuzzDeliver(respHM, via, p)
 			}
@@ -551,7 +539,7 @@ func FuzzHybridResponderPackets(f *testing.F) {
 			for _, p := range msg2Pkts {
 				var h header.H
 				if err := h.Parse(p); err == nil {
-					if pr := respHM.kem.queryResponderByIndex(h.RemoteIndex); pr != nil {
+					if pr, ok := respHM.kem.pending(h.RemoteIndex).(*kemResponder); ok {
 						respIndex = pr.localIndex
 					}
 				}
@@ -566,12 +554,9 @@ func FuzzHybridResponderPackets(f *testing.F) {
 					respIndex = hi.localIndexId
 				}
 			} else {
-				respHM.kem.RLock()
-				for idx := range respHM.kem.respondersByIndex {
-					respIndex = idx
-					break
+				if pr := onlyResponder(respHM); pr != nil {
+					respIndex = pr.localIndex
 				}
-				respHM.kem.RUnlock()
 			}
 		}
 
@@ -600,5 +585,6 @@ func FuzzHybridResponderPackets(f *testing.F) {
 			deliverTargeted(rest[:n])
 			rest = rest[n:]
 		}
+		checkKEMInvariants(t, respHM)
 	})
 }

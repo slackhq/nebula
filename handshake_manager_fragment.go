@@ -6,24 +6,20 @@ import (
 	"crypto/sha512"
 	"encoding/binary"
 	"errors"
-	"fmt"
 	"net/netip"
 	"sync"
 	"sync/atomic"
 	"time"
 
-	"github.com/slackhq/nebula/cert"
 	"github.com/slackhq/nebula/config"
-	"github.com/slackhq/nebula/handshake"
 	"github.com/slackhq/nebula/handshake/fragment"
 	"github.com/slackhq/nebula/header"
 )
 
-// A handshake message too big for one packet, a certificate carrying many groups, names or networks say, travels as
-// fragments: Reed-Solomon coded symbols of at most fragment.MaxPacketLen bytes each, marked by the fragmented form of
-// the handshake subtype, header.HandshakeIX1MLKEMFragmented, so it never relies on IP fragmentation. See
-// handshake/fragment for the wire format. The handshake itself is unchanged: a fragmented message is reassembled into
-// the packet the handshake Machine would have received unfragmented.
+// KEM handshake messages (msg1, msg2, msg3) always travel as fragments: Reed-Solomon coded symbols of at most
+// fragment.MaxPacketLen bytes each under header.HandshakeIX1MLKEM, so they never rely on IP fragmentation. msg4 is
+// always a single 32-byte confirmation packet and is never fragmented. See handshake/fragment for the wire format.
+// The handshake itself is unchanged: a fragmented message is reassembled into the packet the handshake Machine expects.
 
 const (
 	// repairDelayDivisor sets the default handshakes.repair_delay, how long repair fragments trail the data fragments,
@@ -34,95 +30,131 @@ const (
 	// received from it.
 	fragAmplification = 3
 
-	// maxFragSlots is how many concurrent fragmented continuation messages (by FragID) an initiator handshake reassembles.
+	// maxFragSlots is how many msg2s, each from another responder, an initiator handshake reassembles at once.
 	maxFragSlots = 2
 )
 
-// fragTransport holds the fragment transport state embedded in kemHandshakeManager.
-type fragTransport struct {
-	hm *HandshakeManager
-	// frag holds the fragment settings, swapped on reload.
-	frag atomic.Pointer[fragmentConfig]
-	// stopped is set when Run returns; delayed repairs send nothing once it is.
-	stopped atomic.Bool
-	// fragTable reassembles msg1 fragments from senders not yet authenticated, and tracks repeat pacing.
-	fragTable *fragment.Table[fragKey, fragSource]
-	// cookies asks senders to validate their address under load or before a big answer.
-	cookies *fragCookies
+// handshakeFlight is the fragmented handshake message an initiator is sending until it is answered, kept for its
+// retries. A first message (msg1) has no path and goes to every remote and relay the peer is known by. A later one
+// (msg3) is bound to the path the peer answered on.
+type handshakeFlight struct {
+	sender *fragment.Sender   // produces the fragments of the message
+	path   func([]byte) error // where a bound message goes, nil for a first message
+
+	// cancelled is set once the flight is answered, replaced or given up, so repairs of it still waiting out their
+	// delay are dropped.
+	cancelled atomic.Bool
 }
 
-// fragPeerState holds per-initiator fragment reassembly and cookie state embedded in kemOutbound.
-type fragPeerState struct {
-	fragSlots      [maxFragSlots]fragSlot // Incoming msg2 fragments being reassembled, keyed by FragID
-	cookieResendAt time.Time              // Last immediate resend prompted by a cookie reply
-}
-
-// outboundMessage is an initiator's current handshake message, kept for retries.
-// A first message has sendOnReturnPath == nil and is broadcast to all known remotes
-// and relays. Any later message (KEM msg3) is bound to the path the peer answered on.
-type outboundMessage struct {
-	msg              []byte           // Whole message as one packet
-	sender           *fragment.Sender // Fragment sender, when traveling as fragments
-	sendOnReturnPath func([]byte) error
-	replaced         atomic.Bool // Set when superseded by a later message, cancelling delayed repairs
-}
-
-// packets returns the packets for one attempt: now to send immediately, and later after the repair delay.
-func (o *outboundMessage) packets() (now, later [][]byte, err error) {
-	if o.sender == nil {
-		return [][]byte{o.msg}, nil, nil
-	}
-	return o.sender.Attempt(fragment.DefaultRepair(o.sender.Layout().K))
-}
-
-// useFragments sets the message to be sent as fragments from now on, with localIndex, the sender's, as their FragID.
-func (o *outboundMessage) useFragments(localIndex uint32) error {
-	s, err := fragment.NewSender(o.msg, localIndex)
+// newFlight builds an initiator's fragmented flight for msg, with localIndex as its FragID.
+func newFlight(msg []byte, localIndex uint32, path func([]byte) error) (*handshakeFlight, error) {
+	s, err := fragment.NewSender(msg, localIndex)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	o.sender = s
-	return nil
+	return &handshakeFlight{sender: s, path: path}, nil
 }
 
-func (ft *fragTransport) tickFragmentTransport(now time.Time) {
-	ft.fragTable.Expire(now)
-	ft.cookies.tick(now)
+// packets returns the packets for one send: now to go at once, and later after the repair delay.
+func (fl *handshakeFlight) packets() (now, later [][]byte, err error) {
+	return fl.sender.Attempt(fragment.DefaultRepair(fl.sender.Layout().K))
 }
 
-// shouldFragment decides whether a handshake message goes as fragments: always or never as configured, and otherwise
-// when it does not fit one packet or answers a message that came as fragments, whose sender can reassemble them. A
-// message to a peer that can not reassemble goes as fragments anyway when it does not fit, since a packet that size
-// would need IP fragmentation, which too many paths drop.
-func (ft *fragTransport) shouldFragment(msgLen int, answeringFragments bool) bool {
-	switch ft.frag.Load().mode {
-	case fragmentAlways:
-		return true
-	case fragmentNever:
+func (fl *handshakeFlight) wantsRepair() bool {
+	return !fl.cancelled.Load()
+}
+
+// repairOwner is what a burst of repair fragments was sent for. A burst whose owner no longer wants it when its delay
+// is up is dropped unsent.
+type repairOwner interface {
+	wantsRepair() bool
+}
+
+// maxQueuedRepairs bounds the repair bursts waiting out their delay. Repair is an optimization, a retry brings fresh
+// symbols either way, so a burst that finds the queue full is dropped.
+const maxQueuedRepairs = 1024
+
+type repairBurst struct {
+	due   time.Time
+	pkts  [][]byte
+	send  func([]byte) error
+	owner repairOwner
+}
+
+// repairQueue holds the repair fragments of every fragmented send until their delay is up. The delay is the same for
+// every burst, so they come due in the order they were queued and one timer, set for the oldest, serves them all.
+// HandshakeManager.Run waits on the timer and sends what is due, so nothing goes out once it has returned.
+type repairQueue struct {
+	mu      sync.Mutex
+	bursts  []repairBurst
+	timer   *time.Timer // set for bursts[0] whenever there is one
+	stopped bool
+}
+
+func newRepairQueue() *repairQueue {
+	t := time.NewTimer(time.Hour)
+	t.Stop()
+	return &repairQueue{timer: t}
+}
+
+// add queues pkts to go by send after delay, and reports whether there was room.
+func (q *repairQueue) add(delay time.Duration, pkts [][]byte, send func([]byte) error, owner repairOwner) bool {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if q.stopped || len(q.bursts) >= maxQueuedRepairs {
 		return false
-	default:
-		return answeringFragments || msgLen > fragment.MaxPacketLen
 	}
+	q.bursts = append(q.bursts, repairBurst{due: time.Now().Add(delay), pkts: pkts, send: send, owner: owner})
+	if len(q.bursts) == 1 {
+		q.timer.Reset(delay)
+	}
+	return true
 }
 
-// newOutbound builds an outboundMessage for msg, transparently enabling fragmentation when required.
-func (ft *fragTransport) newOutbound(msg []byte, localIndex uint32, returnPath func([]byte) error) (*outboundMessage, error) {
-	o := &outboundMessage{
-		msg:              msg,
-		sendOnReturnPath: returnPath,
+// take removes the bursts due by now, returns those still wanted, and sets the timer for the next one waiting.
+func (q *repairQueue) take(now time.Time) []repairBurst {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	n := 0
+	for n < len(q.bursts) && !q.bursts[n].due.After(now) {
+		n++
 	}
-	if ft.shouldFragment(len(msg), false) {
-		if err := o.useFragments(localIndex); err != nil {
-			return nil, err
+	var due []repairBurst
+	for _, b := range q.bursts[:n] {
+		if b.owner.wantsRepair() {
+			due = append(due, b)
 		}
 	}
-	return o, nil
+	rest := copy(q.bursts, q.bursts[n:])
+	clear(q.bursts[rest:])
+	q.bursts = q.bursts[:rest]
+	if rest > 0 {
+		q.timer.Reset(q.bursts[0].due.Sub(now))
+	} else {
+		q.timer.Stop()
+	}
+	return due
+}
+
+// stop drops everything queued and turns away anything more.
+func (q *repairQueue) stop() {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	q.stopped = true
+	q.bursts = nil
+	q.timer.Stop()
+}
+
+func (q *repairQueue) len() int {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	return len(q.bursts)
 }
 
 // sendTo returns a function sending a packet back the way via came: directly, or through the relay it arrived on. It
 // fails when via claims a relay it does not name, so a caller that gets a function may also use via's relay.
-func (ft *fragTransport) sendTo(via ViaSender) (func([]byte) error, error) {
-	f := ft.hm.f
+func (m *kemHandshakeManager) sendTo(via ViaSender) (func([]byte) error, error) {
+	f := m.hm.f
 	if !via.IsRelayed {
 		return func(p []byte) error {
 			return f.outside.WriteTo(p, via.UdpAddr)
@@ -137,12 +169,12 @@ func (ft *fragTransport) sendTo(via ViaSender) (func([]byte) error, error) {
 	}, nil
 }
 
-// sendFragmented sends packets to a peer: now immediately and later after the repair delay, if wanted reports true
-// then (and the transport has not stopped), and counts them in the message metrics as they go out. It returns the
-// first error from the immediate sends; errors from delayed sends are only logged.
-func (ft *fragTransport) sendFragmented(now, later [][]byte, send func([]byte) error, wanted func() bool) error {
+// transmit sends the packets of one send to a peer: now at once, and later after the repair delay if owner still
+// wants them then. It counts them in the message metrics as they go out and returns the first error from the
+// immediate sends; a repair that fails to send is only logged.
+func (m *kemHandshakeManager) transmit(now, later [][]byte, send func([]byte) error, owner repairOwner) error {
 	if len(now) > 0 {
-		ft.hm.messageMetrics.Tx(header.Handshake, header.MessageSubType(now[0][1]), int64(len(now)))
+		m.hm.messageMetrics.Tx(header.Handshake, header.MessageSubType(now[0][1]), int64(len(now)))
 	}
 	var first error
 	for _, p := range now {
@@ -150,88 +182,41 @@ func (ft *fragTransport) sendFragmented(now, later [][]byte, send func([]byte) e
 			first = err
 		}
 	}
-	switch delay := ft.frag.Load().repairDelay; {
-	case len(later) == 0:
-		// do nothing
-	case delay <= 0:
-		ft.sendRepair(later, send)
-	default:
-		time.AfterFunc(delay, func() {
-			if !ft.stopped.Load() && (wanted == nil || wanted()) {
-				ft.sendRepair(later, send)
-			}
-		})
+	if len(later) == 0 {
+		return first
+	}
+	if delay := time.Duration(m.repairDelay.Load()); delay > 0 {
+		m.repairs.add(delay, later, send, owner)
+	} else {
+		m.sendRepair(later, send)
 	}
 	return first
 }
 
+// sendDueRepairs sends the repair bursts whose delay is up by now.
+func (m *kemHandshakeManager) sendDueRepairs(now time.Time) {
+	for _, b := range m.repairs.take(now) {
+		m.sendRepair(b.pkts, b.send)
+	}
+}
+
 // sendRepair sends and counts repair fragments; errors are only logged.
-func (ft *fragTransport) sendRepair(later [][]byte, send func([]byte) error) {
-	ft.hm.messageMetrics.Tx(header.Handshake, header.MessageSubType(later[0][1]), int64(len(later)))
-	for _, p := range later {
+func (m *kemHandshakeManager) sendRepair(pkts [][]byte, send func([]byte) error) {
+	m.hm.messageMetrics.Tx(header.Handshake, header.MessageSubType(pkts[0][1]), int64(len(pkts)))
+	for _, p := range pkts {
 		if err := send(p); err != nil {
-			ft.hm.l.Debug("Failed to send handshake repair fragment", "error", err)
+			m.hm.l.Debug("Failed to send handshake repair fragment", "error", err)
 		}
 	}
 }
 
-// fragmentMode says when this node sends its own handshake messages as fragments. It reassembles fragments from others
-// unless the mode is never.
-type fragmentMode int
-
-const (
-	// fragmentAuto fragments a message too big for one packet, and answers a fragmented msg1 in fragments.
-	fragmentAuto fragmentMode = iota
-	// fragmentAlways fragments every handshake message.
-	fragmentAlways
-	// fragmentNever sends every message as one packet, as big as it is, relying on IP fragmentation, and drops
-	// fragments from others unread, as a node without fragment support does.
-	fragmentNever
-)
-
-func (m fragmentMode) String() string {
-	switch m {
-	case fragmentAlways:
-		return "always"
-	case fragmentNever:
-		return "never"
-	default:
-		return "auto"
+// repairDelayFrom reads handshakes.repair_delay. When unset, it follows tryInterval, the retry interval in effect.
+func repairDelayFrom(c *config.C, tryInterval time.Duration) (time.Duration, error) {
+	d := c.GetDuration("handshakes.repair_delay", tryInterval/repairDelayDivisor)
+	if d < 0 {
+		return 0, errors.New("handshakes.repair_delay must not be negative")
 	}
-}
-
-// fragmentConfig is the handshakes.fragment settings.
-type fragmentConfig struct {
-	mode        fragmentMode
-	repairDelay time.Duration
-}
-
-// fragmentConfigFrom reads the fragment settings. handshakes.repair_delay, when unset, follows tryInterval, the retry
-// interval in effect.
-func fragmentConfigFrom(c *config.C, tryInterval time.Duration) (fragmentConfig, error) {
-	cfg := fragmentConfig{repairDelay: c.GetDuration("handshakes.repair_delay", tryInterval/repairDelayDivisor)}
-	switch s := c.GetString("handshakes.fragment", "auto"); s {
-	case "auto":
-		cfg.mode = fragmentAuto
-	case "always":
-		cfg.mode = fragmentAlways
-	case "never":
-		cfg.mode = fragmentNever
-	default:
-		return cfg, fmt.Errorf("handshakes.fragment must be auto, always or never, not %q", s)
-	}
-	if cfg.repairDelay < 0 {
-		return cfg, fmt.Errorf("handshakes.repair_delay must not be negative")
-	}
-	return cfg, nil
-}
-
-// checkCurve refuses fragment settings a node with a certificate on curve could not handshake with.
-func (cfg fragmentConfig) checkCurve(curve cert.Curve) error {
-	if cfg.mode == fragmentNever && handshake.CurveRequiresFragmentation(curve) {
-		return fmt.Errorf("handshakes.fragment can not be never with a %s certificate, its handshake messages do not fit one packet", curve)
-	}
-	return nil
+	return d, nil
 }
 
 // fragTableConfig bounds the responder's reassembly of msg1 fragments from senders that have not authenticated yet.
@@ -242,31 +227,45 @@ var fragTableConfig = fragment.TableConfig{
 	TTL:          3 * time.Second,
 }
 
-// fragSlot reassembles one incoming fragmented continuation message (msg2 for an initiator, msg3 for a KEM responder).
+// fragSlot reassembles one incoming fragmented message of a pending handshake: a msg2 for an initiator, the msg3 for
+// a responder.
 type fragSlot struct {
 	fragID uint32
 	msgLen uint16
 	a      *fragment.Assembly
 }
 
+// assembly returns the slot's assembly for the message fh belongs to, starting the slot over when it holds none or
+// another message's.
+func (s *fragSlot) assembly(fh fragment.Header) *fragment.Assembly {
+	if s.a != nil && s.fragID == fh.FragID && s.msgLen == fh.MsgLen {
+		return s.a
+	}
+	a, err := fragment.NewAssembly(fh)
+	if err != nil {
+		return nil
+	}
+	*s = fragSlot{fragID: fh.FragID, msgLen: fh.MsgLen, a: a}
+	return a
+}
+
+// fragSlots reassembles the msg2s arriving for one initiator handshake, a slot for each responder answering it.
+type fragSlots [maxFragSlots]fragSlot
+
 // slotFor returns the assembly collecting fragments with fh's FragID, starting one if there is none. A peer
 // never changes its FragID or MsgLen, so a fragment whose MsgLen disagrees with its slot starts that slot over.
 // When every slot is taken, the one holding the fewest symbols is replaced.
-func (fp *fragPeerState) slotFor(fh fragment.Header) *fragment.Assembly {
+func (fp *fragSlots) slotFor(fh fragment.Header) *fragment.Assembly {
 	victim := -1
-	for i := range fp.fragSlots {
-		s := &fp.fragSlots[i]
-		if s.a != nil && s.fragID == fh.FragID {
-			if s.msgLen == fh.MsgLen {
-				return s.a
-			}
+	for i := range fp {
+		if fp[i].a != nil && fp[i].fragID == fh.FragID {
 			victim = i
 			break
 		}
 	}
 	if victim < 0 {
-		for i := range fp.fragSlots {
-			if fp.fragSlots[i].a == nil {
+		for i := range fp {
+			if fp[i].a == nil {
 				victim = i
 				break
 			}
@@ -274,32 +273,27 @@ func (fp *fragPeerState) slotFor(fh fragment.Header) *fragment.Assembly {
 	}
 	if victim < 0 {
 		victim = 0
-		for i := 1; i < len(fp.fragSlots); i++ {
-			if fp.fragSlots[i].a.Stored() < fp.fragSlots[victim].a.Stored() {
+		for i := 1; i < len(fp); i++ {
+			if fp[i].a.Stored() < fp[victim].a.Stored() {
 				victim = i
 			}
 		}
+		fp[victim] = fragSlot{}
 	}
-
-	a, err := fragment.NewAssembly(fh)
-	if err != nil {
-		return nil
-	}
-	fp.fragSlots[victim] = fragSlot{fragID: fh.FragID, msgLen: fh.MsgLen, a: a}
-	return a
+	return fp[victim].assembly(fh)
 }
 
 // dropSlot releases the slot holding a.
-func (fp *fragPeerState) dropSlot(a *fragment.Assembly) {
-	for i := range fp.fragSlots {
-		if fp.fragSlots[i].a == a {
-			fp.fragSlots[i] = fragSlot{}
+func (fp *fragSlots) dropSlot(a *fragment.Assembly) {
+	for i := range fp {
+		if fp[i].a == a {
+			fp[i] = fragSlot{}
 		}
 	}
 }
 
-// fragKey identifies one message's fragments in fragTable. stage separates
-// msg1 (0) from msg3 repeats (3) sharing the same FragID in the KEM manager.
+// fragKey identifies one message's fragments, by one path, in fragTable. stage separates an initiator's msg1 (0)
+// from the copies of its msg3 (3), which are counted under the same FragID.
 type fragKey struct {
 	addr   netip.AddrPort
 	relay  uint32
@@ -329,19 +323,17 @@ func fragKeyFor(via ViaSender, fragID uint32) (fragKey, fragSource) {
 	return fragKey{addr: via.UdpAddr, fragID: fragID}, fragSource{prefix: prefix}
 }
 
-// reassembled turns a decoded message into the packet the handshake Machine expects, unfragmented: the header of one
-// of its fragments, less the fragmented flag, in the header.Len bytes left for it in front of the message.
+// reassembled turns a decoded message into the packet the handshake Machine expects: the Nebula header of one of its
+// fragments written into the header.Len bytes reserved in front of the message.
 func reassembled(h *header.H, pkt []byte) []byte {
-	// Only a fragmented subtype reaches here.
-	pattern, _ := header.FragmentedPattern(h.Subtype)
-	return header.Encode(pkt, header.Version, header.Handshake, pattern, h.RemoteIndex, h.MessageCounter)[:len(pkt)]
+	return header.Encode(pkt, header.Version, header.Handshake, h.Subtype, h.RemoteIndex, h.MessageCounter)[:len(pkt)]
 }
 
-// inboundInfo describes how an incoming handshake message arrived, for fragment transport and amplification budgeting.
+// inboundInfo describes how an incoming msg1 arrived, for amplification budgeting and repeat detection.
 type inboundInfo struct {
-	fragmented bool // it came as fragments, so its sender reassembles them
-	validated  bool // it came by a relay, or with a valid cookie, so its address is known to receive
-	received   int  // the bytes it took, which bound the answer to an address not validated
+	validated bool   // it came by a relay, or with a valid cookie, so its address is known to receive
+	received  int    // the bytes it took, which bound the answer to an address not validated
+	fragID    uint32 // the sender's local index, the FragID of the fragments it came as
 }
 
 // budget is how many bytes may answer an incoming message before its address is validated: -1 for a validated
@@ -464,23 +456,23 @@ func (c *fragCookies) valid(key fragKey, cookie fragment.Cookie, now time.Time) 
 	return false
 }
 
-// sendCookie answers a msg1 with a cookie reply of the fragmented subtype given, naming the initiator by fragID. The
-// reply is never larger than what triggered it, so it reflects nothing and needs no rate limit.
-func (ft *fragTransport) sendCookie(via ViaSender, subtype header.MessageSubType, fragID uint32, key fragKey, received int, now time.Time) {
+// sendCookie answers a msg1 with a cookie reply naming the initiator by fragID. The reply is never larger than what
+// triggered it, so it reflects nothing and needs no rate limit.
+func (m *kemHandshakeManager) sendCookie(via ViaSender, fragID uint32, key fragKey, received int, now time.Time) {
 	if received < fragCookieReplyLen {
 		return
 	}
-	send, err := ft.sendTo(via)
+	send, err := m.sendTo(via)
 	if err != nil {
-		ft.hm.l.Debug("Failed to send handshake cookie", "to", via, "error", err)
+		m.hm.l.Debug("Failed to send handshake cookie", "to", via, "error", err)
 		return
 	}
-	c := ft.cookies.make(key, now)
+	c := m.cookies.make(key, now)
 	reply := make([]byte, header.Len, fragCookieReplyLen)
-	header.Encode(reply, header.Version, header.Handshake, subtype, fragID, fragCookieCounter)
+	header.Encode(reply, header.Version, header.Handshake, header.HandshakeIX1MLKEM, fragID, fragCookieCounter)
 	reply = append(reply, c[:]...)
-	ft.hm.messageMetrics.Tx(header.Handshake, subtype, 1)
+	m.hm.messageMetrics.Tx(header.Handshake, header.HandshakeIX1MLKEM, 1)
 	if err := send(reply); err != nil {
-		ft.hm.l.Debug("Failed to send handshake cookie", "to", via, "error", err)
+		m.hm.l.Debug("Failed to send handshake cookie", "to", via, "error", err)
 	}
 }

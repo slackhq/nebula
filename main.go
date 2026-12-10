@@ -266,18 +266,15 @@ func Main(c *config.C, configTest bool, buildVersion string, l *slog.Logger, dev
 	}
 
 	tryInterval := c.GetDuration("handshakes.try_interval", DefaultHandshakeTryInterval)
-	fragmentCfg, err := fragmentConfigFrom(c, tryInterval)
-	if err == nil {
-		err = fragmentCfg.checkCurve(pki.getCertState().GetDefaultCertificate().Curve())
-	}
+	repairDelay, err := repairDelayFrom(c, tryInterval)
 	if err != nil {
-		return nil, util.ContextualizeIfNeeded("Failed to load handshake fragment settings", err)
+		return nil, util.ContextualizeIfNeeded("Failed to load handshake repair_delay", err)
 	}
 	handshakeConfig := HandshakeConfig{
 		tryInterval:    tryInterval,
 		retries:        int64(c.GetInt("handshakes.retries", DefaultHandshakeRetries)),
 		triggerBuffer:  c.GetInt("handshakes.trigger_buffer", DefaultHandshakeTriggerBuffer),
-		fragment:       fragmentCfg,
+		repairDelay:    repairDelay,
 		messageMetrics: messageMetrics,
 	}
 	if handshakeConfig.tryInterval <= 0 {
@@ -286,7 +283,7 @@ func Main(c *config.C, configTest bool, buildVersion string, l *slog.Logger, dev
 
 	handshakeManager := NewHandshakeManager(l, hostMap, lightHouse, udpConns[0], handshakeConfig)
 	lightHouse.handshakeTrigger = handshakeManager.trigger
-	c.RegisterReloadCallback(handshakeManager.reloadFragment)
+	c.RegisterReloadCallback(handshakeManager.reloadRepairDelay)
 
 	ds, err := newDnsServerFromConfig(ctx, l, pki, hostMap, c)
 	if err != nil {

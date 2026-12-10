@@ -30,7 +30,7 @@ func hybridConfig() m {
 
 // isHybrid reports whether h is a hybrid handshake packet, a fragment or a cookie reply.
 func isHybrid(h *header.H) bool {
-	return h != nil && (h.Subtype == header.HandshakeIX1MLKEM || h.Subtype == header.HandshakeIX1MLKEMFragmented)
+	return h != nil && h.Subtype == header.HandshakeIX1MLKEM
 }
 
 // hybridTally counts handshake packets by pattern and message.
@@ -163,32 +163,6 @@ func TestHybridHandshake(t *testing.T) {
 	}
 	assert.Equal(t, hybridCurve, peerCurve(t, myControl, theirVpn[0].Addr()))
 	assert.Equal(t, hybridCurve, peerCurve(t, theirControl, myVpn[0].Addr()))
-
-	myControl.Stop()
-	theirControl.Stop()
-}
-
-// TestHybridFragmentNever checks a hybrid handshake does not need fragments: with handshakes.fragment: never each of
-// its four messages travels as one packet, as big as it is, as a classical one does.
-func TestHybridFragmentNever(t *testing.T) {
-	t.Parallel()
-	never := func() m { return m{"handshakes": m{"repair_delay": "0s", "fragment": "never"}} }
-	myControl, theirControl, myVpn, theirVpn, _, _, r := newHybridPair(t, never(), never())
-	defer r.RenderFlow()
-
-	myControl.InjectTunPacket(BuildTunUDPPacket(theirVpn[0].Addr(), 80, myVpn[0].Addr(), 80, []byte("Hi from me")))
-	seen := map[uint64]int{}
-	require.True(t, routeUntilTunnelData(t, r, theirControl, 5*time.Second, func(p *udp.Packet, _ *nebula.Control) router.ExitType {
-		var h header.H
-		if h.Parse(p.Data) == nil && h.Type == header.Handshake {
-			assert.Equal(t, header.HandshakeIX1MLKEM, h.Subtype, "a handshake message travelled as fragments")
-			seen[h.MessageCounter]++
-		}
-		return router.KeepRouting
-	}), "tunnel never came up")
-	assertUdpPacket(t, []byte("Hi from me"), theirControl.GetFromTun(true), myVpn[0].Addr(), theirVpn[0].Addr(), 80, 80)
-	assert.Equal(t, hybridCurve, peerCurve(t, myControl, theirVpn[0].Addr()))
-	assert.Equal(t, map[uint64]int{1: 1, 2: 1, 3: 1, 4: 1}, seen, "each handshake message travels once unfragmented")
 
 	myControl.Stop()
 	theirControl.Stop()
@@ -1137,7 +1111,7 @@ func TestHybridAmplificationBounds(t *testing.T) {
 					// Inject a forged cookie reply from an off-path bystander IP while msg1 is in flight.
 					checkedCookie = true
 					cookie := make([]byte, header.Len, header.Len+fragment.CookieLen)
-					header.Encode(cookie, header.Version, header.Handshake, header.HandshakeIX1MLKEMFragmented, initiatorIdx, 0)
+					header.Encode(cookie, header.Version, header.Handshake, header.HandshakeIX1MLKEM, initiatorIdx, 0)
 					cookie = append(cookie, make([]byte, fragment.CookieLen)...)
 					myControl.InjectUDPPacket(&udp.Packet{From: bystanderUdp, To: myUdp, Data: cookie})
 				}
