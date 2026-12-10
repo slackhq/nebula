@@ -53,7 +53,7 @@ func Test_NewHandshakeManagerVpnIp(t *testing.T) {
 	assert.Empty(t, mainHM.Hosts)
 
 	// Confirm they are in the pending index list
-	assert.Contains(t, blah.vpnIps, ip)
+	assert.Contains(t, blah.ix.vpnIps, ip)
 
 	// Jump ahead `HandshakeRetries` ticks, offset by one to get the sleep logic right
 	for i := 1; i <= DefaultHandshakeRetries+1; i++ {
@@ -62,13 +62,13 @@ func Test_NewHandshakeManagerVpnIp(t *testing.T) {
 	}
 
 	// Confirm they are still in the pending index list
-	assert.Contains(t, blah.vpnIps, ip)
+	assert.Contains(t, blah.ix.vpnIps, ip)
 
 	// Tick 1 more time, a minute will certainly flush it out
 	blah.NextOutboundHandshakeTimerTick(now.Add(time.Minute))
 
 	// Confirm they have been removed
-	assert.NotContains(t, blah.vpnIps, ip)
+	assert.NotContains(t, blah.ix.vpnIps, ip)
 }
 
 func testCountTimerWheelEntries(tw *LockingTimerWheel[outboundRetry]) (c int) {
@@ -213,7 +213,9 @@ func TestHandleIncomingDispatch(t *testing.T) {
 		hm := newHM()
 		h := &header.H{Type: header.Handshake, Subtype: header.MessageSubType(99), MessageCounter: 1}
 		hm.HandleIncoming(via, pkt, h)
-		assert.Empty(t, hm.indexes, "no pending handshake should be created")
+		assert.Empty(t, hm.ix.indexes, "no pending handshake should be created")
+		assert.Empty(t, hm.hybrid.outboundByIndex, "no pending handshake should be created")
+		assert.Empty(t, hm.hybrid.respondersByIndex, "no pending handshake should be created")
 	})
 
 	t.Run("stage-1 with non-zero RemoteIndex dropped", func(t *testing.T) {
@@ -225,7 +227,7 @@ func TestHandleIncomingDispatch(t *testing.T) {
 			MessageCounter: 1,
 		}
 		hm.HandleIncoming(via, pkt, h)
-		assert.Empty(t, hm.indexes, "spoofed stage-1 must not create a pending machine")
+		assert.Empty(t, hm.ix.indexes, "spoofed stage-1 must not create a pending machine")
 	})
 
 	t.Run("continuation with no matching pending index dropped", func(t *testing.T) {
@@ -237,7 +239,7 @@ func TestHandleIncomingDispatch(t *testing.T) {
 			MessageCounter: 2,
 		}
 		hm.HandleIncoming(via, pkt, h)
-		assert.Empty(t, hm.indexes, "orphan stage-2 must not create state")
+		assert.Empty(t, hm.ix.indexes, "orphan stage-2 must not create state")
 	})
 }
 
@@ -286,19 +288,19 @@ func TestBlocklistedHandshakeLogLevelAndCounter(t *testing.T) {
 
 	h := &header.H{}
 	require.NoError(t, h.Parse(packet))
-	hm.beginHandshake(via, packet, h, inboundInfo{})
+	hm.ix.handleMsg1(via, packet, h, inboundInfo{})
 	entry := findEntry(t, handler.entries, "Failed to process handshake packet")
 	assert.Equal(t, slog.LevelDebug, entry.Level)
 	require.ErrorIs(t, entry.Attrs["error"].(error), cert.ErrBlockListed)
 	assert.Equal(t, int64(1), hm.metricRejectedBlocklisted.Count())
 
 	handler.entries = nil
-	hm.beginHandshake(via, nil, h, inboundInfo{})
+	hm.ix.handleMsg1(via, nil, h, inboundInfo{})
 	entry = findEntry(t, handler.entries, "Failed to process handshake packet")
 	assert.Equal(t, slog.LevelError, entry.Level)
 	assert.Equal(t, int64(1), hm.metricRejectedBlocklisted.Count())
 
-	// The initiator sees the same rejection in continueHandshake, after a
+	// The initiator sees the same rejection in handleMsg2, after a
 	// responder has accepted its first packet and sent a valid reply.
 	cleanPool := ct.NewTestCAPool(ca)
 	responder, err := handshake.NewMachine(cert.Version2,
@@ -322,12 +324,13 @@ func TestBlocklistedHandshakeLogLevelAndCounter(t *testing.T) {
 		machine:  initiator,
 		hostinfo: &HostInfo{localIndexId: 1, vpnAddrs: []netip.Addr{netip.MustParseAddr("10.0.0.2")}},
 	}
-	initiatingHM.indexes[1] = hh
+	initiatingHM.ix.indexes[1] = hh
+	initiatingHM.pendingIndexes.Store(uint32(1), hh)
 	via.IsRelayed = true // skip the remote allow list before certificate validation
-	initiatingHM.continueHandshake(via, hh, response, false)
+	initiatingHM.ix.handleMsg2(via, hh, response)
 	assert.Equal(t, int64(1), initiatingHM.metricRejectedBlocklisted.Count())
 	assert.True(t, initiator.Failed())
-	assert.Empty(t, initiatingHM.indexes, "a handshake whose Machine failed is no longer pending")
+	assert.Empty(t, initiatingHM.ix.indexes, "a handshake whose Machine failed is no longer pending")
 }
 
 // Test_PendingHandshakeHasRemotes covers create-tunnel -address: a pending hostinfo must already
@@ -504,14 +507,14 @@ func TestResponderPendingFollowsMachine(t *testing.T) {
 		hm, conn := newHM()
 		msg1, h := msg1From(certState("initiator", "10.0.0.2/24"))
 		hm.HandleIncoming(via, msg1, h)
-		assert.Empty(t, hm.indexes, "its Machine is complete, so nothing is pending")
+		assert.Empty(t, hm.ix.indexes, "its Machine is complete, so nothing is pending")
 		tunnel := hm.mainHostMap.QueryVpnAddr(peer)
 		require.NotNil(t, tunnel)
 		assert.Len(t, conn.take(), 1, "msg2")
 
 		// A repeat is refused by the Machine built for it and answered with the first msg2.
 		hm.HandleIncoming(via, msg1, h)
-		assert.Empty(t, hm.indexes)
+		assert.Empty(t, hm.ix.indexes)
 		assert.Same(t, tunnel, hm.mainHostMap.QueryVpnAddr(peer))
 		assert.Len(t, conn.take(), 1, "the same msg2 again")
 	})
@@ -521,7 +524,7 @@ func TestResponderPendingFollowsMachine(t *testing.T) {
 		// Its certificate has our own address.
 		msg1, h := msg1From(certState("me too", "10.0.0.1/24"))
 		hm.HandleIncoming(via, msg1, h)
-		assert.Empty(t, hm.indexes)
+		assert.Empty(t, hm.ix.indexes)
 		assert.Nil(t, hm.mainHostMap.QueryVpnAddr(netip.MustParseAddr("10.0.0.1")))
 		assert.Empty(t, conn.take())
 	})
@@ -577,35 +580,32 @@ func TestContinueAsResponderRemoteAllowList(t *testing.T) {
 	deniedVia := ViaSender{UdpAddr: netip.MustParseAddrPort("198.51.100.5:4242")}
 	allowedVia := ViaSender{UdpAddr: netip.MustParseAddrPort("192.0.2.9:4242")}
 
-	hostinfo := &HostInfo{
-		localIndexId:  22,
-		remoteIndexId: 11,
+	pr := &hybridResponder{
+		localIndex:    22,
+		remoteIndex:   11,
 		vpnAddrs:      []netip.Addr{peer},
-		remotes:       hm.lightHouse.QueryCache([]netip.Addr{peer}),
+		machine:       respM,
+		msg1:          msg1[header.Len:],
+		initialRemote: initialRemote,
+		startTime:     time.Now(),
 	}
-	hostinfo.setHandshakeExchange(msg1[header.Len:], nil)
-	hostinfo.SetRemote(initialRemote)
-
-	hh := &HandshakeHostInfo{
-		hostinfo:  hostinfo,
-		machine:   respM,
-		startTime: time.Now(),
-	}
-	hm.indexes[hostinfo.localIndexId] = hh
+	hm.hybrid.respondersByIndex[pr.localIndex] = pr
+	hm.pendingIndexes.Store(pr.localIndex, pr)
 	stageBefore := respM.MessageIndex()
 
 	// A packet from a disallowed UDP remote must be dropped without advancing the machine or changing remote.
-	hm.continueAsResponder(deniedVia, hh, msg1, false)
-	assert.Same(t, hh, hm.queryIndex(hostinfo.localIndexId), "pending responder must remain tracked")
+	hm.hybrid.handleMsg3(deniedVia, pr, msg1, false)
+	assert.Same(t, pr, hm.hybrid.queryResponderByIndex(pr.localIndex), "pending responder must remain tracked")
 	assert.Equal(t, stageBefore, respM.MessageIndex(), "machine must not advance on disallowed remote")
 	assert.False(t, respM.Failed())
-	assert.Equal(t, initialRemote, hostinfo.GetRemote(), "remote must not change")
+	assert.Equal(t, initialRemote, pr.initialRemote, "remote must not change")
 	assert.Nil(t, hm.mainHostMap.QueryVpnAddr(peer), "tunnel must not be installed")
 
 	// The same packet from an allowed UDP remote advances the machine, completes the handshake, and updates remote.
-	hm.continueAsResponder(allowedVia, hh, msg1, false)
-	assert.Nil(t, hm.queryIndex(hostinfo.localIndexId))
+	hm.hybrid.handleMsg3(allowedVia, pr, msg1, false)
+	assert.Nil(t, hm.hybrid.queryResponderByIndex(pr.localIndex))
 	assert.Greater(t, respM.MessageIndex(), stageBefore)
-	assert.Same(t, hostinfo, hm.mainHostMap.QueryVpnAddr(peer))
-	assert.Equal(t, allowedVia.UdpAddr, hostinfo.GetRemote())
+	installed := hm.mainHostMap.QueryVpnAddr(peer)
+	require.NotNil(t, installed)
+	assert.Equal(t, allowedVia.UdpAddr, installed.GetRemote())
 }

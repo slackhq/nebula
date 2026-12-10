@@ -103,7 +103,7 @@ func (f *Interface) readOutsidePackets(via ViaSender, packet []byte, rxc *rxCont
 	if hostinfo == nil || hostinfo.ConnectionState == nil {
 		// An index a handshake is pending under is one we gave out, and the peer may finish its side and send
 		// before we finish ours. A RecvError would tear its new tunnel down.
-		if !via.IsRelayed && f.handshakeManager.queryIndex(h.RemoteIndex) == nil {
+		if !via.IsRelayed && !f.handshakeManager.hasPendingIndex(h.RemoteIndex) {
 			f.maybeSendRecvError(via.UdpAddr, h.RemoteIndex)
 		}
 		return

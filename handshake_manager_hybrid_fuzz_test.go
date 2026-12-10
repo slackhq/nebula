@@ -262,7 +262,7 @@ func FuzzHybridHandshakeNetwork(f *testing.F) {
 		if flags&8 != 0 {
 			// Put the responder's fragment table under load so unvalidated fragmented msg1
 			// packets trigger sendCookie -> handleCookie -> cookies.valid round-trips.
-			respHM.fragTable = fragment.NewTable[fragKey, fragSource](fragment.TableConfig{
+			respHM.hybrid.fragTable = fragment.NewTable[fragKey, fragSource](fragment.TableConfig{
 				MaxBytes:     64 * 1024,
 				MaxEntries:   2,
 				MaxPerSource: 1,
@@ -270,7 +270,7 @@ func FuzzHybridHandshakeNetwork(f *testing.F) {
 			})
 			dummyHdr := fragment.Header{FragID: 0xdeadbeef, MsgLen: 2000, Index: 0}
 			if l, err := dummyHdr.Layout(); err == nil {
-				_, _ = respHM.fragTable.Add(
+				_, _ = respHM.hybrid.fragTable.Add(
 					fragKey{addr: netip.MustParseAddrPort("198.51.100.200:4242"), fragID: dummyHdr.FragID},
 					fragSource{addr: netip.MustParseAddrPort("198.51.100.200:4242")},
 					time.Now(), dummyHdr, make([]byte, l.SymbolSize),
@@ -321,11 +321,11 @@ func FuzzHybridHandshakeNetwork(f *testing.F) {
 				},
 			})
 		})
-		hh := initHM.queryVpnIp(respVpn)
+		hh := initHM.hybrid.queryOutboundByVpn(respVpn)
 		if hh == nil {
 			t.Fatal("StartHandshake did not create pending entry")
 		}
-		initHM.handleOutbound(outboundRetry{vpnAddr: respVpn, attempt: hh.attempt}, false)
+		initHM.hybrid.handleOutbound(outboundRetry{vpnAddr: respVpn, attempt: hh.attempt}, false)
 
 		type queuedPkt struct {
 			toResp bool
@@ -409,8 +409,8 @@ func FuzzHybridHandshakeNetwork(f *testing.F) {
 				}
 			case 5:
 				// Trigger an initiator outbound retry on whatever handshake is currently pending.
-				if cur := initHM.queryVpnIp(respVpn); cur != nil {
-					initHM.handleOutbound(outboundRetry{vpnAddr: respVpn, attempt: cur.attempt}, op&0x10 != 0)
+				if cur := initHM.hybrid.queryOutboundByVpn(respVpn); cur != nil {
+					initHM.hybrid.handleOutbound(outboundRetry{vpnAddr: respVpn, attempt: cur.attempt}, op&0x10 != 0)
 				}
 			case 6:
 				// Inject fuzz-crafted bytes to responder or initiator, optionally from an alternate path.
@@ -451,9 +451,9 @@ func FuzzHybridHandshakeNetwork(f *testing.F) {
 			case 9:
 				// Advance simulated clock and run fragment/cookie/pending-responder maintenance ticks.
 				now = now.Add(time.Duration(1+int(op>>4)*5) * time.Second)
-				respHM.tickFragmentTransport(now)
-				respHM.expirePendingResponders(now)
-				initHM.tickFragmentTransport(now)
+				respHM.hybrid.tickFragmentTransport(now)
+				respHM.hybrid.expirePendingResponders(now)
+				initHM.hybrid.tickFragmentTransport(now)
 			case 10:
 				// Trigger relayEstablished on the initiator so msg1 is sent via a relay callback.
 				initHM.relayEstablished(respVpn, relayVpn, func(p []byte) error {
@@ -543,8 +543,8 @@ func FuzzHybridResponderPackets(f *testing.F) {
 			rl.addrs = []netip.AddrPort{netip.MustParseAddrPort("198.51.100.20:4242")}
 			initHM.lightHouse.addrMap[respVpn] = rl
 			initHM.StartHandshake(respVpn, nil)
-			hh := initHM.queryVpnIp(respVpn)
-			initHM.handleOutbound(outboundRetry{vpnAddr: respVpn, attempt: hh.attempt}, false)
+			hh := initHM.hybrid.queryOutboundByVpn(respVpn)
+			initHM.hybrid.handleOutbound(outboundRetry{vpnAddr: respVpn, attempt: hh.attempt}, false)
 			for _, p := range initConn.take() {
 				fuzzDeliver(respHM, via, p)
 			}
@@ -552,8 +552,8 @@ func FuzzHybridResponderPackets(f *testing.F) {
 			for _, p := range msg2Pkts {
 				var h header.H
 				if err := h.Parse(p); err == nil {
-					if hhR := respHM.queryIndex(h.RemoteIndex); hhR != nil {
-						respIndex = hhR.hostinfo.localIndexId
+					if pr := respHM.hybrid.queryResponderByIndex(h.RemoteIndex); pr != nil {
+						respIndex = pr.localIndex
 					}
 				}
 				fuzzDeliver(initHM, ViaSender{UdpAddr: netip.MustParseAddrPort("198.51.100.20:4242")}, p)
@@ -567,12 +567,12 @@ func FuzzHybridResponderPackets(f *testing.F) {
 					respIndex = hi.localIndexId
 				}
 			} else {
-				respHM.RLock()
-				for idx := range respHM.indexes {
+				respHM.hybrid.RLock()
+				for idx := range respHM.hybrid.respondersByIndex {
 					respIndex = idx
 					break
 				}
-				respHM.RUnlock()
+				respHM.hybrid.RUnlock()
 			}
 		}
 
