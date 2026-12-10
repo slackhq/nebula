@@ -650,7 +650,7 @@ func TestFragCookieUnderLoad(t *testing.T) {
 
 	t.Run("a reply never outgrows what prompted it", func(t *testing.T) {
 		p, h := msg1Fragment(t, 8, nil)
-		hm.kem.sendCookie(hm, via, header.HandshakeIX1MLKEMFragmented, 8, fragKey{}, fragCookieReplyLen-1, time.Now())
+		hm.kem.sendCookie(via, header.HandshakeIX1MLKEMFragmented, 8, fragKey{}, fragCookieReplyLen-1, time.Now())
 		assert.Empty(t, conn.take())
 		hm.kem.handleIncoming(via, p, h)
 		assert.Len(t, conn.take(), 1)
@@ -941,6 +941,43 @@ func TestMsg2Slots(t *testing.T) {
 		n, _ := slotsUsed(hh)
 		assert.Zero(t, n)
 	})
+
+	t.Run("fragments arriving while awaiting msg4 take no slot", func(t *testing.T) {
+		hm, _ := newFragTestManager(t)
+		hh := &kemOutbound{
+			HandshakeHostInfo: HandshakeHostInfo{hostinfo: &HostInfo{localIndexId: 42}},
+			outbound:          &outboundMessage{sendOnReturnPath: func([]byte) error { return nil }},
+		}
+		hm.kem.Lock()
+		hm.kem.outboundByIndex[42] = hh
+		hm.kem.Unlock()
+
+		fh, sym, err := fragment.Parse(pktsB[0][header.Len:])
+		require.NoError(t, err)
+		msg, ok := hm.kem.collectInitFragment(ViaSender{}, hh, &header.H{RemoteIndex: 42, MessageCounter: 4}, fh, sym)
+		assert.False(t, ok)
+		assert.Nil(t, msg)
+		n, _ := slotsUsed(hh)
+		assert.Zero(t, n, "msg4 is never fragmented so no reassembly slot should be allocated")
+	})
+
+	t.Run("fragments for a superseded index after in-place reset take no slot", func(t *testing.T) {
+		hm, _ := newFragTestManager(t)
+		hh := &kemOutbound{
+			HandshakeHostInfo: HandshakeHostInfo{hostinfo: &HostInfo{localIndexId: 43}},
+		}
+		hm.kem.Lock()
+		hm.kem.outboundByIndex[43] = hh
+		hm.kem.Unlock()
+
+		fh, sym, err := fragment.Parse(pktsB[0][header.Len:])
+		require.NoError(t, err)
+		msg, ok := hm.kem.collectInitFragment(ViaSender{}, hh, &header.H{RemoteIndex: 42, MessageCounter: 2}, fh, sym)
+		assert.False(t, ok)
+		assert.Nil(t, msg)
+		n, _ := slotsUsed(hh)
+		assert.Zero(t, n)
+	})
 }
 
 // A delayed repair is wanted only while its owning hybrid handshake is still pending,
@@ -1005,7 +1042,7 @@ func TestSendFragmentedDelayedRepair(t *testing.T) {
 	hm.kem.Unlock()
 
 	before := counter.Count()
-	require.NoError(t, hm.kem.sendFragmented(hm, now, later, send, hm.kem.responderRepairWanted(pr)))
+	require.NoError(t, hm.kem.sendFragmented(now, later, send, hm.kem.responderRepairWanted(pr)))
 	var sent int
 	require.Eventually(t, func() bool {
 		sent += len(conn.take())
@@ -1015,7 +1052,7 @@ func TestSendFragmentedDelayedRepair(t *testing.T) {
 
 	// Owned by nothing current, the repair is dropped when due.
 	before = counter.Count()
-	require.NoError(t, hm.kem.sendFragmented(hm, now, later, send, hm.kem.responderRepairWanted(&kemResponder{localIndex: 8})))
+	require.NoError(t, hm.kem.sendFragmented(now, later, send, hm.kem.responderRepairWanted(&kemResponder{localIndex: 8})))
 	assert.Len(t, conn.take(), 1)
 	time.Sleep(20 * time.Millisecond)
 	assert.Empty(t, conn.take(), "the repair is dropped")
@@ -1024,7 +1061,7 @@ func TestSendFragmentedDelayedRepair(t *testing.T) {
 	// Nothing goes out after the transport stops.
 	hm.stopFragmentTransport()
 	before = counter.Count()
-	require.NoError(t, hm.kem.sendFragmented(hm, now, later, send, hm.kem.responderRepairWanted(pr)))
+	require.NoError(t, hm.kem.sendFragmented(now, later, send, hm.kem.responderRepairWanted(pr)))
 	assert.Len(t, conn.take(), 1)
 	time.Sleep(20 * time.Millisecond)
 	assert.Empty(t, conn.take(), "repair dropped once stopped")

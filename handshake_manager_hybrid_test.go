@@ -3,6 +3,7 @@
 package nebula
 
 import (
+	"bytes"
 	"crypto/mlkem"
 	"encoding/binary"
 	"net/netip"
@@ -567,7 +568,7 @@ func TestHybridForgedMsg2(t *testing.T) {
 		require.True(t, hm.kem.buildMsg1(hh))
 
 		msg2, _ := forgedMsg2For(t, hh.outbound.msg)
-		hm.kem.handleInitiatorContinuation(via, hh, msg2)
+		hm.kem.handleInitiatorContinuation(via, hh, hh.hostinfo.localIndexId, msg2)
 
 		// flynn/noise sends the static public key derived from forgedPriv in s, so the
 		// initiator rejects the forged msg2 at cert verification without sending msg3 or flushing.
@@ -602,7 +603,7 @@ func TestHybridForgedMsg2(t *testing.T) {
 		require.True(t, hm.kem.buildMsg1(hh))
 
 		msg2, _ := forgedMsg2For(t, hh.outbound.msg)
-		hm.kem.handleInitiatorContinuation(via, hh, msg2)
+		hm.kem.handleInitiatorContinuation(via, hh, hh.hostinfo.localIndexId, msg2)
 
 		assert.Nil(t, hm.kem.queryOutboundByVpn(respAddr))
 		assert.Nil(t, hm.kem.queryOutboundByIndex(hh.hostinfo.localIndexId))
@@ -849,9 +850,13 @@ func TestHybridResponderConcurrentMsg1Lookup(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			for !done.Load() {
-				if pending, _ := hm.kem.checkMsg1AlreadySeen(initAddr, 777, msg1[header.Len:]); pending != nil {
-					assert.Equal(t, uint64(2), handshakeStage(pending.msg2), "msg1 repeat must always snapshot msg2, never msg4")
+				hm.kem.RLock()
+				for _, pr := range hm.kem.respondersByInitiator[777] {
+					if bytes.Equal(pr.msg1, msg1[header.Len:]) {
+						assert.Equal(t, uint64(2), handshakeStage(pr.msg2), "msg1 repeat must always snapshot msg2, never msg4")
+					}
 				}
+				hm.kem.RUnlock()
 			}
 		}()
 		go func() {
@@ -952,15 +957,31 @@ func TestHybridUnauthenticatedMsg2DoesNotBlockRemote(t *testing.T) {
 			origHH := hm.kem.queryOutboundByVpn(respAddr)
 			require.NotNil(t, origHH)
 			require.True(t, hm.kem.buildMsg1(origHH))
+			origAttempt := origHH.attempt
+			origIdx := origHH.hostinfo.localIndexId
+			origOutbound := origHH.outbound
+			// Simulate an in-progress msg2 fragment slot from another responder; resetOutbound must clear it.
+			feedMsg2(t, origHH, msg2Fragments(t, make([]byte, 3000), 1001)[0])
+			nSlots, _ := slotsUsed(origHH)
+			require.Equal(t, 1, nSlots)
 
 			msg2 := hybridMsg2(t, ca, tc.responderCS, origHH.outbound.msg)
-			hm.kem.handleInitiatorContinuation(peerVia, origHH, msg2)
+			hm.kem.handleInitiatorContinuation(peerVia, origHH, origIdx, msg2)
 
 			newHH := hm.kem.queryOutboundByVpn(respAddr)
-			require.NotNil(t, newHH, "handshake must restart instead of dropping queued traffic")
-			require.NotSame(t, origHH, newHH)
-			assert.Len(t, newHH.packetStore, 1, "queued packets must be preserved across restart")
-			assert.Contains(t, newHH.ignoredRemotes, peerVia.UdpAddr, "offending remote ignored for restarted attempt")
+			require.NotNil(t, newHH, "handshake must reset instead of dropping queued traffic")
+			require.Same(t, origHH, newHH, "reset happens in place on the same outbound struct")
+			assert.NotEqual(t, origAttempt, newHH.attempt, "attempt ID must advance on reset")
+			assert.Zero(t, newHH.hostinfo.localIndexId, "old local index must be cleared")
+			assert.Nil(t, newHH.machine, "old handshake machine must be cleared")
+			assert.Nil(t, newHH.outbound, "old outbound message must be cleared")
+			assert.True(t, origOutbound.replaced.Load(), "delayed repairs for old msg1 must be cancelled")
+			assert.Nil(t, hm.kem.queryOutboundByIndex(origIdx), "old index must be removed from outboundByIndex")
+			assert.False(t, hm.hasPendingIndex(origIdx), "old index must be removed from pendingIndexes")
+			nSlots, _ = slotsUsed(newHH)
+			assert.Zero(t, nSlots, "fragment slots must be cleared on reset")
+			assert.Len(t, newHH.packetStore, 1, "queued packets must be preserved across reset")
+			assert.Contains(t, newHH.ignoredRemotes, peerVia.UdpAddr, "offending remote ignored for reset attempt")
 			assert.Empty(t, rl.CopyBlockedRemotes(), "shared RemoteList must not permanently block remote on unauthenticated msg2")
 
 			// Broadcasting on the restarted attempt skips peerVia and still sends to altVia.
@@ -1016,7 +1037,7 @@ func TestHybridUnauthenticatedMsg2BoundedRestarts(t *testing.T) {
 				if relayed {
 					via = ViaSender{IsRelayed: true}
 				}
-				hm.kem.handleInitiatorContinuation(via, hh, hybridMsg2(t, ca, otherCS, hh.outbound.msg))
+				hm.kem.handleInitiatorContinuation(via, hh, hh.hostinfo.localIndexId, hybridMsg2(t, ca, otherCS, hh.outbound.msg))
 
 				if i < hm.config.retries {
 					nextHH := hm.kem.queryOutboundByVpn(respAddr)
@@ -1036,7 +1057,7 @@ func TestHybridUnauthenticatedMsg2BoundedRestarts(t *testing.T) {
 }
 
 // TestHybridRestartConcurrentStartHandshake verifies that concurrent StartHandshake callers
-// caching packets cannot race with or lose packets during restartHandshake.
+// caching packets cannot race with or lose packets during resetOutbound.
 func TestHybridRestartConcurrentStartHandshake(t *testing.T) {
 	ca, otherCS, initCS := newHybridPeers(t)
 	respAddr := netip.MustParseAddr("10.0.0.3")
@@ -1072,11 +1093,12 @@ func TestHybridRestartConcurrentStartHandshake(t *testing.T) {
 		hh.Lock()
 		ok := hm.kem.buildMsg1(hh)
 		msg1 := hh.outbound.msg
+		idx := hh.hostinfo.localIndexId
 		hh.Unlock()
 		require.True(t, ok)
 
 		via := ViaSender{UdpAddr: netip.AddrPortFrom(netip.MustParseAddr("192.0.2.20"), uint16(5000+i))}
-		hm.kem.handleInitiatorContinuation(via, hh, hybridMsg2(t, ca, otherCS, msg1))
+		hm.kem.handleInitiatorContinuation(via, hh, idx, hybridMsg2(t, ca, otherCS, msg1))
 	}
 
 	close(stop)

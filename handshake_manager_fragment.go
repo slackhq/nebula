@@ -40,6 +40,7 @@ const (
 
 // fragTransport holds the fragment transport state embedded in kemHandshakeManager.
 type fragTransport struct {
+	hm *HandshakeManager
 	// frag holds the fragment settings, swapped on reload.
 	frag atomic.Pointer[fragmentConfig]
 	// stopped is set when Run returns; delayed repairs send nothing once it is.
@@ -50,15 +51,15 @@ type fragTransport struct {
 	cookies *fragCookies
 }
 
-// fragPeerState holds per-initiator fragment reassembly and cookie state embedded in HandshakeHostInfo.
+// fragPeerState holds per-initiator fragment reassembly and cookie state embedded in kemOutbound.
 type fragPeerState struct {
-	fragSlots      [maxFragSlots]fragSlot // Incoming msg2/msg4 fragments being reassembled, keyed by FragID
+	fragSlots      [maxFragSlots]fragSlot // Incoming msg2 fragments being reassembled, keyed by FragID
 	cookieResendAt time.Time              // Last immediate resend prompted by a cookie reply
 }
 
 // outboundMessage is an initiator's current handshake message, kept for retries.
 // A first message has sendOnReturnPath == nil and is broadcast to all known remotes
-// and relays. Any later message (hybrid msg3) is bound to the path the peer answered on.
+// and relays. Any later message (KEM msg3) is bound to the path the peer answered on.
 type outboundMessage struct {
 	msg              []byte           // Whole message as one packet
 	sender           *fragment.Sender // Fragment sender, when traveling as fragments
@@ -94,7 +95,8 @@ func (o *outboundMessage) useFragments(localIndex uint32) error {
 	return nil
 }
 
-func (ft *fragTransport) initFragmentTransport(cfg fragmentConfig) {
+func (ft *fragTransport) initFragmentTransport(hm *HandshakeManager, cfg fragmentConfig) {
+	ft.hm = hm
 	ft.frag.Store(&cfg)
 	ft.fragTable = fragment.NewTable[fragKey, fragSource](fragTableConfig)
 	ft.cookies = newFragCookies(time.Now())
@@ -146,7 +148,6 @@ func (ft *fragTransport) newOutbound(msg []byte, localIndex uint32, returnPath f
 // transmitResponse sends a responder's handshake message, transparently fragmenting it and
 // falling back to a cookie reply if the response would exceed the amplification budget.
 func (ft *fragTransport) transmitResponse(
-	hm *HandshakeManager,
 	via ViaSender,
 	msg []byte,
 	localIndex, remoteIndex uint32,
@@ -162,21 +163,23 @@ func (ft *fragTransport) transmitResponse(
 			subtype := header.MessageSubType(msg[1])
 			fragmented, _ := header.FragmentedSubtype(subtype)
 			key, _ := fragKeyFor(via, remoteIndex)
-			ft.sendCookie(hm, via, fragmented, remoteIndex, key, in.received, time.Now())
+			ft.sendCookie(via, fragmented, remoteIndex, key, in.received, time.Now())
 			return true, nil
 		}
 		if err != nil {
 			return false, err
 		}
 	}
-	return false, ft.sendFragmented(hm, now, later, send, wanted)
+	return false, ft.sendFragmented(now, later, send, wanted)
 }
 
 // sendFragmented sends packets to a peer: now immediately and later after the repair delay, if wanted reports true
 // then (and the transport has not stopped), and counts them in the message metrics as they go out. It returns the
 // first error from the immediate sends; errors from delayed sends are only logged.
-func (ft *fragTransport) sendFragmented(hm *HandshakeManager, now, later [][]byte, send func([]byte) error, wanted func() bool) error {
-	countSent(hm, now)
+func (ft *fragTransport) sendFragmented(now, later [][]byte, send func([]byte) error, wanted func() bool) error {
+	if len(now) > 0 {
+		ft.hm.messageMetrics.Tx(header.Handshake, header.MessageSubType(now[0][1]), int64(len(now)))
+	}
 	var first error
 	for _, p := range now {
 		if err := send(p); err != nil && first == nil {
@@ -187,11 +190,11 @@ func (ft *fragTransport) sendFragmented(hm *HandshakeManager, now, later [][]byt
 	case len(later) == 0:
 		// do nothing
 	case delay <= 0:
-		sendRepair(hm, later, send)
+		ft.sendRepair(later, send)
 	default:
 		time.AfterFunc(delay, func() {
 			if !ft.stopped.Load() && (wanted == nil || wanted()) {
-				sendRepair(hm, later, send)
+				ft.sendRepair(later, send)
 			}
 		})
 	}
@@ -199,19 +202,12 @@ func (ft *fragTransport) sendFragmented(hm *HandshakeManager, now, later [][]byt
 }
 
 // sendRepair sends and counts repair fragments; errors are only logged.
-func sendRepair(hm *HandshakeManager, later [][]byte, send func([]byte) error) {
-	countSent(hm, later)
+func (ft *fragTransport) sendRepair(later [][]byte, send func([]byte) error) {
+	ft.hm.messageMetrics.Tx(header.Handshake, header.MessageSubType(later[0][1]), int64(len(later)))
 	for _, p := range later {
 		if err := send(p); err != nil {
-			hm.l.Debug("Failed to send handshake repair fragment", "error", err)
+			ft.hm.l.Debug("Failed to send handshake repair fragment", "error", err)
 		}
-	}
-}
-
-// countSent counts handshake packets sent, by the subtype in their header; every packet of one send has the same.
-func countSent(hm *HandshakeManager, pkts [][]byte) {
-	if len(pkts) > 0 {
-		hm.messageMetrics.Tx(header.Handshake, header.MessageSubType(pkts[0][1]), int64(len(pkts)))
 	}
 }
 
@@ -282,7 +278,7 @@ var fragTableConfig = fragment.TableConfig{
 	TTL:          3 * time.Second,
 }
 
-// fragSlot reassembles one incoming fragmented continuation message (msg2 for an initiator, msg3 for a hybrid responder).
+// fragSlot reassembles one incoming fragmented continuation message (msg2 for an initiator, msg3 for a KEM responder).
 type fragSlot struct {
 	fragID uint32
 	msgLen uint16
@@ -339,7 +335,7 @@ func (fp *fragPeerState) dropSlot(a *fragment.Assembly) {
 }
 
 // fragKey identifies one message's fragments in fragTable. stage separates
-// msg1 (0) from msg3 repeats (3) sharing the same FragID in the hybrid manager.
+// msg1 (0) from msg3 repeats (3) sharing the same FragID in the KEM manager.
 type fragKey struct {
 	addr   netip.AddrPort
 	relay  uint32
@@ -506,21 +502,21 @@ func (c *fragCookies) valid(key fragKey, cookie fragment.Cookie, now time.Time) 
 
 // sendCookie answers a msg1 with a cookie reply of the fragmented subtype given, naming the initiator by fragID. The
 // reply is never larger than what triggered it, so it reflects nothing and needs no rate limit.
-func (ft *fragTransport) sendCookie(hm *HandshakeManager, via ViaSender, subtype header.MessageSubType, fragID uint32, key fragKey, received int, now time.Time) {
+func (ft *fragTransport) sendCookie(via ViaSender, subtype header.MessageSubType, fragID uint32, key fragKey, received int, now time.Time) {
 	if received < fragCookieReplyLen {
 		return
 	}
-	send, err := hm.sendTo(via)
+	send, err := ft.hm.sendTo(via)
 	if err != nil {
-		hm.l.Debug("Failed to send handshake cookie", "to", via, "error", err)
+		ft.hm.l.Debug("Failed to send handshake cookie", "to", via, "error", err)
 		return
 	}
 	c := ft.cookies.make(key, now)
 	reply := make([]byte, header.Len, fragCookieReplyLen)
 	header.Encode(reply, header.Version, header.Handshake, subtype, fragID, fragCookieCounter)
 	reply = append(reply, c[:]...)
-	hm.messageMetrics.Tx(header.Handshake, subtype, 1)
+	ft.hm.messageMetrics.Tx(header.Handshake, subtype, 1)
 	if err := send(reply); err != nil {
-		hm.l.Debug("Failed to send handshake cookie", "to", via, "error", err)
+		ft.hm.l.Debug("Failed to send handshake cookie", "to", via, "error", err)
 	}
 }
