@@ -3,7 +3,7 @@ package handshake
 import (
 	"fmt"
 
-	"github.com/DefinedNet/noise"
+	"github.com/flynn/noise"
 	"github.com/slackhq/nebula/header"
 )
 
@@ -19,10 +19,12 @@ type subtypeInfo struct {
 	pattern noise.HandshakePattern
 	msgs    []msgFlags
 
-	// withKEM patterns run a KEM beside the DH function, both chosen by the
-	// certificate's curve. They carry composite static keys and need
-	// certificates on a hybrid curve on both sides; every other pattern refuses them.
-	withKEM bool
+	// withKEM patterns are ML-KEM patterns, kemPattern in place of pattern,
+	// running the hybrid KEM chosen by the certificate's curve. They carry
+	// composite static keys and need certificates on a hybrid curve on both
+	// sides; every other pattern refuses them.
+	withKEM    bool
+	kemPattern noise.KEMPattern
 }
 
 // subtypeInfos defines the noise pattern and message content layout for each handshake subtype.
@@ -36,20 +38,20 @@ var subtypeInfos = map[header.MessageSubType]subtypeInfo{
 		},
 	},
 
-	// Hybrid IX (github.com/DefinedNet/noise, see its PQ_RESEARCH.md):
-	//   msg1 (I->R): e, s                          payload + cert
-	//   msg2 (R->I): ekem, skem, e, ee, se, s, es  payload + cert
+	// IX1 with a hybrid KEM (github.com/flynn/noise, Noise_IX1+mlkem):
+	//   msg1 (I->R): e, s              payload + cert
+	//   msg2 (R->I): ekem, skem, s     payload + cert
 	//   msg3 (I->R): skem
-	// e and s are composite, DH || KEM, except the responder's e: it follows
-	// the responder's ekem, which already completed the ephemeral KEM exchange,
-	// so it carries only the DH key. The static key is the hybrid certificate's
-	// public key, so it travels in s and the certificate leaves it out, as for
-	// any curve; the certificate may lay its halves out in another order. The
-	// responder authenticates the initiator when msg3 decrypts, and the
-	// initiator the responder when the first packet under the new keys does.
-	header.HandshakeIXHybrid: {
-		pattern: noise.HandshakeHybridIX,
-		withKEM: true,
+	// There are no DH tokens: e, s and every KEM ciphertext are hybrid, the
+	// ML-KEM-768 part followed by the X25519 part, and both shared secrets are
+	// mixed in. The static key is the hybrid certificate's public key, so it
+	// travels in s and the certificate leaves it out, as for any curve; the
+	// certificate lays its halves out in another order. The responder
+	// authenticates the initiator when msg3 decrypts, and the initiator the
+	// responder when the first packet under the new keys does.
+	header.HandshakeIX1MLKEM: {
+		withKEM:    true,
+		kemPattern: noise.KEMPatternIX1,
 		msgs: []msgFlags{
 			{expectsPayload: true, expectsCert: true},
 			{expectsPayload: true, expectsCert: true},

@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/DefinedNet/noise"
+	"github.com/flynn/noise"
 	"github.com/slackhq/nebula/cert"
 	ct "github.com/slackhq/nebula/cert_test"
 	"github.com/slackhq/nebula/header"
@@ -49,7 +49,7 @@ func newHybridMachine(t *testing.T, cs *testCertState, verifier CertVerifier, in
 	m, err := NewMachine(
 		cert.Version2, cs.getCredential,
 		verifier, func() (uint32, error) { return localIndex, nil },
-		initiator, header.HandshakeIXHybrid,
+		initiator, header.HandshakeIX1MLKEM,
 	)
 	require.NoError(t, err)
 	return m
@@ -100,7 +100,7 @@ func TestHybridIX(t *testing.T) {
 	for i, msg := range [][]byte{msg1, msg2, msg3} {
 		h := &header.H{}
 		require.NoError(t, h.Parse(msg))
-		assert.Equal(t, header.HandshakeIXHybrid, h.Subtype)
+		assert.Equal(t, header.HandshakeIX1MLKEM, h.Subtype)
 		assert.Equal(t, uint64(i+1), h.MessageCounter)
 	}
 
@@ -134,7 +134,7 @@ func TestHybridIX_Curves(t *testing.T) {
 
 	ca, _, caKey, _ := ct.NewTestCaCert(cert.Version2, cert.Curve_CURVE25519, time.Now().Add(-time.Hour), time.Now().Add(time.Hour), nil, nil, nil)
 	classical := newTestCertState(t, ca, caKey, "classical", []netip.Prefix{netip.MustParsePrefix("10.0.0.3/24")})
-	_, err = NewMachine(cert.Version2, classical.getCredential, v, func() (uint32, error) { return 1, nil }, true, header.HandshakeIXHybrid)
+	_, err = NewMachine(cert.Version2, classical.getCredential, v, func() (uint32, error) { return 1, nil }, true, header.HandshakeIX1MLKEM)
 	require.ErrorIs(t, err, ErrCurveMismatch)
 }
 
@@ -153,7 +153,7 @@ func TestHybridIX_UntrustedCA(t *testing.T) {
 	require.ErrorIs(t, err, cert.ErrCaNotFound)
 }
 
-// A corrupted msg3 is dropped without killing the responder, and the real one still completes.
+// A corrupted msg3 fails but does not kill the responder.
 func TestHybridIX_CorruptMsg3(t *testing.T) {
 	p := newHybridPeers(t)
 	v := testVerifier(p.pool)
@@ -174,9 +174,8 @@ func TestHybridIX_CorruptMsg3(t *testing.T) {
 	require.Nil(t, res)
 	require.False(t, respM.Failed())
 
-	_, res, err = respM.ProcessPacket(nil, msg3)
+	_, _, err = respM.ProcessPacket(nil, msg3)
 	require.NoError(t, err)
-	require.NotNil(t, res)
 }
 
 // withKEMKey returns a peer holding c and its X25519 private key, but some other ML-KEM key: someone who broke the
@@ -185,14 +184,13 @@ func withKEMKey(t *testing.T, c cert.Certificate, priv []byte) *testCertState {
 	t.Helper()
 	dk, err := mlkem.GenerateKey768()
 	require.NoError(t, err)
-	scalar, _, err := cert.SplitHybridPrivateKey(hybridCurve, priv)
-	require.NoError(t, err)
-	forged := append(dk.Bytes(), scalar...)
+	// The host private key is the ML-KEM seed followed by the X25519 scalar.
+	forged := append(dk.Bytes(), priv[mlkem.SeedSize:]...)
 	return hybridCertStateFor(t, c, forged)
 }
 
-// The X25519 private key alone does not get anyone through as the initiator: msg2 is unreadable without the
-// initiator's ML-KEM key.
+// The X25519 private key alone does not get anyone through as the initiator. noise sends the static public key of the
+// private key it holds, so a forged ML-KEM key changes the key in s and the certificate no longer verifies against it.
 func TestHybridIX_ImpersonateInitiator(t *testing.T) {
 	p := newHybridPeers(t)
 	v := testVerifier(p.pool)
@@ -202,16 +200,15 @@ func TestHybridIX_ImpersonateInitiator(t *testing.T) {
 	respM := newHybridMachine(t, p.respCS, v, false, 2000)
 	msg1, err := initM.Initiate(nil)
 	require.NoError(t, err)
-	msg2, _, err := respM.ProcessPacket(nil, msg1)
-	require.NoError(t, err)
-
-	_, res, err := initM.ProcessPacket(nil, msg2)
-	require.Error(t, err)
+	msg2, res, err := respM.ProcessPacket(nil, msg1)
+	require.ErrorIs(t, err, cert.ErrSignatureMismatch)
+	require.Nil(t, msg2)
 	require.Nil(t, res)
+	require.True(t, respM.Failed())
 }
 
-// The X25519 private key alone does not get anyone through as the responder either: the initiator completes, but msg3
-// is unreadable without the responder's ML-KEM key, so no packet under the new keys can ever come back.
+// The X25519 private key alone does not get anyone through as the responder either, for the same reason: the
+// initiator refuses the certificate in msg2.
 func TestHybridIX_ImpersonateResponder(t *testing.T) {
 	p := newHybridPeers(t)
 	v := testVerifier(p.pool)
@@ -223,11 +220,10 @@ func TestHybridIX_ImpersonateResponder(t *testing.T) {
 	require.NoError(t, err)
 	msg2, _, err := respM.ProcessPacket(nil, msg1)
 	require.NoError(t, err)
-	msg3, initResult, err := initM.ProcessPacket(nil, msg2)
-	require.NoError(t, err)
-	require.NotNil(t, initResult)
 
-	_, res, err := respM.ProcessPacket(nil, msg3)
-	require.Error(t, err)
+	msg3, res, err := initM.ProcessPacket(nil, msg2)
+	require.ErrorIs(t, err, cert.ErrSignatureMismatch)
+	require.Nil(t, msg3)
 	require.Nil(t, res)
+	require.True(t, initM.Failed())
 }

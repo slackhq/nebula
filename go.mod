@@ -6,9 +6,9 @@ require (
 	dario.cat/mergo v1.0.2
 	filippo.io/bigmod v0.1.0
 	github.com/DefinedNet/dnsconfig v0.0.0-20261028201825-617c971e7a6a
-	github.com/DefinedNet/noise v0.0.0-20261203232709-9d2d06930ce1
 	github.com/Microsoft/go-winio v0.6.4
 	github.com/anmitsu/go-shlex v0.0.0-20200514113438-38f4b401e2be
+	github.com/flynn/noise v1.1.1-0.20261209163723-19483be76deb
 	github.com/gaissmai/bart v0.30.0
 	github.com/gogo/protobuf v1.3.2
 	github.com/google/gopacket v1.1.19

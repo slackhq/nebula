@@ -67,11 +67,11 @@ const (
 const (
 	HandshakeIXPSK0   MessageSubType = 0
 	HandshakeXXPSK0   MessageSubType = 1
-	HandshakeIXHybrid MessageSubType = 3
+	HandshakeIX1MLKEM MessageSubType = 3
 
 	HandshakeIXPSK0Fragmented   MessageSubType = 0x80
 	HandshakeXXPSK0Fragmented   MessageSubType = 0x81
-	HandshakeIXHybridFragmented MessageSubType = 0x83
+	HandshakeIX1MLKEMFragmented MessageSubType = 0x83
 )
 
 // FragmentedSubtype returns the subtype a handshake message of this pattern carries as fragments, and false for a
@@ -82,8 +82,8 @@ func FragmentedSubtype(pattern MessageSubType) (MessageSubType, bool) {
 		return HandshakeIXPSK0Fragmented, true
 	case HandshakeXXPSK0:
 		return HandshakeXXPSK0Fragmented, true
-	case HandshakeIXHybrid:
-		return HandshakeIXHybridFragmented, true
+	case HandshakeIX1MLKEM:
+		return HandshakeIX1MLKEMFragmented, true
 	default:
 		return 0, false
 	}
@@ -97,8 +97,8 @@ func FragmentedPattern(st MessageSubType) (MessageSubType, bool) {
 		return HandshakeIXPSK0, true
 	case HandshakeXXPSK0Fragmented:
 		return HandshakeXXPSK0, true
-	case HandshakeIXHybridFragmented:
-		return HandshakeIXHybrid, true
+	case HandshakeIX1MLKEMFragmented:
+		return HandshakeIX1MLKEM, true
 	default:
 		return 0, false
 	}
@@ -125,8 +125,8 @@ var subTypeMap = map[MessageType]*map[MessageSubType]string{
 	Handshake: {
 		HandshakeIXPSK0:             "ix_psk0",
 		HandshakeIXPSK0Fragmented:   "ix_psk0_fragmented",
-		HandshakeIXHybrid:           "ix_hybrid",
-		HandshakeIXHybridFragmented: "ix_hybrid_fragmented",
+		HandshakeIX1MLKEM:           "ix1_mlkem",
+		HandshakeIX1MLKEMFragmented: "ix1_mlkem_fragmented",
 	},
 	Control: &subTypeNoneMap,
 }
@@ -237,7 +237,7 @@ func IsValidSubType(t MessageType, s MessageSubType) bool {
 	case Message:
 		return s == MessageNone || s == MessageRelay
 	case Handshake:
-		return s == HandshakeIXPSK0 || s == HandshakeIXPSK0Fragmented || s == HandshakeIXHybrid || s == HandshakeIXHybridFragmented
+		return s == HandshakeIXPSK0 || s == HandshakeIXPSK0Fragmented || s == HandshakeIX1MLKEM || s == HandshakeIX1MLKEMFragmented
 	case Test:
 		return s == TestReply || s == TestRequest
 	case Control, CloseTunnel, RecvError, LightHouse:
