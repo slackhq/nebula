@@ -198,30 +198,31 @@ func (t *kemResponderTable) remove(pr *kemResponder) {
 	t.n.Add(-1)
 }
 
-// victim returns the pending responder that must be evicted to admit a new responder for peerKey at now, or nil
-// when there is room without eviction. If a cap is reached and the oldest eligible responder is still within
-// kemResponderGrace, it returns errPeerRespondersFull or errRespondersFull.
-func (t *kemResponderTable) victim(peerKey kemPeerKey, now time.Time) (*kemResponder, error) {
+// victim returns the pending responder that must be evicted to admit a new responder for peerKey at now, whether
+// the per-peer cap (true) or global cap (false) triggered it, or nil when there is room without eviction. If a cap
+// is reached and the oldest eligible responder is still within kemResponderGrace, it returns errPeerRespondersFull
+// or errRespondersFull.
+func (t *kemResponderTable) victim(peerKey kemPeerKey, now time.Time) (*kemResponder, bool, error) {
 	if t.perPeer[peerKey] >= t.maxPerPeer {
 		for pr := t.oldest; pr != nil; pr = pr.newer {
 			if pr.peerKey != peerKey {
 				continue
 			}
 			if now.Sub(pr.created) < kemResponderGrace {
-				return nil, errPeerRespondersFull
+				return nil, true, errPeerRespondersFull
 			}
-			return pr, nil
+			return pr, true, nil
 		}
-		return nil, errPeerRespondersFull
+		return nil, true, errPeerRespondersFull
 	}
 	if int(t.n.Load()) >= t.maxPending {
 		oldest := t.oldest
 		if oldest == nil || now.Sub(oldest.created) < kemResponderGrace {
-			return nil, errRespondersFull
+			return nil, false, errRespondersFull
 		}
-		return oldest, nil
+		return oldest, false, nil
 	}
-	return nil, nil
+	return nil, false, nil
 }
 
 // unlockedRemove takes a pending responder out of the table and frees its index. Callers hold mu.
@@ -261,6 +262,7 @@ func (m *kemHandshakeManager) expireResponders(now time.Time) {
 	defer m.mu.Unlock()
 	for pr := m.responders.oldest; pr != nil && now.Sub(pr.created) > timeout; pr = m.responders.oldest {
 		m.unlockedRemove(pr)
+		m.hm.metricRespondersExpired.Inc(1)
 	}
 }
 
@@ -499,12 +501,17 @@ func (m *kemHandshakeManager) admit(pr *kemResponder) (*kemResponder, error) {
 
 	// Stamped under the lock, so the list is in the order of the stamps.
 	pr.created = time.Now()
-	evict, err := m.responders.victim(pr.peerKey, pr.created)
+	evict, peerCap, err := m.responders.victim(pr.peerKey, pr.created)
 	if err != nil {
 		return nil, err
 	}
 	if evict != nil {
 		m.unlockedRemove(evict)
+		if peerCap {
+			hm.metricRespondersPeerEvicted.Inc(1)
+		} else {
+			hm.metricRespondersEvicted.Inc(1)
+		}
 	}
 
 	pr.state.Store(kemResponderPending)

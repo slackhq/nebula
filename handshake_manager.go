@@ -108,6 +108,9 @@ type HandshakeManager struct {
 	metricRejectedBlocklisted        metrics.Counter
 	metricRejectedRespondersFull     metrics.Counter
 	metricRejectedPeerRespondersFull metrics.Counter
+	metricRespondersEvicted          metrics.Counter
+	metricRespondersPeerEvicted      metrics.Counter
+	metricRespondersExpired          metrics.Counter
 	ecmpGateways                     *ecmpGateways
 	f                                *Interface
 	l                                *slog.Logger
@@ -247,6 +250,9 @@ func NewHandshakeManager(l *slog.Logger, mainHostMap *HostMap, lightHouse *Light
 		metricRejectedBlocklisted:        metrics.GetOrRegisterCounter("handshake_manager.rejected.blocklisted", nil),
 		metricRejectedRespondersFull:     metrics.GetOrRegisterCounter("handshake_manager.rejected.responders_full", nil),
 		metricRejectedPeerRespondersFull: metrics.GetOrRegisterCounter("handshake_manager.rejected.peer_responders_full", nil),
+		metricRespondersEvicted:          metrics.GetOrRegisterCounter("handshake_manager.responders.evicted", nil),
+		metricRespondersPeerEvicted:      metrics.GetOrRegisterCounter("handshake_manager.responders.peer_evicted", nil),
+		metricRespondersExpired:          metrics.GetOrRegisterCounter("handshake_manager.responders.expired", nil),
 		ecmpGateways:                     newECMPGateways(),
 		l:                                l,
 	}
@@ -510,9 +516,11 @@ func (hm *HandshakeManager) ForEachIndex(f controlEach) {
 func (hm *HandshakeManager) EmitStats() {
 	hostLen := hm.ix.pendingHostsLen() + hm.kem.pendingHostsLen()
 	indexLen := hm.ix.pendingIndexesLen() + hm.kem.pendingIndexesLen()
+	pendingResponders := hm.kem.responders.n.Load()
 
 	metrics.GetOrRegisterGauge("hostmap.pending.hosts", nil).Update(int64(hostLen))
 	metrics.GetOrRegisterGauge("hostmap.pending.indexes", nil).Update(int64(indexLen))
+	metrics.GetOrRegisterGauge("handshake_manager.pending_responders", nil).Update(int64(pendingResponders))
 	hm.mainHostMap.EmitStats()
 }
 
