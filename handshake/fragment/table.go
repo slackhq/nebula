@@ -106,8 +106,8 @@ func (t *Table[K, S]) Add(key K, source S, now time.Time, h Header, sym []byte) 
 			t.mu.Unlock()
 			return nil, err
 		}
+		e.lastSeen = now
 	}
-	e.lastSeen = now
 
 	if !t.makeRoom(key, e.a.wouldStore(h, sym)) {
 		if e.a.Stored() == 0 {
@@ -120,6 +120,9 @@ func (t *Table[K, S]) Add(key K, source S, now time.Time, h Header, sym []byte) 
 	before := e.a.Stored()
 	ready, err := e.a.Add(h, sym)
 	t.bytes += e.a.Stored() - before
+	if e.a.Stored() > before {
+		e.lastSeen = now
+	}
 	if err != nil || !ready {
 		if errors.Is(err, ErrMismatch) || (err != nil && e.a.Stored() == 0) {
 			t.remove(key, e)
@@ -152,6 +155,9 @@ func (t *Table[K, S]) Repeat(key K, now time.Time, n, k int) (received int, answ
 	defer t.mu.Unlock()
 
 	r, ok := t.repeats[key]
+	if ok && now.Sub(r.lastSeen) > t.cfg.TTL {
+		r = repeat{}
+	}
 	if !ok {
 		if e, ok := t.entries[key]; ok {
 			r.fragments = e.a.dec.Stored()
