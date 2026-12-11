@@ -119,10 +119,10 @@ func decodeMsg2(t *testing.T, pkts [][]byte) []byte {
 }
 
 func pendingResponders(hm *HandshakeManager) int {
-	hm.RLock()
-	defer hm.RUnlock()
+	hm.kem.RLock()
+	defer hm.kem.RUnlock()
 	n := 0
-	for _, hh := range hm.indexes {
+	for _, hh := range hm.kem.indexes {
 		if !hh.machine.Initiator() {
 			n++
 		}
@@ -131,9 +131,7 @@ func pendingResponders(hm *HandshakeManager) int {
 }
 
 func pendingIndexes(hm *HandshakeManager) int {
-	hm.RLock()
-	defer hm.RUnlock()
-	return len(hm.indexes)
+	return hm.ix.pendingIndexesLen() + hm.kem.pendingIndexesLen()
 }
 
 // A repeat of a hybrid msg1 while its responder waits for msg3 gets msg2 again, from the same responder, rather than
@@ -147,14 +145,14 @@ func TestHybridRepeatWhilePending(t *testing.T) {
 	require.NoError(t, h.Parse(msg1))
 	in := inboundInfo{fragmented: true, validated: true}
 
-	hm.beginHandshake(via, msg1, &h, in)
+	hm.kem.beginHandshake(via, msg1, &h, in)
 	require.Equal(t, 1, pendingResponders(hm))
 	require.Equal(t, 1, pendingIndexes(hm))
 	first, n := responderFragIDs(t, conn.take())
 	require.Len(t, first, 1)
 	assert.Equal(t, 7+3, n, "msg2 went out")
 
-	hm.beginHandshake(via, msg1, &h, in)
+	hm.kem.beginHandshake(via, msg1, &h, in)
 	assert.Equal(t, 1, pendingResponders(hm), "no second pending responder")
 	assert.Equal(t, 1, pendingIndexes(hm), "no second index")
 	again, n := responderFragIDs(t, conn.take())
@@ -176,7 +174,7 @@ func TestHybridMsg3WrongCounter(t *testing.T) {
 	var h header.H
 	require.NoError(t, h.Parse(msg1))
 
-	hm.beginHandshake(via, msg1, &h, inboundInfo{fragmented: true, validated: true})
+	hm.kem.beginHandshake(via, msg1, &h, inboundInfo{fragmented: true, validated: true})
 	msg3, res, err := im.ProcessPacket(nil, decodeMsg2(t, conn.take()))
 	require.NoError(t, err)
 	require.NotNil(t, res)
@@ -210,7 +208,7 @@ func TestHybridRepeatAfterComplete(t *testing.T) {
 	require.NoError(t, h.Parse(msg1))
 	in := inboundInfo{fragmented: true, validated: true}
 
-	hm.beginHandshake(via, msg1, &h, in)
+	hm.kem.beginHandshake(via, msg1, &h, in)
 	msg2 := decodeMsg2(t, conn.take())
 	msg3, res, err := im.ProcessPacket(nil, msg2)
 	require.NoError(t, err)
@@ -229,7 +227,7 @@ func TestHybridRepeatAfterComplete(t *testing.T) {
 	require.NotNil(t, hm.mainHostMap.QueryVpnAddr(netip.MustParseAddr("10.0.0.2")), "the tunnel is up")
 	conn.take()
 
-	hm.beginHandshake(via, msg1, &h, in)
+	hm.kem.beginHandshake(via, msg1, &h, in)
 	assert.Zero(t, pendingResponders(hm), "a repeat after completion starts nothing")
 	assert.Zero(t, pendingIndexes(hm))
 	_, n := responderFragIDs(t, conn.take())
@@ -258,15 +256,15 @@ func TestHybridRepeatChecksPeer(t *testing.T) {
 	var h header.H
 	require.NoError(t, h.Parse(msg1))
 	in := inboundInfo{fragmented: true, validated: true}
-	hm.beginHandshake(direct, msg1, &h, in)
+	hm.kem.beginHandshake(direct, msg1, &h, in)
 	require.Equal(t, 1, pendingResponders(hm))
 	require.NotEmpty(t, conn.take())
 	var pending *HostInfo
-	for _, hh := range hm.indexes {
+	for _, hh := range hm.kem.indexes {
 		pending = hh.hostinfo
 	}
 
-	hm.beginHandshake(denied, msg1, &h, in)
+	hm.kem.beginHandshake(denied, msg1, &h, in)
 	assert.Empty(t, conn.take(), "a reassembled repeat from a denied address gets no answer")
 
 	s, err := fragment.NewSender(msg1, 777)
@@ -282,13 +280,11 @@ func TestHybridRepeatChecksPeer(t *testing.T) {
 		return len(conn.take())
 	}
 	assert.Zero(t, retry(denied), "nor does a recognised one")
-	assert.Zero(t, hm.fragTable.Len(), "which is not reassembled either")
+	assert.Zero(t, hm.kem.fragTable.Len(), "which is not reassembled either")
 
 	assert.Positive(t, retry(lan))
 	assert.Equal(t, direct.UdpAddr, pending.GetRemote(), "a pending responder's remote waits for msg3")
-	hm.RLock()
-	assert.Empty(t, hm.vpnIps, "no handshake of our own was started")
-	hm.RUnlock()
+	assert.Zero(t, hm.ix.pendingHostsLen()+hm.kem.pendingHostsLen(), "no handshake of our own was started")
 	assert.Equal(t, 1, pendingResponders(hm))
 	assert.Equal(t, 1, pendingIndexes(hm))
 }
@@ -313,19 +309,25 @@ func TestHybridAnswersPattern(t *testing.T) {
 	// A classical node drops a hybrid msg1 fragment before it reaches the table, a hybrid node a classical one.
 	p, h := hybridMsg1Fragment(t, 7)
 	classical.HandleIncoming(via, p, h)
-	assert.Zero(t, classical.fragTable.Len())
-	p, h = msg1Fragment(t, 8, nil)
-	hybrid.HandleIncoming(via, p, h)
-	assert.Zero(t, hybrid.fragTable.Len())
+	assert.Zero(t, classical.kem.fragTable.Len())
+	classicalPkt := header.Encode(make([]byte, header.Len, header.Len+2000), header.Version, header.Handshake, header.HandshakeIXPSK0, 0, 1)
+	cs, err := fragment.NewSender(append(classicalPkt, make([]byte, 2000)...), 8)
+	require.NoError(t, err)
+	cpkts, _, err := cs.Attempt(0)
+	require.NoError(t, err)
+	var ch header.H
+	require.NoError(t, ch.Parse(cpkts[0]))
+	hybrid.HandleIncoming(via, cpkts[0], &ch)
+	assert.Zero(t, hybrid.kem.fragTable.Len())
 
 	// Hybrid fragments reach the table on a hybrid node, unless handshakes.fragment is never, as for any pattern.
 	p, h = hybridMsg1Fragment(t, 9)
 	hybrid.HandleIncoming(via, p, h)
-	assert.Equal(t, 1, hybrid.fragTable.Len())
-	hybrid.frag.Store(&fragmentConfig{mode: fragmentNever})
+	assert.Equal(t, 1, hybrid.kem.fragTable.Len())
+	hybrid.kem.frag.Store(&fragmentConfig{mode: fragmentNever})
 	p, h = hybridMsg1Fragment(t, 10)
 	hybrid.HandleIncoming(via, p, h)
-	assert.Equal(t, 1, hybrid.fragTable.Len(), "never drops hybrid fragments too")
+	assert.Equal(t, 1, hybrid.kem.fragTable.Len(), "never drops hybrid fragments too")
 
 	// A hybrid msg1 that is one packet is read as one; this one is not a message and starts nothing.
 	single := header.Encode(make([]byte, header.Len, header.Len+100), header.Version, header.Handshake, header.HandshakeIX1MLKEM, 0, 1)
@@ -333,7 +335,7 @@ func TestHybridAnswersPattern(t *testing.T) {
 	var sh header.H
 	require.NoError(t, sh.Parse(single))
 	hybrid.HandleIncoming(via, single, &sh)
-	assert.Equal(t, 1, hybrid.fragTable.Len())
+	assert.Equal(t, 1, hybrid.kem.fragTable.Len())
 	assert.Zero(t, pendingResponders(hybrid))
 }
 
@@ -355,9 +357,9 @@ func hybridMsg1Fragment(t *testing.T, fragID uint32) ([]byte, *header.H) {
 func TestHybridInitiates(t *testing.T) {
 	ca, responder, _ := newHybridPeers(t)
 	hm, _ := newHybridTestManager(t, ca, responder)
-	newAttempt := func() *HandshakeHostInfo {
-		hh := &HandshakeHostInfo{hostinfo: &HostInfo{vpnAddrs: []netip.Addr{netip.MustParseAddr("10.0.0.2")}, HandshakePacket: map[uint8][]byte{}}}
-		require.True(t, hm.buildInitialPacket(hh))
+	newAttempt := func() *kemHandshake {
+		hh := &kemHandshake{HandshakeHostInfo: HandshakeHostInfo{hostinfo: &HostInfo{vpnAddrs: []netip.Addr{netip.MustParseAddr("10.0.0.2")}}}}
+		require.True(t, hm.kem.buildInitialPacket(hh))
 		assert.Equal(t, header.HandshakeIX1MLKEM, hh.machine.Subtype())
 		return hh
 	}
@@ -373,7 +375,7 @@ func TestHybridInitiates(t *testing.T) {
 		assert.LessOrEqual(t, len(p), fragment.MaxPacketLen)
 	}
 
-	hm.frag.Store(&fragmentConfig{mode: fragmentNever})
+	hm.kem.frag.Store(&fragmentConfig{mode: fragmentNever})
 	hh = newAttempt()
 	require.Nil(t, hh.outbound.sender, "never sends msg1 as one packet")
 	now, later, err = hh.outbound.packets()
@@ -426,7 +428,7 @@ func TestHybridRepeatFragments(t *testing.T) {
 	require.Equal(t, 1, pendingResponders(hm))
 	answers, _ = feed(direct, first[k:])
 	assert.Zero(t, answers, "trailing repair is not a retry")
-	assert.Zero(t, hm.fragTable.Len(), "nor reassembled")
+	assert.Zero(t, hm.kem.fragTable.Len(), "nor reassembled")
 
 	// msg2 was lost: each retry is answered once, on each path, by the same pending responder.
 	// A copy is counted as K fragments and a retry sends K+repair, so the surplus carries into the next count and about
@@ -443,7 +445,7 @@ func TestHybridRepeatFragments(t *testing.T) {
 	}
 	assert.Equal(t, (repair+retries*(k+repair))/k, totals["direct"], "the first copy's repair counts toward the first retry")
 	assert.Equal(t, retries*(k+repair)/k, totals["other"])
-	assert.Zero(t, hm.fragTable.Len())
+	assert.Zero(t, hm.kem.fragTable.Len())
 	assert.Equal(t, 1, pendingResponders(hm), "no second handshake")
 	assert.Equal(t, 1, pendingIndexes(hm))
 
@@ -462,6 +464,6 @@ func TestHybridRepeatFragments(t *testing.T) {
 	answers, _ = feed(direct, attempt())
 	assert.GreaterOrEqual(t, answers, 1)
 	assert.LessOrEqual(t, answers, 2)
-	assert.Zero(t, hm.fragTable.Len())
+	assert.Zero(t, hm.kem.fragTable.Len())
 	assert.Zero(t, pendingIndexes(hm), "a repeat after completion starts nothing")
 }
