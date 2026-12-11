@@ -69,13 +69,19 @@ func newHybridTestManager(t *testing.T, ca cert.Certificate, cs *CertState) (*Ha
 // hybridMsg1 is a msg1 from the initiator's hybrid Machine, and the Machine.
 func hybridMsg1(t *testing.T, ca cert.Certificate, initiator *CertState) ([]byte, *handshake.Machine) {
 	t.Helper()
+	return hybridMsg1WithIndex(t, ca, initiator, 777)
+}
+
+// hybridMsg1WithIndex is hybridMsg1 with an explicit initiator local index.
+func hybridMsg1WithIndex(t *testing.T, ca cert.Certificate, initiator *CertState, index uint32) ([]byte, *handshake.Machine) {
+	t.Helper()
 	pool := cert.NewCAPool()
 	require.NoError(t, pool.AddCA(ca))
 	m, err := handshake.NewMachine(cert.Version2, initiator.GetCredential,
 		func(c cert.Certificate) (*cert.CachedCertificate, error) {
 			return pool.VerifyCertificate(time.Now(), c)
 		},
-		func() (uint32, error) { return 777, nil }, true, header.HandshakeIX1MLKEM)
+		func() (uint32, error) { return index, nil }, true, header.HandshakeIX1MLKEM)
 	require.NoError(t, err)
 	msg1, err := m.Initiate(nil)
 	require.NoError(t, err)
@@ -1358,6 +1364,98 @@ func TestHybridResponderTableIsBounded(t *testing.T) {
 	assert.Same(t, waiting[1], hm.kem.responders.oldest)
 	assert.Equal(t, uint32(777), hm.kem.responders.newest.remoteIndex)
 	hm.kem.mu.RUnlock()
+	checkKEMInvariants(t, hm)
+}
+
+// Each CA-verified peer is capped to kemMaxRespondersPerPeer pending responders regardless of source IP, so one
+// certificate cannot crowd out other peers. Repeats of already-answered msg1s still draw msg2 while at cap, and
+// once a peer's oldest pending responder passes kemResponderGrace it makes room for a newer msg1 from that peer
+// without touching another peer's even older responder.
+func TestHybridResponderPerPeerCap(t *testing.T) {
+	ca, _, caKey, _ := cert_test.NewTestCaCert(cert.Version2, cert.Curve_Ed25519_MLKEM768_MLDSA65, time.Time{}, time.Time{}, nil, nil, nil)
+	mkPeer := func(name, network string) *CertState {
+		c, _, keyPEM, _ := cert_test.NewTestCert(cert.Version2, cert.Curve_Ed25519_MLKEM768_MLDSA65, ca, caKey, name, time.Time{}, time.Time{}, []netip.Prefix{netip.MustParsePrefix(network)}, nil, nil)
+		key, _, curve, err := cert.UnmarshalPrivateKeyFromPEM(keyPEM)
+		require.NoError(t, err)
+		cs, err := newCertState(cert.Version2, nil, c, false, curve, key, "aes")
+		require.NoError(t, err)
+		return cs
+	}
+
+	responder := mkPeer("responder", "10.0.0.1/24")
+	peerA := mkPeer("peerA", "10.0.0.2/24")
+	peerB := mkPeer("peerB", "10.0.0.3/24")
+	hm, conn := newHybridTestManager(t, ca, responder)
+
+	ipv6From := func(subnet byte) ViaSender {
+		addr := netip.AddrFrom16([16]byte{0x20, 0x01, 0x0d, 0xb8, 0, subnet, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1})
+		return ViaSender{UdpAddr: netip.AddrPortFrom(addr, 4242)}
+	}
+
+	// Start with an older pending responder for peerB so we can verify peerA never evicts it.
+	peerBMsg1, _ := hybridMsg1WithIndex(t, ca, peerB, 500)
+	hm.kem.handleMsg1(ipv6From(100), peerBMsg1, inboundInfo{validated: true, fragID: 500})
+	require.NotEmpty(t, conn.take())
+	peerBFirst := onlyResponder(hm)
+	require.NotNil(t, peerBFirst)
+	peerBFirst.created = time.Now().Add(-3 * kemResponderGrace)
+
+	// peerA fills its per-peer quota using distinct IPv6 /64 source addresses.
+	var peerAFirstMsg1 []byte
+	var peerAFirst *kemResponder
+	for i := range kemMaxRespondersPerPeer {
+		idx := uint32(1000 + i)
+		msg1, _ := hybridMsg1WithIndex(t, ca, peerA, idx)
+		hm.kem.handleMsg1(ipv6From(byte(i+1)), msg1, inboundInfo{validated: true, fragID: idx})
+		require.NotEmpty(t, conn.take(), "msg1 %d for peerA should be admitted", i)
+		if i == 0 {
+			peerAFirstMsg1 = msg1
+			hm.kem.mu.RLock()
+			peerAFirst = hm.kem.responders.newest
+			hm.kem.mu.RUnlock()
+		}
+	}
+	require.Equal(t, 1+kemMaxRespondersPerPeer, pendingResponders(hm))
+	checkKEMInvariants(t, hm)
+
+	// Another distinct msg1 from peerA (from yet another /64) is turned away while all of peerA's are young.
+	extraIdx := uint32(2000)
+	extraMsg1, _ := hybridMsg1WithIndex(t, ca, peerA, extraIdx)
+	hm.kem.handleMsg1(ipv6From(50), extraMsg1, inboundInfo{validated: true, fragID: extraIdx})
+	assert.Empty(t, conn.take(), "peerA is at its per-peer cap with all young entries")
+	assert.Equal(t, 1+kemMaxRespondersPerPeer, pendingResponders(hm))
+	assert.Equal(t, 1+kemMaxRespondersPerPeer, pendingIndexes(hm), "rejected msg1 returns its reserved index")
+	assert.Equal(t, kemResponderPending, peerBFirst.state.Load(), "peerB's older responder is untouched")
+	checkKEMInvariants(t, hm)
+
+	// A repeat of an already-answered msg1 from peerA still gets msg2 resent while at cap.
+	hm.kem.handleMsg1(ipv6From(1), peerAFirstMsg1, inboundInfo{validated: true, fragID: 1000})
+	assert.NotEmpty(t, conn.take(), "retransmit of an answered msg1 still draws msg2")
+	assert.Equal(t, 1+kemMaxRespondersPerPeer, pendingResponders(hm))
+
+	// A different peer (peerB) is unaffected and can still be admitted freely.
+	peerBSecondMsg1, _ := hybridMsg1WithIndex(t, ca, peerB, 501)
+	hm.kem.handleMsg1(ipv6From(101), peerBSecondMsg1, inboundInfo{validated: true, fragID: 501})
+	assert.NotEmpty(t, conn.take(), "peerB is under its own cap")
+	assert.Equal(t, 2+kemMaxRespondersPerPeer, pendingResponders(hm))
+	checkKEMInvariants(t, hm)
+
+	// Once peerA's oldest responder passes grace, a new msg1 from peerA evicts peerA's oldest (not peerB's even older one).
+	peerAFirst.created = time.Now().Add(-2 * kemResponderGrace)
+	hm.kem.handleMsg1(ipv6From(51), extraMsg1, inboundInfo{validated: true, fragID: extraIdx})
+	assert.NotEmpty(t, conn.take(), "peerA's oldest entry past grace makes room")
+	assert.Equal(t, 2+kemMaxRespondersPerPeer, pendingResponders(hm))
+	assert.Equal(t, 2+kemMaxRespondersPerPeer, pendingIndexes(hm))
+	assert.Equal(t, kemResponderGone, peerAFirst.state.Load())
+	assert.Nil(t, hm.kem.pending(peerAFirst.localIndex), "evicted responder frees its index")
+	assert.Equal(t, kemResponderPending, peerBFirst.state.Load(), "peerB's older responder is still untouched")
+	checkKEMInvariants(t, hm)
+
+	// Expiring all responders cleans perPeer back to empty.
+	hm.kem.expire(time.Now().Add(time.Hour))
+	assert.Zero(t, pendingResponders(hm))
+	assert.Zero(t, pendingIndexes(hm))
+	checkKEMInvariants(t, hm)
 }
 
 // A lighthouse answering has a handshake send msg1 at once, then only to the addresses it had not heard of, and
