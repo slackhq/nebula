@@ -1,7 +1,3 @@
-//go:build !fips140v1.0
-
-// The FIPS 140-3 Go Cryptographic Module v1.0.0 has no ML-DSA, so builds against it leave this curve out.
-
 package cert
 
 import (

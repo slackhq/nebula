@@ -1,4 +1,4 @@
-//go:build e2e_testing && !fips140v1.0
+//go:build e2e_testing
 
 package e2e
 
