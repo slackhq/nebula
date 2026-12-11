@@ -53,7 +53,7 @@ func TestGF(t *testing.T) {
 
 func TestLayout(t *testing.T) {
 	for msgLen := 1; msgLen <= 20000; msgLen++ {
-		l, err := NewLayout(msgLen, 1176)
+		l, err := LayoutFromMaxSymbol(msgLen, 1176)
 		require.NoError(t, err)
 		require.Equal(t, (msgLen+1175)/1176, l.K)
 		require.LessOrEqual(t, l.SymbolSize, 1176)
@@ -61,18 +61,70 @@ func TestLayout(t *testing.T) {
 		require.Less(t, l.K*l.SymbolSize-msgLen, l.K, "padding must be less than one byte per symbol")
 	}
 
-	l, err := NewLayout(65535, 1176)
+	l, err := LayoutFromMaxSymbol(65535, 1176)
 	require.NoError(t, err)
 	assert.Equal(t, 56, l.K)
 
-	_, err = NewLayout(0, 1176)
+	_, err = LayoutFromMaxSymbol(0, 1176)
 	require.ErrorIs(t, err, ErrInvalidLayout)
-	_, err = NewLayout(100, 0)
+	_, err = LayoutFromMaxSymbol(100, 0)
 	require.ErrorIs(t, err, ErrInvalidLayout)
-	_, err = NewLayout(256, 1)
+	_, err = LayoutFromMaxSymbol(256, 1)
 	require.ErrorIs(t, err, ErrInvalidLayout)
-	_, err = NewLayout(255, 1)
+	_, err = LayoutFromMaxSymbol(255, 1)
 	require.NoError(t, err)
+}
+
+// TestLayoutFromSymbol checks a receiver deriving the layout from a symbol's
+// size gets the sender's for every message length, whatever its largest symbol.
+func TestLayoutFromSymbol(t *testing.T) {
+	for _, maxSym := range []int{1, 2, 7, 1000, 1160, 1176, 9000} {
+		for msgLen := 1; msgLen <= 65535; msgLen++ {
+			want, err := LayoutFromMaxSymbol(msgLen, maxSym)
+			if err != nil {
+				continue
+			}
+			got, err := LayoutFromSymbol(msgLen, want.SymbolSize)
+			require.NoError(t, err)
+			require.Equal(t, want, got, "msgLen %d maxSym %d", msgLen, maxSym)
+		}
+	}
+
+	l, err := LayoutFromSymbol(3000, 1176)
+	require.NoError(t, err)
+	assert.Equal(t, Layout{MsgLen: 3000, K: 3, SymbolSize: 1176}, l, "symbols need not be balanced")
+
+	_, err = LayoutFromSymbol(0, 1176)
+	require.ErrorIs(t, err, ErrInvalidLayout)
+	_, err = LayoutFromSymbol(100, 0)
+	require.ErrorIs(t, err, ErrInvalidLayout)
+	_, err = LayoutFromSymbol(256, 1)
+	require.ErrorIs(t, err, ErrInvalidLayout)
+}
+
+// TestUnbalancedSymbols decodes a message sent in symbols larger than a balanced
+// layout would use, as a sender with other ideas about symbol size might. The
+// zero padding makes them the symbols of the padded message.
+func TestUnbalancedSymbols(t *testing.T) {
+	r := rand.New(rand.NewPCG(7, 8))
+	msg := randMsg(r, 3000)
+	enc, err := NewEncoder(append(msg, make([]byte, 3*1176-3000)...), 1176)
+	require.NoError(t, err)
+	require.Equal(t, Layout{MsgLen: 3 * 1176, K: 3, SymbolSize: 1176}, enc.Layout())
+
+	dec, err := NewDecoder(len(msg), 1176)
+	require.NoError(t, err)
+	scratch := make([]byte, 1176)
+	for _, idx := range []int{1, 7, 200} {
+		sym, err := enc.Symbol(nil, idx)
+		require.NoError(t, err)
+		assert.True(t, Matches(msg, idx, sym, scratch), "index %d", idx)
+		_, err = dec.Add(idx, sym)
+		require.NoError(t, err)
+	}
+	out, err := dec.Decode(nil)
+	require.NoError(t, err)
+	require.Equal(t, msg, out)
 }
 
 func randMsg(r *rand.Rand, n int) []byte {
@@ -83,9 +135,9 @@ func randMsg(r *rand.Rand, n int) []byte {
 	return b
 }
 
-func decodeWith(t *testing.T, enc *Encoder, msgLen, maxSym int, indexes []int) []byte {
+func decodeWith(t *testing.T, enc *Encoder, msgLen int, indexes []int) []byte {
 	t.Helper()
-	dec, err := NewDecoder(msgLen, maxSym)
+	dec, err := NewDecoder(msgLen, enc.Layout().SymbolSize)
 	require.NoError(t, err)
 	for _, idx := range indexes {
 		sym, err := enc.Symbol(nil, idx)
@@ -131,7 +183,7 @@ func TestExhaustiveSubsets(t *testing.T) {
 				if len(idx) != k {
 					continue
 				}
-				require.Equal(t, msg, decodeWith(t, enc, msgLen, maxSym, idx), "k=%d m=%d idx=%v", k, m, idx)
+				require.Equal(t, msg, decodeWith(t, enc, msgLen, idx), "k=%d m=%d idx=%v", k, m, idx)
 			}
 		}
 	}
@@ -149,7 +201,7 @@ func TestRandomHighIndexes(t *testing.T) {
 		k := enc.Layout().K
 
 		idx := r.Perm(MaxSymbols)[:k]
-		require.Equal(t, msg, decodeWith(t, enc, msgLen, 1176, idx), "k=%d idx=%v", k, idx)
+		require.Equal(t, msg, decodeWith(t, enc, msgLen, idx), "k=%d idx=%v", k, idx)
 	}
 }
 
@@ -162,7 +214,7 @@ func TestDecoderBounds(t *testing.T) {
 	require.Equal(t, 3, l.K)
 	require.Equal(t, 1000, l.SymbolSize)
 
-	dec, err := NewDecoder(3000, 1176)
+	dec, err := NewDecoder(3000, 1000)
 	require.NoError(t, err)
 
 	_, err = dec.Decode(nil)
@@ -206,9 +258,9 @@ func TestDecoderBounds(t *testing.T) {
 
 func TestCorruptPadding(t *testing.T) {
 	// 3001 bytes in 3 symbols of 1001 leaves 2 bytes of padding in the last one.
-	dec, err := NewDecoder(3001, 1176)
+	dec, err := NewDecoder(3001, 1001)
 	require.NoError(t, err)
-	require.Equal(t, 1001, dec.Layout().SymbolSize)
+	require.Equal(t, 3, dec.Layout().K)
 
 	last := make([]byte, 1001)
 	last[1000] = 1
@@ -258,7 +310,7 @@ func FuzzRoundTrip(f *testing.F) {
 		}
 		r := rand.New(rand.NewPCG(seed, seed))
 		idx := r.Perm(MaxSymbols)[:enc.Layout().K]
-		require.Equal(t, msg, decodeWith(t, enc, len(msg), int(maxSym), idx))
+		require.Equal(t, msg, decodeWith(t, enc, len(msg), idx))
 	})
 }
 
@@ -316,7 +368,7 @@ func BenchmarkDecode(b *testing.B) {
 	}
 	b.SetBytes(int64(len(msg)))
 	for b.Loop() {
-		dec, _ := NewDecoder(len(msg), 1176)
+		dec, _ := NewDecoder(len(msg), enc.Layout().SymbolSize)
 		for i, x := range idx {
 			_, _ = dec.Add(x, syms[i])
 		}
@@ -339,23 +391,26 @@ func TestMatches(t *testing.T) {
 		for _, index := range []int{0, enc.Layout().K - 1, enc.Layout().K, 100, MaxSymbols - 1} {
 			sym, err := enc.Symbol(nil, index)
 			require.NoError(t, err)
-			assert.True(t, Matches(msg, 1000, index, sym, scratch), "len %d index %d", msgLen, index)
+			assert.True(t, Matches(msg, index, sym, scratch), "len %d index %d", msgLen, index)
 
 			for _, at := range []int{0, len(sym) - 1} {
 				bad := append([]byte(nil), sym...)
 				bad[at] ^= 1
-				assert.False(t, Matches(msg, 1000, index, bad, scratch), "len %d index %d flipped %d", msgLen, index, at)
+				assert.False(t, Matches(msg, index, bad, scratch), "len %d index %d flipped %d", msgLen, index, at)
 			}
 			other := (index + 1) % MaxSymbols
 			otherSym, err := enc.Symbol(nil, other)
 			require.NoError(t, err)
-			assert.Equal(t, bytes.Equal(sym, otherSym), Matches(msg, 1000, other, sym, scratch), "another index")
-			assert.False(t, Matches(msg, 1000, index, sym[1:], scratch), "a short symbol")
-			assert.False(t, Matches(msg[1:], 1000, index, sym, scratch), "another message length")
+			assert.Equal(t, bytes.Equal(sym, otherSym), Matches(msg, other, sym, scratch), "another index")
+			assert.False(t, Matches(msg, index, sym[1:], scratch), "a short symbol")
+			assert.False(t, Matches(msg[1:], index, sym, scratch), "another message length")
 		}
 		sym, err := enc.Symbol(nil, MaxSymbols-1)
 		require.NoError(t, err)
-		assert.False(t, Matches(msg, 1000, MaxSymbols-1, sym, scratch[:len(sym)-1]), "scratch too small")
+		assert.True(t, Matches(msg, MaxSymbols-1, sym, scratch[:7]), "scratch smaller than a symbol")
+		sym[len(sym)-1] ^= 1
+		assert.False(t, Matches(msg, MaxSymbols-1, sym, scratch[:7]), "scratch smaller than a symbol, last byte flipped")
+		assert.False(t, Matches(msg, MaxSymbols-1, sym, nil), "no scratch")
 	}
 }
 
@@ -366,7 +421,7 @@ func TestMatchesAllocs(t *testing.T) {
 	sym, err := enc.Symbol(nil, 200)
 	require.NoError(t, err)
 	scratch := make([]byte, 1000)
-	assert.Zero(t, testing.AllocsPerRun(100, func() { Matches(msg, 1000, 200, sym, scratch) }))
+	assert.Zero(t, testing.AllocsPerRun(100, func() { Matches(msg, 200, sym, scratch) }))
 }
 
 // FuzzMatches checks Matches agrees with the encoder on every symbol it makes.
@@ -383,6 +438,7 @@ func FuzzMatches(f *testing.F) {
 		}
 		sym, err := enc.Symbol(nil, int(index))
 		require.NoError(t, err)
-		require.True(t, Matches(msg, int(maxSym), int(index), sym, make([]byte, enc.Layout().SymbolSize)))
+		require.True(t, Matches(msg, int(index), sym, make([]byte, enc.Layout().SymbolSize)))
+		require.True(t, Matches(msg, int(index), sym, make([]byte, 1+int(index)%7)), "a piece at a time")
 	})
 }

@@ -27,30 +27,49 @@ var (
 	ErrCorrupt       = errors.New("decoded message has non-zero padding")
 )
 
-// Layout describes how a message is split into symbols. Both ends derive it
-// from the message length alone, so it never has to be sent.
+// Layout describes how a message is split into symbols. A sender picks it from
+// the message length and its largest symbol, LayoutFromMaxSymbol; a receiver
+// derives the same one from the message length and the size of a symbol it got,
+// LayoutFromSymbol, so the sender's choice never has to be sent or agreed on.
 type Layout struct {
 	MsgLen     int // length of the message in bytes
 	K          int // number of data symbols
 	SymbolSize int // size of every symbol, data and repair
 }
 
-// NewLayout returns the layout for a message of msgLen bytes carried in symbols
-// of at most maxSymbolSize bytes. Symbols are balanced, so padding is always
-// less than K bytes.
-func NewLayout(msgLen, maxSymbolSize int) (Layout, error) {
+// LayoutFromMaxSymbol returns the layout a sender uses for a message of msgLen
+// bytes carried in symbols of at most maxSymbolSize bytes. Symbols are
+// balanced, so padding is always less than K bytes.
+func LayoutFromMaxSymbol(msgLen, maxSymbolSize int) (Layout, error) {
 	if msgLen <= 0 || maxSymbolSize <= 0 {
 		return Layout{}, ErrInvalidLayout
 	}
-	k := (msgLen + maxSymbolSize - 1) / maxSymbolSize
+	k := ceilDiv(msgLen, maxSymbolSize)
 	if k >= MaxSymbols {
 		return Layout{}, fmt.Errorf("%w: %d data symbols", ErrInvalidLayout, k)
 	}
-	return Layout{
-		MsgLen:     msgLen,
-		K:          k,
-		SymbolSize: (msgLen + k - 1) / k,
-	}, nil
+	// LayoutFromSymbol gives back the same k: with k-1 symbols of at most
+	// maxSymbolSize too short for the message, so are k-1 balanced ones.
+	return LayoutFromSymbol(msgLen, ceilDiv(msgLen, k))
+}
+
+// LayoutFromSymbol returns the layout a receiver derives for a message of msgLen
+// bytes carried in symbols of exactly symbolSize bytes: K is as many as it
+// takes to hold the message, the last one zero padded.
+func LayoutFromSymbol(msgLen, symbolSize int) (Layout, error) {
+	if msgLen <= 0 || symbolSize <= 0 {
+		return Layout{}, ErrInvalidLayout
+	}
+	k := ceilDiv(msgLen, symbolSize)
+	if k >= MaxSymbols {
+		return Layout{}, fmt.Errorf("%w: %d data symbols", ErrInvalidLayout, k)
+	}
+	return Layout{MsgLen: msgLen, K: k, SymbolSize: symbolSize}, nil
+}
+
+// ceilDiv returns a/b rounded up. a must be non-negative and b positive.
+func ceilDiv(a, b int) int {
+	return (a + b - 1) / b
 }
 
 // Encoder produces symbols for one message.
@@ -62,7 +81,7 @@ type Encoder struct {
 // NewEncoder splits msg into data symbols. They alias msg, all but a padded
 // last symbol, so msg must not change while the Encoder is in use.
 func NewEncoder(msg []byte, maxSymbolSize int) (*Encoder, error) {
-	l, err := NewLayout(len(msg), maxSymbolSize)
+	l, err := LayoutFromMaxSymbol(len(msg), maxSymbolSize)
 	if err != nil {
 		return nil, err
 	}
@@ -99,12 +118,13 @@ func (e *Encoder) Symbol(dst []byte, index int) ([]byte, error) {
 	return dst, nil
 }
 
-// Matches reports whether sym is the symbol with the given index of msg,
-// encoded with maxSymbolSize. A repair symbol is computed into scratch, which
-// must hold one symbol, so nothing is allocated.
-func Matches(msg []byte, maxSymbolSize, index int, sym, scratch []byte) bool {
-	l, err := NewLayout(len(msg), maxSymbolSize)
-	if err != nil || index < 0 || index >= MaxSymbols || len(sym) != l.SymbolSize || len(scratch) < l.SymbolSize {
+// Matches reports whether sym is the symbol with the given index of msg, in the
+// layout its size implies, LayoutFromSymbol. A repair symbol is computed a piece at a
+// time into scratch, which must not be empty, so nothing is allocated; scratch
+// holding a whole symbol takes one pass.
+func Matches(msg []byte, index int, sym, scratch []byte) bool {
+	l, err := LayoutFromSymbol(len(msg), len(sym))
+	if err != nil || index < 0 || index >= MaxSymbols || len(scratch) == 0 {
 		return false
 	}
 	data := func(col int) []byte {
@@ -124,14 +144,23 @@ func Matches(msg []byte, maxSymbolSize, index int, sym, scratch []byte) bool {
 		return true
 	}
 
-	out := scratch[:l.SymbolSize]
-	clear(out)
-	for col := range l.K {
-		// The padding of a short last symbol is zero and adds nothing.
-		d := data(col)
-		mulAdd(out[:len(d)], d, coefficient(index, col))
+	for off := 0; off < l.SymbolSize; off += len(scratch) {
+		out := scratch[:min(len(scratch), l.SymbolSize-off)]
+		clear(out)
+		for col := range l.K {
+			// The padding of a short last symbol is zero and adds nothing.
+			d := data(col)
+			if off >= len(d) {
+				continue
+			}
+			d = d[off:min(len(d), off+len(out))]
+			mulAdd(out[:len(d)], d, coefficient(index, col))
+		}
+		if !bytes.Equal(out, sym[off:off+len(out)]) {
+			return false
+		}
 	}
-	return bytes.Equal(out, sym)
+	return true
 }
 
 // Decoder collects symbols for one message until it can reconstruct it.
@@ -158,10 +187,10 @@ type Decoder struct {
 	syms   map[int][]byte
 }
 
-// NewDecoder returns a decoder for a message of msgLen bytes that was encoded
-// with the same maxSymbolSize.
-func NewDecoder(msgLen, maxSymbolSize int) (*Decoder, error) {
-	l, err := NewLayout(msgLen, maxSymbolSize)
+// NewDecoder returns a decoder for a message of msgLen bytes carried in symbols
+// of symbolSize bytes, see LayoutFromSymbol.
+func NewDecoder(msgLen, symbolSize int) (*Decoder, error) {
+	l, err := LayoutFromSymbol(msgLen, symbolSize)
 	if err != nil {
 		return nil, err
 	}

@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/slackhq/nebula/handshake/fec"
 	"github.com/slackhq/nebula/header"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -88,10 +89,46 @@ func TestParse(t *testing.T) {
 
 	_, _, err = Parse(b[:HeaderLen-1])
 	require.ErrorIs(t, err, ErrShortFragment)
-	_, _, err = Parse(b[:len(b)-1])
-	require.ErrorIs(t, err, ErrSymbolSize)
-	_, _, err = Parse(append(b, 0))
-	require.ErrorIs(t, err, ErrSymbolSize)
+
+	// The symbol size is the sender's choice of K: any balanced layout, the
+	// padding less than K bytes, of at most MaxDataSymbols and with symbols of
+	// at least MinSymbolSize.
+	for _, size := range []int{3000, 1500, 1000, 750, 600} {
+		_, sym, err = Parse(append(h.Encode(nil), make([]byte, size)...))
+		require.NoError(t, err, "size %d", size)
+		assert.Len(t, sym, size)
+	}
+	for _, tc := range []struct {
+		size int
+		why  string
+	}{
+		{0, "an empty symbol"},
+		{500, "balanced, but smaller than MinSymbolSize"},
+		{47, "K = 64, but smaller than MinSymbolSize"},
+		{1001, "padded past what K = 3 needs"},
+		{999, "K = 4, padded past what it needs"},
+		{1160, "this sender's largest symbol, unbalanced"},
+		{3001, "bigger than the message"},
+		{9000, "far bigger than the message"},
+	} {
+		_, _, err = Parse(append(h.Encode(nil), make([]byte, tc.size)...))
+		require.ErrorIs(t, err, ErrSymbolSize, tc.why)
+	}
+
+	// MaxDataSymbols binds only on messages long enough that its symbols clear
+	// MinSymbolSize.
+	long := Header{FragID: 1, MsgLen: 40000}.Encode(nil)
+	_, _, err = Parse(append(long, make([]byte, 625)...))
+	require.NoError(t, err, "K = 64")
+	_, _, err = Parse(append(long, make([]byte, 616)...))
+	require.ErrorIs(t, err, ErrSymbolSize, "K = 65, more than MaxDataSymbols")
+
+	// A message shorter than MinSymbolSize travels as one symbol of its own size.
+	short := Header{FragID: 1, MsgLen: 100}.Encode(nil)
+	_, _, err = Parse(append(short, make([]byte, 100)...))
+	require.NoError(t, err, "a short message in one symbol")
+	_, _, err = Parse(append(short, make([]byte, 50)...))
+	require.ErrorIs(t, err, ErrSymbolSize, "a short message split")
 
 	bad := Header{FragID: 0, MsgLen: 3000}.Encode(nil)
 	_, _, err = Parse(append(bad, make([]byte, 1000)...))
@@ -135,6 +172,89 @@ func TestParse(t *testing.T) {
 		_, _, err = Parse(b[:HeaderLen+CookieLen-1])
 		require.ErrorIs(t, err, ErrNoCookie)
 	})
+}
+
+// TestOtherSymbolSizes receives messages from senders that chose another
+// symbol size than this one, smaller or larger than MaxSymbolSize. Each
+// reassembles from a mix of data and repair symbols, and every fragment is
+// recognised as a copy of the message by Matches.
+func TestOtherSymbolSizes(t *testing.T) {
+	msg := randMsg(rand.New(rand.NewPCG(3, 4)), 5000)
+	for _, tc := range []struct {
+		name string
+		max  int
+	}{
+		{"smaller", 600},
+		{"larger", 1400},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			enc, err := fec.NewEncoder(msg, tc.max)
+			require.NoError(t, err)
+			k := enc.Layout().K
+			tb := NewTable[testKey, string](testConfig())
+
+			// Every other data symbol, then repair to make up the rest.
+			var indexes []int
+			for i := 0; i < k; i += 2 {
+				indexes = append(indexes, i)
+			}
+			for i := k; len(indexes) < k; i++ {
+				indexes = append(indexes, i)
+			}
+			for n, index := range indexes {
+				sym, err := enc.Symbol(nil, index)
+				require.NoError(t, err)
+				b := Header{FragID: 9, MsgLen: uint16(len(msg)), Index: uint8(index)}.Encode(nil)
+				h, sym, err := Parse(append(b, sym...))
+				require.NoError(t, err)
+				assert.True(t, Matches(msg, h, sym), "index %d", index)
+
+				res, err := tb.Add(testKey{"a", 9}, "a", time.Unix(0, 0), h, sym)
+				require.NoError(t, err)
+				if n < k-1 {
+					require.Nil(t, res)
+					continue
+				}
+				require.NotNil(t, res)
+				assert.Equal(t, msg, res.Packet[header.Len:])
+			}
+		})
+	}
+}
+
+// TestLateAttempts reassembles a message from one attempt alone, after earlier
+// attempts were lost: one whose symbol indexes are all past MaxDataSymbols, which
+// bounds K and not the indexes retries reach, and one that wraps past the last
+// index back to the data symbols.
+func TestLateAttempts(t *testing.T) {
+	msg := randMsg(rand.New(rand.NewPCG(9, 9)), 9625) // k = 9, 12 symbols an attempt
+	for _, lost := range []int{6, 21} {
+		s, err := newSender(msg, testSubtype, 0, 1, 1)
+		require.NoError(t, err)
+		k := s.Layout().K
+		for range lost {
+			_, _, err := s.Attempt(DefaultRepair(k))
+			require.NoError(t, err)
+		}
+		now, later, err := s.Attempt(DefaultRepair(k))
+		require.NoError(t, err)
+
+		tb := NewTable[testKey, string](testConfig())
+		var got *Result
+		var indexes []int
+		for _, p := range append(now, later...)[:k] {
+			_, h, sym := parse(t, p)
+			indexes = append(indexes, int(h.Index))
+			res, err := tb.Add(testKey{"a", 1}, "a", time.Unix(0, 0), h, sym)
+			require.NoError(t, err)
+			if res != nil {
+				got = res
+			}
+		}
+		require.NotNil(t, got, "after %d lost attempts, indexes %v", lost, indexes)
+		assert.Equal(t, msg, got.Packet[header.Len:])
+		assert.Greater(t, indexes[0], MaxDataSymbols, "indexes %v", indexes)
+	}
 }
 
 func TestDefaultRepair(t *testing.T) {
@@ -448,6 +568,20 @@ func TestTableLimits(t *testing.T) {
 		checkInvariants(t, tb)
 	})
 
+	t.Run("a symbol of another size is a mismatch", func(t *testing.T) {
+		tb := NewTable[testKey, string](testConfig())
+		h, sym := firstFragment(t, 5000, 1)
+		_, err := tb.Add(testKey{"a", 1}, "a", now, h, sym)
+		require.NoError(t, err)
+
+		h.Index++
+		_, err = tb.Add(testKey{"a", 1}, "a", now, h, append(sym, 0))
+		require.ErrorIs(t, err, ErrMismatch)
+		assert.Zero(t, tb.Len())
+		assert.Zero(t, tb.bytes)
+		checkInvariants(t, tb)
+	})
+
 	t.Run("load", func(t *testing.T) {
 		cfg := testConfig()
 		cfg.MaxEntries = 4
@@ -505,9 +639,10 @@ func FuzzParse(f *testing.F) {
 			return
 		}
 		require.Equal(t, b, append(h.Encode(nil), sym...))
-		l, err := h.Layout()
+		l, err := h.AcceptLayout(len(sym))
 		require.NoError(t, err)
-		require.LessOrEqual(t, l.SymbolSize, MaxSymbolSize)
+		require.LessOrEqual(t, l.K, MaxDataSymbols)
+		require.GreaterOrEqual(t, l.K*l.SymbolSize, int(h.MsgLen))
 	})
 }
 
@@ -531,7 +666,19 @@ func FuzzTable(f *testing.F) {
 			ops = ops[4:]
 
 			h := Header{FragID: fragID, MsgLen: msgLen, Index: index}
-			l, err := h.Layout()
+			// Mostly the layout a Sender would use; sometimes another a receiver
+			// accepts, whose symbols a message already assembling at this key
+			// does not take.
+			l, err := SenderLayout(int(msgLen))
+			require.NoError(t, err)
+			if index%11 == 0 {
+				alt, err := fec.LayoutFromMaxSymbol(int(msgLen), l.SymbolSize/2+1)
+				require.NoError(t, err)
+				if _, err := h.AcceptLayout(alt.SymbolSize); err == nil {
+					l = alt
+				}
+			}
+			l, err = h.AcceptLayout(l.SymbolSize)
 			require.NoError(t, err)
 			sym := make([]byte, l.SymbolSize)
 			if index%7 == 0 {

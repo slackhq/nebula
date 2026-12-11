@@ -75,6 +75,11 @@ func (s *Sender) Layout() fec.Layout {
 	return s.enc.Layout()
 }
 
+// SenderLayout returns the layout a Sender uses for a message of msgLen bytes.
+func SenderLayout(msgLen int) (fec.Layout, error) {
+	return fec.LayoutFromMaxSymbol(msgLen, MaxSymbolSize)
+}
+
 // SetNext sets the index the next attempt starts from, so a sender rebuilt from
 // a cached message can carry on offering fresh symbols.
 func (s *Sender) SetNext(index int) {

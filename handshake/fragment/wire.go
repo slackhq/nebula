@@ -5,10 +5,11 @@
 //	Nebula header (16) | Fragment header (8) | [cookie (16)] | symbol
 //
 // The fragment header is FragID u32 | MsgLen u16 | Index u8 | Flags u8, all big
-// endian. Both ends derive the symbol layout from MsgLen, so any MsgLen-derived
-// value never has to be sent. FlagCookie marks a cookie a responder under load
-// asked for; room for it is always reserved, so a fragment never outgrows
-// MaxPacketLen.
+// endian. A receiver derives the symbol layout from MsgLen and the size of the
+// symbol, so the symbol size is the sender's choice and is never sent; every
+// fragment of a message carries a symbol of the same size. FlagCookie marks a
+// cookie a responder under load asked for; room for it is always reserved, so a
+// fragment never outgrows MaxPacketLen.
 package fragment
 
 import (
@@ -34,8 +35,23 @@ const (
 	// the 1232 byte UDP payload available on an IPv6 minimum MTU path.
 	MaxPacketLen = 1200
 
-	// MaxSymbolSize is the largest symbol that fits in MaxPacketLen alongside a cookie.
+	// MaxSymbolSize is the largest symbol that fits in MaxPacketLen alongside a
+	// cookie. It is what this sender uses; a receiver takes any symbol size.
 	MaxSymbolSize = MaxPacketLen - header.Len - HeaderLen - CookieLen
+
+	// MaxDataSymbols bounds the data symbols of one message a receiver accepts,
+	// whatever symbol size the sender chose. It caps the work of decoding a
+	// message from a sender that has not authenticated, which tiny symbols would
+	// otherwise raise to the 255 data symbols the code allows. The largest MsgLen
+	// takes 57 at MaxSymbolSize.
+	MaxDataSymbols = 64
+
+	// MinSymbolSize is the smallest symbol a receiver accepts, unless the whole
+	// message is shorter. Most of the cost of a fragment from a sender that has
+	// not authenticated is per packet, and smaller symbols would let it send up
+	// to MaxDataSymbols packets for a message a few would carry. A sender at
+	// MaxSymbolSize never uses symbols under 581 bytes.
+	MinSymbolSize = 512
 )
 
 var (
@@ -43,7 +59,7 @@ var (
 	ErrFragID        = errors.New("fragment has a zero FragID")
 	ErrMsgLen        = errors.New("fragment has a zero MsgLen")
 	ErrNoCookie      = errors.New("fragment is too short for its cookie")
-	ErrSymbolSize    = errors.New("fragment symbol size does not match its MsgLen")
+	ErrSymbolSize    = errors.New("fragment has an invalid symbol size")
 	ErrSubtype       = errors.New("handshake subtype has no fragmented form")
 )
 
@@ -74,9 +90,21 @@ func (h Header) Encode(b []byte) []byte {
 	return b
 }
 
-// Layout returns the symbol layout the header's MsgLen implies.
-func (h Header) Layout() (fec.Layout, error) {
-	return fec.NewLayout(int(h.MsgLen), MaxSymbolSize)
+// AcceptLayout returns the symbol layout of a message with the header's MsgLen
+// carried in symbols of symbolSize bytes, or ErrSymbolSize if a receiver does
+// not accept it. A receiver accepts only a balanced layout of at most
+// MaxDataSymbols, as fec.LayoutFromMaxSymbol makes for any largest symbol: the
+// symbols are as even as K allows, so the padding is less than K bytes. That
+// leaves a sender one choice, K, and rules out a symbol bigger than the message
+// or one padded out past what its K needs. Symbols must also be at least
+// MinSymbolSize, or the whole message when it is shorter.
+func (h Header) AcceptLayout(symbolSize int) (fec.Layout, error) {
+	// A sender whose largest symbol is symbolSize uses exactly that size only when it is balanced.
+	l, err := fec.LayoutFromMaxSymbol(int(h.MsgLen), symbolSize)
+	if err != nil || l.SymbolSize != symbolSize || l.K > MaxDataSymbols || l.SymbolSize < min(l.MsgLen, MinSymbolSize) {
+		return fec.Layout{}, ErrSymbolSize
+	}
+	return l, nil
 }
 
 // Parse validates the bytes following the Nebula header and splits them into
@@ -106,13 +134,8 @@ func Parse(b []byte) (Header, []byte, error) {
 		b = b[CookieLen:]
 	}
 
-	l, err := h.Layout()
-	if err != nil {
-		return Header{}, nil, err
-	}
-	sym := b
-	if len(sym) != l.SymbolSize {
+	if _, err := h.AcceptLayout(len(b)); err != nil {
 		return Header{}, nil, ErrSymbolSize
 	}
-	return h, sym, nil
+	return h, b, nil
 }

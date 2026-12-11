@@ -105,7 +105,7 @@ func decodeMsg2(t *testing.T, pkts [][]byte) []byte {
 		fh, sym, err := fragment.Parse(p[header.Len:])
 		require.NoError(t, err)
 		if a == nil {
-			a, err = fragment.NewAssembly(fh)
+			a, err = fragment.NewAssembly(fh, sym)
 			require.NoError(t, err)
 		}
 		ready, err := a.Add(fh, sym)
