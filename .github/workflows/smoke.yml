@@ -14,8 +14,16 @@ on:
 jobs:
 
   smoke:
-    name: Run multi node smoke test
+    name: Smoke ${{ matrix.name }}
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+        - {name: docker,       cmd: make smoke-docker}
+        - {name: docker-ipv6,  cmd: make smoke-docker-ipv6}
+        - {name: relay-docker, cmd: make smoke-relay-docker}
+        - {name: fips140,      cmd: make fips140-all GOALS=smoke-docker}
     steps:
 
     - uses: actions/checkout@v7
@@ -25,17 +33,8 @@ jobs:
         go-version: '1.27'
         check-latest: true
 
-    - name: Smoke Docker
-      run: make smoke-docker
-
-    - name: Smoke Docker IPv6 overlay
-      run: make smoke-docker-ipv6
-
-    - name: Smoke Relay Docker
-      run: make smoke-relay-docker
-
-    - name: Smoke Docker fips140
-      run: make fips140-all GOALS=smoke-docker
+    - name: Run ${{ matrix.name }}
+      run: ${{ matrix.cmd }}
 
     timeout-minutes: 10
 
