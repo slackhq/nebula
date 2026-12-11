@@ -63,7 +63,7 @@ func newKEMHandshakeManager(hm *HandshakeManager) *kemHandshakeManager {
 	m := &kemHandshakeManager{
 		hm:         hm,
 		initiators: map[netip.Addr]*kemInitiator{},
-		responders: kemResponderTable{byInitiator: map[uint32][]*kemResponder{}},
+		responders: newKEMResponderTable(),
 		retryTimer: NewLockingTimerWheel[kemRetry](hm.config.tryInterval, hsTimeout(hm.config.retries, hm.config.tryInterval)),
 		fragTable:  fragment.NewTable[fragKey, fragSource](fragTableConfig),
 		cookies:    newFragCookies(time.Now()),

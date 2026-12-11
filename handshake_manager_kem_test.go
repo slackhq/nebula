@@ -6,6 +6,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/slackhq/nebula/cert"
+	"github.com/slackhq/nebula/cert_test"
 	"github.com/slackhq/nebula/handshake/fragment"
 	"github.com/slackhq/nebula/header"
 	"github.com/stretchr/testify/assert"
@@ -75,9 +77,11 @@ func checkKEMInvariants(t testing.TB, hm *HandshakeManager) {
 	defer m.mu.RUnlock()
 
 	responders := 0
+	perPeer := map[kemPeerKey]int{}
 	var older *kemResponder
 	for pr := m.responders.oldest; pr != nil; pr = pr.newer {
 		responders++
+		perPeer[pr.peerKey]++
 		if pr.older != older {
 			t.Fatalf("responder %d is not linked to the one before it", pr.localIndex)
 		}
@@ -107,6 +111,14 @@ func checkKEMInvariants(t testing.TB, hm *HandshakeManager) {
 	}
 	if byInitiator != responders {
 		t.Fatalf("%d responders by initiator, %d listed", byInitiator, responders)
+	}
+	if len(m.responders.perPeer) != len(perPeer) {
+		t.Fatalf("%d peers counted, %d listed", len(m.responders.perPeer), len(perPeer))
+	}
+	for k, want := range perPeer {
+		if got := m.responders.perPeer[k]; got != want {
+			t.Fatalf("peer %v has %d responders counted, %d listed", k, got, want)
+		}
 	}
 
 	indexed := 0
@@ -217,4 +229,63 @@ func TestCookieWhenRespondersBusy(t *testing.T) {
 	hm.kem.handleIncoming(via, p, h)
 	assert.Empty(t, conn.take(), "below half, no cookie is asked for")
 	assert.Equal(t, 2, hm.kem.fragTable.Len())
+}
+
+// When both the global table and a peer's own cap are full, the peer cannot bypass its per-peer cap by evicting
+// another peer's older responder; once its own oldest responder passes grace, that one is evicted instead.
+func TestResponderVictimPeerCapBeforeGlobalCap(t *testing.T) {
+	ca, _, caKey, _ := cert_test.NewTestCaCert(cert.Version2, cert.Curve_P256, time.Time{}, time.Time{}, nil, nil, nil)
+	pool := cert.NewCAPool()
+	require.NoError(t, pool.AddCA(ca))
+	peerKeyFor := func(name, cidr string) kemPeerKey {
+		pfx := netip.MustParsePrefix(cidr)
+		c, _, _, _ := cert_test.NewTestCert(cert.Version2, cert.Curve_P256, ca, caKey, name, time.Time{}, time.Time{}, []netip.Prefix{pfx}, nil, nil)
+		cc, err := pool.VerifyCertificate(time.Now(), c)
+		require.NoError(t, err)
+		return kemPeerKeyFor(cc)
+	}
+
+	tbl := newKEMResponderTable()
+	now := time.Now()
+	peerA := peerKeyFor("peerA", "10.0.0.2/24")
+	peerB := peerKeyFor("peerB", "10.0.0.3/24")
+	peerC := peerKeyFor("peerC", "10.0.0.4/24")
+
+	// Fill the table to global capacity: peerB holds the oldest (past grace), peerA holds kemMaxRespondersPerPeer young ones.
+	otherCount := kemMaxPendingResponders - kemMaxRespondersPerPeer
+	oldestOther := &kemResponder{localIndex: 1, remoteIndex: 1, peerKey: peerB, created: now.Add(-2 * kemResponderGrace)}
+	tbl.add(oldestOther)
+	for i := 1; i < otherCount; i++ {
+		tbl.add(&kemResponder{localIndex: uint32(1 + i), remoteIndex: uint32(1 + i), peerKey: peerB, created: now})
+	}
+	var oldestA *kemResponder
+	for i := range kemMaxRespondersPerPeer {
+		pr := &kemResponder{
+			localIndex:  uint32(10000 + i),
+			remoteIndex: uint32(10000 + i),
+			peerKey:     peerA,
+			created:     now,
+		}
+		if i == 0 {
+			oldestA = pr
+		}
+		tbl.add(pr)
+	}
+	require.Equal(t, int32(kemMaxPendingResponders), tbl.n.Load())
+
+	// peerA's own entries are all young: rejected even though oldestOther is past grace.
+	evict, err := tbl.victim(peerA, now)
+	assert.Nil(t, evict)
+	assert.ErrorIs(t, err, errPeerRespondersFull)
+
+	// A third peer under its own cap can evict oldestOther under the global cap.
+	evict, err = tbl.victim(peerC, now)
+	assert.NoError(t, err)
+	assert.Same(t, oldestOther, evict)
+
+	// Once peerA's oldest entry passes grace, peerA evicts its own oldest entry, not oldestOther.
+	oldestA.created = now.Add(-kemResponderGrace)
+	evict, err = tbl.victim(peerA, now)
+	assert.NoError(t, err)
+	assert.Same(t, oldestA, evict)
 }
