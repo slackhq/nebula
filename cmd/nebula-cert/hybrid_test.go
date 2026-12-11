@@ -12,7 +12,8 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// hybridCurves are the hybrid curves, by how -curve names them and the size of their CA private keys.
+// hybridCurves are the post-quantum curves, hybrid or not, by how -curve names them and the size of their CA private
+// keys.
 var hybridCurves = []struct {
 	curve    cert.Curve
 	flag     string
@@ -20,6 +21,7 @@ var hybridCurves = []struct {
 }{
 	{cert.Curve_Ed25519_MLKEM768_MLDSA65, "Ed25519-MLKEM768-MLDSA65", 32 + 32}, // ML-DSA-65 seed, Ed25519 seed
 	{cert.Curve_P384_MLKEM1024_MLDSA87, "P384-MLKEM1024-MLDSA87", 32 + 48},     // ML-DSA-87 seed, P-384 scalar
+	{cert.Curve_MLKEM1024_MLDSA87, "MLKEM1024-MLDSA87", 32},                    // ML-DSA-87 seed
 }
 
 // A hybrid CA signs hybrid host certificates, made here or from a keygen public key, and they verify against it.

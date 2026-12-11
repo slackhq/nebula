@@ -12,17 +12,18 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// forEachHybridCurve runs f for every hybrid curve this build has, as a subtest named after it.
-func forEachHybridCurve(t *testing.T, f func(t *testing.T, hc Curve)) {
+// forEachPQCurve runs f for every post-quantum curve this build has, hybrid or not, as a subtest named after it. They
+// are the curves version 1 certificates can not use.
+func forEachPQCurve(t *testing.T, f func(t *testing.T, hc Curve)) {
 	for _, c := range slices.Sorted(maps.Keys(curves)) {
-		if c.Hybrid() {
+		if !c.SupportsVersion(Version1) {
 			t.Run(c.String(), func(t *testing.T) { f(t, c) })
 		}
 	}
 }
 
 func TestHybridCertificate(t *testing.T) {
-	forEachHybridCurve(t, func(t *testing.T, hc Curve) {
+	forEachPQCurve(t, func(t *testing.T, hc Curve) {
 		ca, _, caKey, caPEM := NewTestCaCert(Version2, hc, time.Time{}, time.Time{}, nil, nil, []string{"g"})
 		assert.Len(t, ca.PublicKey(), curves[hc].signingPublicKeySize)
 		assert.True(t, ca.CheckSignature(ca.PublicKey()))
@@ -84,7 +85,7 @@ func mustFingerprint(t *testing.T, c Certificate) string {
 }
 
 func TestHybridCertificateRefused(t *testing.T) {
-	forEachHybridCurve(t, func(t *testing.T, hc Curve) {
+	forEachPQCurve(t, func(t *testing.T, hc Curve) {
 		pub, priv, err := GenerateSigningKeypair(hc)
 		require.NoError(t, err)
 		tbs := &TBSCertificate{
@@ -97,7 +98,7 @@ func TestHybridCertificateRefused(t *testing.T) {
 			IsCA:      true,
 		}
 		_, err = tbs.Sign(nil, hc, priv)
-		require.Error(t, err, "the hybrid curve is v2 only")
+		require.Error(t, err, "the curve is v2 only")
 
 		// A CA key in a host certificate, or a host key in a CA, is refused.
 		tbs.Version = Version2
@@ -123,7 +124,7 @@ func TestHybridCertificateRefused(t *testing.T) {
 }
 
 func TestHybridKeyPEM(t *testing.T) {
-	forEachHybridCurve(t, func(t *testing.T, hc Curve) {
+	forEachPQCurve(t, func(t *testing.T, hc Curve) {
 		pub, priv, err := GenerateKeypair(hc)
 		require.NoError(t, err)
 		caPub, caPriv, err := GenerateSigningKeypair(hc)
@@ -169,7 +170,7 @@ func TestHybridKeyPEM(t *testing.T) {
 }
 
 func TestHybridMarshalJSON(t *testing.T) {
-	forEachHybridCurve(t, func(t *testing.T, hc Curve) {
+	forEachPQCurve(t, func(t *testing.T, hc Curve) {
 		ca, _, _, _ := NewTestCaCert(Version2, hc, time.Time{}, time.Time{}, nil, nil, nil)
 		b, err := ca.MarshalJSON()
 		require.NoError(t, err)

@@ -14,6 +14,7 @@ enum Curve {
   reserved 5; // P521
   Ed25519_MLKEM768_MLDSA65 = 6;
   P384_MLKEM1024_MLDSA87 = 7;
+  MLKEM1024_MLDSA87 = 8;
 }
 
 message RawNebulaCertificate {
