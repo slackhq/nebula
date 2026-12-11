@@ -429,11 +429,15 @@ func (m *kemHandshakeManager) handleMsg1(via ViaSender, packet []byte, in inboun
 			hm.l.Debug("Ignoring stale handshake msg1, existing tunnel is newer or equal",
 				"vpnAddrs", vpnAddrs, "from", via, "incomingTime", pr.handshakeTime)
 		case errors.Is(err, errPeerRespondersFull):
+			hm.metricRejectedPeerRespondersFull.Inc(1)
 			hm.l.Debug("Dropping handshake msg1, peer has too many responders waiting for msg3",
 				"vpnAddrs", vpnAddrs, "from", via)
-		default:
+		case errors.Is(err, errRespondersFull):
+			hm.metricRejectedRespondersFull.Inc(1)
 			hm.l.Debug("Dropping handshake msg1, too many responders are waiting for msg3",
 				"vpnAddrs", vpnAddrs, "from", via)
+		default:
+			hm.l.Debug("Dropping handshake msg1", "vpnAddrs", vpnAddrs, "from", via, "error", err)
 		}
 		return
 	}
