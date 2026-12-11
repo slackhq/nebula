@@ -418,8 +418,8 @@ func TestECMPGateways(t *testing.T) {
 	assert.Len(t, g.up, 1)
 }
 
-// A retry left in the timer wheel by an ended attempt must not make the next attempt to the same host send msg1 twice
-// in one tick.
+// A retry left in the timer wheel by an ended hybrid attempt must not make the next attempt to the same host send msg1
+// twice in one tick.
 func TestEndedAttemptRetryIgnored(t *testing.T) {
 	run := func(t *testing.T, cs *CertState) {
 		hm, conn := newFragTestManager(t)
@@ -599,38 +599,34 @@ func TestContinueAsResponderRemoteAllowList(t *testing.T) {
 	deniedVia := ViaSender{UdpAddr: netip.MustParseAddrPort("198.51.100.5:4242")}
 	allowedVia := ViaSender{UdpAddr: netip.MustParseAddrPort("192.0.2.9:4242")}
 
-	hostinfo := &HostInfo{
-		localIndexId:  22,
-		remoteIndexId: 11,
-		vpnAddrs:      []netip.Addr{peer},
-		remotes:       hm.lightHouse.QueryCache([]netip.Addr{peer}),
+	pr := &kemResponder{
+		localIndex:  22,
+		remoteIndex: 11,
+		vpnAddrs:    []netip.Addr{peer},
+		machine:     respM,
+		msg1:        msg1[header.Len:],
+		from:        ViaSender{UdpAddr: initialRemote},
 	}
-	hostinfo.setHandshakeExchange(msg1[header.Len:], nil)
-	hostinfo.SetRemote(initialRemote)
-
-	hh := &kemHandshake{
-		HandshakeHostInfo: HandshakeHostInfo{
-			hostinfo:  hostinfo,
-			machine:   respM,
-			startTime: time.Now(),
-		},
-	}
-	hm.kem.indexes[hostinfo.localIndexId] = hh
-	hm.pendingIndexes.Store(hostinfo.localIndexId, hh)
+	addTestResponder(hm, pr)
 	stageBefore := respM.MessageIndex()
 
 	// A packet from a disallowed UDP remote must be dropped without advancing the machine or changing remote.
-	hm.kem.continueAsResponder(deniedVia, hh, msg1, false)
-	assert.Same(t, hh, hm.kem.queryIndex(hostinfo.localIndexId), "pending responder must remain tracked")
+	pr.Lock()
+	hm.kem.readMsg3(deniedVia, pr, msg1)
+	pr.Unlock()
+	assert.Same(t, pr, hm.kem.pending(pr.localIndex), "pending responder must remain tracked")
 	assert.Equal(t, stageBefore, respM.MessageIndex(), "machine must not advance on disallowed remote")
 	assert.False(t, respM.Failed())
-	assert.Equal(t, initialRemote, hostinfo.GetRemote(), "remote must not change")
+	assert.Equal(t, initialRemote, pr.from.UdpAddr, "remote must not change")
 	assert.Nil(t, hm.mainHostMap.QueryVpnAddr(peer), "tunnel must not be installed")
 
 	// The same packet from an allowed UDP remote advances the machine, completes the handshake, and updates remote.
-	hm.kem.continueAsResponder(allowedVia, hh, msg1, false)
-	assert.Nil(t, hm.kem.queryIndex(hostinfo.localIndexId))
+	pr.Lock()
+	hm.kem.readMsg3(allowedVia, pr, msg1)
+	pr.Unlock()
+	assert.Nil(t, hm.kem.pending(pr.localIndex))
 	assert.Greater(t, respM.MessageIndex(), stageBefore)
-	assert.Same(t, hostinfo, hm.mainHostMap.QueryVpnAddr(peer))
-	assert.Equal(t, allowedVia.UdpAddr, hostinfo.GetRemote())
+	installed := hm.mainHostMap.QueryVpnAddr(peer)
+	require.NotNil(t, installed)
+	assert.Equal(t, allowedVia.UdpAddr, installed.GetRemote())
 }

@@ -30,7 +30,7 @@ func hybridConfig() m {
 
 // isHybrid reports whether h is a hybrid handshake packet, a fragment or a cookie reply.
 func isHybrid(h *header.H) bool {
-	return h != nil && (h.Subtype == header.HandshakeIX1MLKEM || h.Subtype == header.HandshakeIX1MLKEMFragmented)
+	return h != nil && h.Subtype == header.HandshakeIX1MLKEM
 }
 
 // hybridTally counts handshake packets by pattern and message.
@@ -57,6 +57,11 @@ func (ht *hybridTally) observe(p *udp.Packet) {
 	} else {
 		ht.classical++
 	}
+}
+
+func isMsg4(p *udp.Packet) bool {
+	h, _ := handshakeOf(p)
+	return isHybrid(h) && h.MessageCounter == 4
 }
 
 func isType(p *udp.Packet, t header.MessageType) bool {
@@ -163,32 +168,6 @@ func TestHybridHandshake(t *testing.T) {
 	theirControl.Stop()
 }
 
-// TestHybridFragmentNever checks a hybrid handshake does not need fragments: with handshakes.fragment: never each of
-// its three messages travels as one packet, as big as it is, as a classical one does.
-func TestHybridFragmentNever(t *testing.T) {
-	t.Parallel()
-	never := func() m { return m{"handshakes": m{"repair_delay": "0s", "fragment": "never"}} }
-	myControl, theirControl, myVpn, theirVpn, _, _, r := newHybridPair(t, never(), never())
-	defer r.RenderFlow()
-
-	myControl.InjectTunPacket(BuildTunUDPPacket(theirVpn[0].Addr(), 80, myVpn[0].Addr(), 80, []byte("Hi from me")))
-	seen := map[uint64]int{}
-	require.True(t, routeUntilTunnelData(t, r, theirControl, 5*time.Second, func(p *udp.Packet, _ *nebula.Control) router.ExitType {
-		var h header.H
-		if h.Parse(p.Data) == nil && h.Type == header.Handshake {
-			assert.Equal(t, header.HandshakeIX1MLKEM, h.Subtype, "a handshake message travelled as fragments")
-			seen[h.MessageCounter]++
-		}
-		return router.KeepRouting
-	}), "tunnel never came up")
-	assertUdpPacket(t, []byte("Hi from me"), theirControl.GetFromTun(true), myVpn[0].Addr(), theirVpn[0].Addr(), 80, 80)
-	assert.Equal(t, hybridCurve, peerCurve(t, myControl, theirVpn[0].Addr()))
-	assert.Equal(t, map[uint64]int{1: 1, 2: 1, 3: 1}, seen, "one packet per message")
-
-	myControl.Stop()
-	theirControl.Stop()
-}
-
 // TestHybridAndClassicalNeverMeet has a classical node and a hybrid node try to reach each other, each way. Curves
 // never mix in a handshake, so each side's msg1 goes unanswered and neither ends up with a tunnel.
 func TestHybridAndClassicalNeverMeet(t *testing.T) {
@@ -241,8 +220,9 @@ func TestHybridAndClassicalNeverMeet(t *testing.T) {
 	classicalControl.Stop()
 }
 
-// TestHybridConfirmationLost loses the responder's confirmation. The initiator keeps resending msg3, and the responder,
-// already done, confirms again rather than leave the initiator to tear the tunnel down.
+// TestHybridConfirmationLost loses the initial msg4 (and a retried msg4) from the responder.
+// The initiator holds its queued data, keeps resending msg3, and the responder recognizes the
+// repeated msg3 and resends cached msg4 so the initiator completes and flushes its queued data.
 func TestHybridConfirmationLost(t *testing.T) {
 	t.Parallel()
 	// Three retries make the handshake timeout 400ms, so the wait below outlasts it.
@@ -250,40 +230,141 @@ func TestHybridConfirmationLost(t *testing.T) {
 	mine["handshakes"].(m)["retries"] = 3
 	myControl, theirControl, myVpn, theirVpn, _, _, r := newHybridPair(t, mine, hybridConfig())
 	defer r.RenderFlow()
+	t.Cleanup(func() {
+		myControl.Stop()
+		theirControl.Stop()
+	})
 
 	var tally hybridTally
-	var droppedConfirms, confirms int
+	var droppedMsg4, gotMsg4, dataBeforeMsg4 int
 	myControl.InjectTunPacket(BuildTunUDPPacket(theirVpn[0].Addr(), 80, myVpn[0].Addr(), 80, []byte("Hi from me")))
 	r.RouteForAllExitFuncOrTimeout(2*time.Second, func(p *udp.Packet, receiver *nebula.Control) router.ExitType {
 		tally.observe(p)
-		if receiver == myControl && isType(p, header.Test) {
-			if droppedConfirms == 0 {
-				droppedConfirms++
+		if isTunnelData(p, receiver, theirControl) && gotMsg4 == 0 {
+			dataBeforeMsg4++
+		}
+		if receiver == myControl && isMsg4(p) {
+			if droppedMsg4 < 2 {
+				droppedMsg4++
 				return router.Drop
 			}
-			confirms++
+			gotMsg4++
 			return router.RouteAndExit
 		}
 		return router.KeepRouting
 	})
 
-	assert.Equal(t, 1, droppedConfirms)
-	assert.Positive(t, confirms, "the responder confirms again")
-	assert.Greater(t, tally.msg3, 4, "msg3 was resent with fresh symbols")
+	assert.Equal(t, 2, droppedMsg4)
+	assert.Positive(t, gotMsg4, "the responder resent cached msg4 on repeated msg3")
+	assert.Zero(t, dataBeforeMsg4, "no queued application data may be flushed before msg4 decrypts")
+	assert.GreaterOrEqual(t, tally.msg3, 3, "msg3 was resent until msg4 arrived")
+
+	require.True(t, routeUntilTunnelData(t, r, theirControl, 2*time.Second, nil), "queued packet never flushed after msg4")
 	assertUdpPacket(t, []byte("Hi from me"), theirControl.GetFromTun(true), myVpn[0].Addr(), theirVpn[0].Addr(), 80, 80)
 
 	// Long past the handshake timeout, the tunnel must still be there.
 	time.Sleep(700 * time.Millisecond)
 	r.FlushAll()
 	assertTunnel(t, myVpn[0].Addr(), theirVpn[0].Addr(), myControl, theirControl, r)
-
-	myControl.Stop()
-	theirControl.Stop()
 }
 
-// TestHybridNeverConfirmed loses every msg3. The responder never completes, must not answer the initiator's data with
-// RecvErrors while it is pending, and the initiator closes the tunnel at its handshake timeout, or on the RecvError for
-// a confirming retry that lands after the responder expired.
+// TestHybridHoldsTrafficUntilConfirmed verifies that after sending msg3, the initiator keeps
+// the tunnel out of mainHostMap and holds both initially queued and subsequently arriving
+// application packets until msg4 decrypts.
+func TestHybridHoldsTrafficUntilConfirmed(t *testing.T) {
+	t.Parallel()
+	myControl, theirControl, myVpn, theirVpn, _, _, r := newHybridPair(t, hybridConfig(), hybridConfig())
+	defer r.RenderFlow()
+	t.Cleanup(func() {
+		myControl.Stop()
+		theirControl.Stop()
+	})
+
+	var heldMsg4 *udp.Packet
+	var dataBeforeMsg4 int
+	myControl.InjectTunPacket(BuildTunUDPPacket(theirVpn[0].Addr(), 80, myVpn[0].Addr(), 80, []byte("first")))
+
+	r.RouteForAllExitFuncOrTimeout(3*time.Second, func(p *udp.Packet, receiver *nebula.Control) router.ExitType {
+		if isTunnelData(p, receiver, theirControl) {
+			dataBeforeMsg4++
+		}
+		if receiver == myControl && isMsg4(p) {
+			heldMsg4 = &udp.Packet{From: p.From, To: p.To, Data: append([]byte(nil), p.Data...)}
+			return router.ExitNow
+		}
+		return router.KeepRouting
+	})
+	require.NotNil(t, heldMsg4, "responder never sent msg4")
+	assert.Zero(t, dataBeforeMsg4, "queued packet must not flush before msg4")
+	assert.Nil(t, myControl.GetHostInfoByVpnAddr(theirVpn[0].Addr(), false), "unconfirmed tunnel must not be in mainHostMap")
+	assert.NotNil(t, myControl.GetHostInfoByVpnAddr(theirVpn[0].Addr(), true), "handshake stays pending until msg4")
+
+	myControl.InjectTunPacket(BuildTunUDPPacket(theirVpn[0].Addr(), 80, myVpn[0].Addr(), 80, []byte("second")))
+	r.RouteForAllExitFuncOrTimeout(50*time.Millisecond, func(p *udp.Packet, receiver *nebula.Control) router.ExitType {
+		if isTunnelData(p, receiver, theirControl) {
+			dataBeforeMsg4++
+		}
+		if receiver == myControl && isMsg4(p) {
+			return router.Drop
+		}
+		return router.KeepRouting
+	})
+	assert.Zero(t, dataBeforeMsg4, "subsequent outbound traffic must also wait for msg4")
+
+	myControl.InjectUDPPacket(heldMsg4)
+	got := 0
+	r.RouteForAllExitFuncOrTimeout(3*time.Second, func(p *udp.Packet, receiver *nebula.Control) router.ExitType {
+		if isTunnelData(p, receiver, theirControl) {
+			got++
+			if got == 2 {
+				return router.RouteAndExit
+			}
+		}
+		return router.KeepRouting
+	})
+	require.Equal(t, 2, got, "both queued packets should flush after msg4")
+	assertUdpPacket(t, []byte("first"), theirControl.GetFromTun(true), myVpn[0].Addr(), theirVpn[0].Addr(), 80, 80)
+	assertUdpPacket(t, []byte("second"), theirControl.GetFromTun(true), myVpn[0].Addr(), theirVpn[0].Addr(), 80, 80)
+	assert.NotNil(t, myControl.GetHostInfoByVpnAddr(theirVpn[0].Addr(), false))
+	assert.Empty(t, myControl.ListHostmapIndexes(true))
+}
+
+// TestHybridMsg3DroppedRecovery drops the first msg3 and verifies that the
+// initiator holds queued traffic, retries msg3, receives msg4, and then flushes its packet.
+func TestHybridMsg3DroppedRecovery(t *testing.T) {
+	t.Parallel()
+	myControl, theirControl, myVpn, theirVpn, _, _, r := newHybridPair(t, hybridConfig(), hybridConfig())
+	defer r.RenderFlow()
+	t.Cleanup(func() {
+		myControl.Stop()
+		theirControl.Stop()
+	})
+
+	var droppedMsg3, gotMsg4, dataBeforeMsg4 int
+	myControl.InjectTunPacket(BuildTunUDPPacket(theirVpn[0].Addr(), 80, myVpn[0].Addr(), 80, []byte("after msg3 retry")))
+	require.True(t, routeUntilTunnelData(t, r, theirControl, 5*time.Second, func(p *udp.Packet, receiver *nebula.Control) router.ExitType {
+		if isTunnelData(p, receiver, theirControl) && gotMsg4 == 0 {
+			dataBeforeMsg4++
+		}
+		if h, _ := handshakeOf(p); h != nil && h.MessageCounter == 3 && droppedMsg3 == 0 {
+			droppedMsg3++
+			return router.Drop
+		}
+		if receiver == myControl && isMsg4(p) {
+			gotMsg4++
+		}
+		return router.KeepRouting
+	}), "tunnel never recovered from dropped msg3")
+
+	assert.Equal(t, 1, droppedMsg3, "first msg3 was dropped")
+	assert.Positive(t, gotMsg4, "responder sent msg4 after retried msg3")
+	assert.Zero(t, dataBeforeMsg4, "no queued data flushed before msg4")
+	assertUdpPacket(t, []byte("after msg3 retry"), theirControl.GetFromTun(true), myVpn[0].Addr(), theirVpn[0].Addr(), 80, 80)
+	assertTunnel(t, myVpn[0].Addr(), theirVpn[0].Addr(), myControl, theirControl, r)
+}
+
+// TestHybridNeverConfirmed loses every msg3. The responder never completes, the initiator
+// never installs a tunnel or flushes queued traffic, and both sides clean up cleanly on timeout.
 func TestHybridNeverConfirmed(t *testing.T) {
 	t.Parallel()
 	mine := hybridConfig()
@@ -293,24 +374,28 @@ func TestHybridNeverConfirmed(t *testing.T) {
 	myControl, theirControl, myVpn, theirVpn, _, _, r := newHybridPair(t, mine, theirs)
 	defer r.RenderFlow()
 
-	var recvErrors, dropped int
+	var recvErrors, dropped, dataSent int
 	myControl.InjectTunPacket(BuildTunUDPPacket(theirVpn[0].Addr(), 80, myVpn[0].Addr(), 80, []byte("Hi from me")))
 	r.RouteForAllExitFuncOrTimeout(2500*time.Millisecond, func(p *udp.Packet, receiver *nebula.Control) router.ExitType {
-		if h, fh := handshakeOf(p); fh != nil && h.MessageCounter == 3 {
+		if isTunnelData(p, receiver, theirControl) {
+			dataSent++
+		}
+		if h, _ := handshakeOf(p); h != nil && h.MessageCounter == 3 {
 			dropped++
 			return router.Drop
 		}
-		// The initiator keeps confirming past the responder's expiry, see TestHybridResponderExpiresWhileConfirming.
-		if isType(p, header.RecvError) && len(theirControl.ListHostmapIndexes(true)) > 0 {
+		if isType(p, header.RecvError) {
 			recvErrors++
 		}
 		return router.KeepRouting
 	})
 
-	assert.Greater(t, dropped, 4, "msg3 is resent")
-	assert.Zero(t, recvErrors, "data for a pending responder is dropped quietly")
+	assert.GreaterOrEqual(t, dropped, 3, "msg3 is resent")
+	assert.Zero(t, dataSent, "no queued application traffic may be sent before msg4")
+	assert.Zero(t, recvErrors, "no RecvErrors during pending handshake")
 	assert.Nil(t, theirControl.GetHostInfoByVpnAddr(myVpn[0].Addr(), false), "the responder never completes")
-	assert.Nil(t, myControl.GetHostInfoByVpnAddr(theirVpn[0].Addr(), false), "the initiator gave up on the tunnel")
+	assert.Nil(t, myControl.GetHostInfoByVpnAddr(theirVpn[0].Addr(), false), "the initiator never installed a tunnel")
+	assert.Empty(t, myControl.ListHostmapIndexes(true), "the initiator timed out cleanly")
 	assert.Empty(t, theirControl.ListHostmapIndexes(true), "the pending responder expired")
 
 	myControl.Stop()
@@ -339,14 +424,19 @@ func TestHybridRelays(t *testing.T) {
 	relayControl.Start()
 	theirControl.Start()
 
-	var relayedMsg3, relayedClassical int
+	var relayedMsg3, relayedMsg4, relayedClassical int
 	myControl.InjectTunPacket(BuildTunUDPPacket(theirVpnIpNet[0].Addr(), 80, myVpnIpNet[0].Addr(), 80, []byte("Hi from me")))
 	require.True(t, routeUntilTunnelData(t, r, theirControl, 10*time.Second, func(p *udp.Packet, _ *nebula.Control) router.ExitType {
 		if isRelayed(p) {
-			if h, fh := handshakeOf(p); isHybrid(h) && fh != nil {
-				assert.LessOrEqual(t, len(p.Data), fragment.MaxPacketLen+32, "a relayed fragment fits the IPv6 minimum MTU")
-				if h.MessageCounter == 3 {
+			if h, fh := handshakeOf(p); isHybrid(h) {
+				if fh != nil {
+					assert.LessOrEqual(t, len(p.Data), fragment.MaxPacketLen+32, "a relayed fragment fits the IPv6 minimum MTU")
+				}
+				switch h.MessageCounter {
+				case 3:
 					relayedMsg3++
+				case 4:
+					relayedMsg4++
 				}
 			} else if h != nil {
 				relayedClassical++
@@ -357,6 +447,7 @@ func TestHybridRelays(t *testing.T) {
 
 	assertUdpPacket(t, []byte("Hi from me"), theirControl.GetFromTun(true), myVpnIpNet[0].Addr(), theirVpnIpNet[0].Addr(), 80, 80)
 	assert.Positive(t, relayedMsg3, "msg3 goes through the relay too")
+	assert.Positive(t, relayedMsg4, "msg4 goes through the relay too")
 	assert.Zero(t, relayedClassical)
 	assert.Equal(t, hybridCurve, peerCurve(t, myControl, theirVpnIpNet[0].Addr()))
 	r.RenderHostmaps("Final hostmaps", myControl, relayControl, theirControl)
@@ -871,13 +962,13 @@ func TestHybridWrongResponderPreservesTunnel(t *testing.T) {
 	otherControl.Stop()
 }
 
-// TestHybridResponderExpiresWhileConfirming verifies that if the responder loses its pending state while the
-// initiator is confirming (e.g., restart or shorter timeout), the responder's RecvError tears down the initiator's
-// unconfirmed tunnel and cleans up its confirming index well before the initiator's own timeout.
-func TestHybridResponderExpiresWhileConfirming(t *testing.T) {
+// TestHybridResponderExpiresAwaitingMsg3 verifies that if the responder expires its pending state
+// while msg3 is lost, the initiator never installs an unconfirmed tunnel, draws no RecvErrors,
+// and cleans up its pending handshake at timeout.
+func TestHybridResponderExpiresAwaitingMsg3(t *testing.T) {
 	t.Parallel()
 	mine := hybridConfig()
-	mine["handshakes"].(m)["retries"] = 6 // ~2.1s timeout
+	mine["handshakes"].(m)["retries"] = 3 // ~600ms timeout
 	theirs := hybridConfig()
 	theirs["handshakes"].(m)["retries"] = 1 // ~100ms timeout
 	myControl, theirControl, myVpn, theirVpn, _, _, r := newHybridPair(t, mine, theirs)
@@ -885,7 +976,7 @@ func TestHybridResponderExpiresWhileConfirming(t *testing.T) {
 
 	var recvErrors int
 	myControl.InjectTunPacket(BuildTunUDPPacket(theirVpn[0].Addr(), 80, myVpn[0].Addr(), 80, []byte("Hi from me")))
-	r.RouteForAllExitFuncOrTimeout(1500*time.Millisecond, func(p *udp.Packet, _ *nebula.Control) router.ExitType {
+	r.RouteForAllExitFuncOrTimeout(2*time.Second, func(p *udp.Packet, _ *nebula.Control) router.ExitType {
 		if h, _ := handshakeOf(p); h != nil && h.MessageCounter == 3 {
 			return router.Drop
 		}
@@ -895,38 +986,40 @@ func TestHybridResponderExpiresWhileConfirming(t *testing.T) {
 		return router.KeepRouting
 	})
 
-	assert.Positive(t, recvErrors, "expired responder should send RecvError on confirming TestRequest")
-	assert.Nil(t, myControl.GetHostInfoByVpnAddr(theirVpn[0].Addr(), false), "initiator closed unconfirmed tunnel on RecvError")
-	assert.Empty(t, myControl.ListHostmapIndexes(true), "confirming index cleaned up after tunnel close")
+	assert.Zero(t, recvErrors, "dropped handshake messages never elicit RecvError")
+	assert.Nil(t, myControl.GetHostInfoByVpnAddr(theirVpn[0].Addr(), false), "initiator never installed an unconfirmed tunnel")
+	assert.Empty(t, myControl.ListHostmapIndexes(true), "initiator pending index cleaned up on timeout")
 	assert.Empty(t, theirControl.ListHostmapIndexes(true))
 
 	myControl.Stop()
 	theirControl.Stop()
 }
 
-// TestHybridLateFragments captures fragments from msg1, msg2, and msg3 during a normal handshake and injects them
-// after the tunnel is established. Late fragments must not disrupt the live tunnel, leak pending indexes, or
+// TestHybridLateFragments captures fragments from msg1, msg2, msg3, and msg4 during a normal handshake and injects them
+// after the tunnel is established. Late packets must not disrupt the live tunnel, leak pending indexes, or
 // trigger any outbound response packets.
 func TestHybridLateFragments(t *testing.T) {
 	t.Parallel()
 	myControl, theirControl, myVpn, theirVpn, myUdp, theirUdp, r := newHybridPair(t, hybridConfig(), hybridConfig())
 	defer r.RenderFlow()
 
-	var lateMsg1, lateMsg2, lateMsg3 *udp.Packet
+	var lateMsg1, lateMsg2, lateMsg3, lateMsg4 *udp.Packet
 	clonePkt := func(p *udp.Packet) *udp.Packet {
 		return &udp.Packet{From: p.From, To: p.To, Data: append([]byte(nil), p.Data...)}
 	}
 
 	myControl.InjectTunPacket(BuildTunUDPPacket(theirVpn[0].Addr(), 80, myVpn[0].Addr(), 80, []byte("Hi from me")))
 	require.True(t, routeUntilTunnelData(t, r, theirControl, 5*time.Second, func(p *udp.Packet, _ *nebula.Control) router.ExitType {
-		if h, fh := handshakeOf(p); fh != nil {
+		if h, fh := handshakeOf(p); h != nil {
 			switch {
-			case h.MessageCounter == 1 && lateMsg1 == nil:
+			case fh != nil && h.MessageCounter == 1 && lateMsg1 == nil:
 				lateMsg1 = clonePkt(p)
-			case h.MessageCounter == 2 && lateMsg2 == nil:
+			case fh != nil && h.MessageCounter == 2 && lateMsg2 == nil:
 				lateMsg2 = clonePkt(p)
 			case h.MessageCounter == 3 && lateMsg3 == nil:
 				lateMsg3 = clonePkt(p)
+			case h.MessageCounter == 4 && lateMsg4 == nil:
+				lateMsg4 = clonePkt(p)
 			}
 		}
 		return router.KeepRouting
@@ -940,6 +1033,7 @@ func TestHybridLateFragments(t *testing.T) {
 	require.NotNil(t, lateMsg1)
 	require.NotNil(t, lateMsg2)
 	require.NotNil(t, lateMsg3)
+	require.NotNil(t, lateMsg4)
 
 	myBefore := myControl.GetHostInfoByVpnAddr(theirVpn[0].Addr(), false)
 	theirBefore := theirControl.GetHostInfoByVpnAddr(myVpn[0].Addr(), false)
@@ -948,10 +1042,11 @@ func TestHybridLateFragments(t *testing.T) {
 	require.Empty(t, myControl.ListHostmapIndexes(true))
 	require.Empty(t, theirControl.ListHostmapIndexes(true))
 
-	// Inject the late fragments from all three handshake stages.
+	// Inject the late packets from all four handshake stages.
 	theirControl.InjectUDPPacket(&udp.Packet{From: myUdp, To: theirUdp, Data: lateMsg1.Data})
 	myControl.InjectUDPPacket(&udp.Packet{From: theirUdp, To: myUdp, Data: lateMsg2.Data})
 	theirControl.InjectUDPPacket(&udp.Packet{From: myUdp, To: theirUdp, Data: lateMsg3.Data})
+	myControl.InjectUDPPacket(&udp.Packet{From: theirUdp, To: myUdp, Data: lateMsg4.Data})
 
 	var emitted int
 	r.RouteForAllExitFuncOrTimeout(150*time.Millisecond, func(*udp.Packet, *nebula.Control) router.ExitType {
@@ -1016,7 +1111,7 @@ func TestHybridAmplificationBounds(t *testing.T) {
 					// Inject a forged cookie reply from an off-path bystander IP while msg1 is in flight.
 					checkedCookie = true
 					cookie := make([]byte, header.Len, header.Len+fragment.CookieLen)
-					header.Encode(cookie, header.Version, header.Handshake, header.HandshakeIX1MLKEMFragmented, initiatorIdx, 0)
+					header.Encode(cookie, header.Version, header.Handshake, header.HandshakeIX1MLKEM, initiatorIdx, 0)
 					cookie = append(cookie, make([]byte, fragment.CookieLen)...)
 					myControl.InjectUDPPacket(&udp.Packet{From: bystanderUdp, To: myUdp, Data: cookie})
 				}
@@ -1062,7 +1157,7 @@ func TestHybridAmplificationBounds(t *testing.T) {
 	})
 	assert.Zero(t, spoofedTx, "fewer than K replayed msg1 fragments must draw zero bytes")
 
-	// Send the K-th fragment; the responder resends msg2 within the 3x budget.
+	// Send the K-th fragment; because msg3 already completed the handshake, a stale replayed msg1 draws zero bytes.
 	spoofedRx += len(msg1Frags[5])
 	theirControl.InjectUDPPacket(&udp.Packet{From: bystanderUdp, To: theirUdp, Data: msg1Frags[5]})
 	r.RouteForAllExitFuncOrTimeout(150*time.Millisecond, func(p *udp.Packet, receiver *nebula.Control) router.ExitType {
@@ -1072,8 +1167,7 @@ func TestHybridAmplificationBounds(t *testing.T) {
 		}
 		return router.KeepRouting
 	})
-	assert.Positive(t, spoofedTx, "K replayed fragments should get the cached msg2")
-	assert.LessOrEqual(t, spoofedTx, 3*spoofedRx, "replayed msg1 response must stay within 3x amplification budget")
+	assert.Zero(t, spoofedTx, "replayed msg1 after handshake completion must draw zero bytes")
 
 	// Garbage packet targeting the responder's index must draw zero bytes.
 	garbage := make([]byte, header.Len+128)
