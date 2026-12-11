@@ -98,8 +98,8 @@ func TestTypeMap(t *testing.T) {
 		Handshake: {
 			HandshakeIXPSK0:             "ix_psk0",
 			HandshakeIXPSK0Fragmented:   "ix_psk0_fragmented",
-			HandshakeIXHybrid:           "ix_hybrid",
-			HandshakeIXHybridFragmented: "ix_hybrid_fragmented",
+			HandshakeIX1MLKEM:           "ix1_mlkem",
+			HandshakeIX1MLKEMFragmented: "ix1_mlkem_fragmented",
 		},
 		Control: &subTypeNoneMap,
 	}, subTypeMap)
@@ -126,8 +126,8 @@ func TestIsValidSubType(t *testing.T) {
 
 	assert.True(t, IsValidSubType(Handshake, HandshakeIXPSK0))
 	assert.True(t, IsValidSubType(Handshake, HandshakeIXPSK0Fragmented))
-	assert.True(t, IsValidSubType(Handshake, HandshakeIXHybridFragmented))
-	assert.True(t, IsValidSubType(Handshake, HandshakeIXHybrid))
+	assert.True(t, IsValidSubType(Handshake, HandshakeIX1MLKEMFragmented))
+	assert.True(t, IsValidSubType(Handshake, HandshakeIX1MLKEM))
 	// 2 was the unreleased ix_psk2_mlkem1024 and stays reserved.
 	assert.False(t, IsValidSubType(Handshake, 2))
 	assert.False(t, IsValidSubType(Handshake, HandshakeXXPSK0Fragmented), "a pattern that is not valid is not valid fragmented either")
@@ -184,7 +184,7 @@ func TestHandshakeFragmented(t *testing.T) {
 	for _, c := range []struct{ pattern, fragmented MessageSubType }{
 		{HandshakeIXPSK0, HandshakeIXPSK0Fragmented},
 		{HandshakeXXPSK0, HandshakeXXPSK0Fragmented},
-		{HandshakeIXHybrid, HandshakeIXHybridFragmented},
+		{HandshakeIX1MLKEM, HandshakeIX1MLKEMFragmented},
 	} {
 		st, ok := FragmentedSubtype(c.pattern)
 		assert.True(t, ok)
@@ -203,7 +203,7 @@ func TestHandshakeFragmented(t *testing.T) {
 
 	assert.Equal(t, "ix_psk0_fragmented", SubTypeName(Handshake, HandshakeIXPSK0Fragmented))
 	assert.Equal(t, "ix_psk0", SubTypeName(Handshake, HandshakeIXPSK0))
-	assert.Equal(t, "ix_hybrid_fragmented", SubTypeName(Handshake, HandshakeIXHybridFragmented))
+	assert.Equal(t, "ix1_mlkem_fragmented", SubTypeName(Handshake, HandshakeIX1MLKEMFragmented))
 	assert.Equal(t, "unknown", SubTypeName(Handshake, HandshakeXXPSK0Fragmented), "named once XX is")
 	assert.Equal(t, "unknown", SubTypeName(Message, 0x80), "only handshakes fragment")
 }
