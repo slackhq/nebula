@@ -157,7 +157,7 @@ func TestAwaitingMsg4(t *testing.T) {
 		assert.Nil(t, hm.mainHostMap.QueryIndex(99))
 		assert.False(t, hm.ecmpGateways.isUp(target), "ECMP gateway marked down when no active tunnel remains")
 		assert.Equal(t, int64(1), hm.metricTimedOut.Count()-before)
-		assert.True(t, hs.packetStore == nil)
+		assert.Nil(t, hs.packetStore)
 		assert.Empty(t, *sent)
 	})
 
