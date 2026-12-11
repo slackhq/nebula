@@ -8,8 +8,10 @@ import (
 
 	"github.com/slackhq/nebula/cert"
 	"github.com/slackhq/nebula/cert_test"
+	"github.com/slackhq/nebula/config"
 	"github.com/slackhq/nebula/handshake/fragment"
 	"github.com/slackhq/nebula/header"
+	"github.com/slackhq/nebula/test"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -202,7 +204,7 @@ func TestRespondersExpire(t *testing.T) {
 func TestCookieWhenRespondersBusy(t *testing.T) {
 	hm, conn := newFragTestManager(t)
 	via := ViaSender{UdpAddr: netip.MustParseAddrPort("192.0.2.1:4242")}
-	waiting := make([]*kemResponder, kemMaxPendingResponders/2)
+	waiting := make([]*kemResponder, DefaultHandshakeMaxPendingResponders/2)
 	for i := range waiting {
 		waiting[i] = &kemResponder{localIndex: uint32(100000 + i), remoteIndex: uint32(200000 + i)}
 		addTestResponder(hm, waiting[i])
@@ -245,21 +247,21 @@ func TestResponderVictimPeerCapBeforeGlobalCap(t *testing.T) {
 		return kemPeerKeyFor(cc)
 	}
 
-	tbl := newKEMResponderTable()
+	tbl := newKEMResponderTable(DefaultHandshakeMaxPendingResponders, DefaultHandshakeMaxRespondersPerPeer)
 	now := time.Now()
 	peerA := peerKeyFor("peerA", "10.0.0.2/24")
 	peerB := peerKeyFor("peerB", "10.0.0.3/24")
 	peerC := peerKeyFor("peerC", "10.0.0.4/24")
 
-	// Fill the table to global capacity: peerB holds the oldest (past grace), peerA holds kemMaxRespondersPerPeer young ones.
-	otherCount := kemMaxPendingResponders - kemMaxRespondersPerPeer
+	// Fill the table to global capacity: peerB holds the oldest (past grace), peerA holds DefaultHandshakeMaxRespondersPerPeer young ones.
+	otherCount := DefaultHandshakeMaxPendingResponders - DefaultHandshakeMaxRespondersPerPeer
 	oldestOther := &kemResponder{localIndex: 1, remoteIndex: 1, peerKey: peerB, created: now.Add(-2 * kemResponderGrace)}
 	tbl.add(oldestOther)
 	for i := 1; i < otherCount; i++ {
 		tbl.add(&kemResponder{localIndex: uint32(1 + i), remoteIndex: uint32(1 + i), peerKey: peerB, created: now})
 	}
 	var oldestA *kemResponder
-	for i := range kemMaxRespondersPerPeer {
+	for i := range DefaultHandshakeMaxRespondersPerPeer {
 		pr := &kemResponder{
 			localIndex:  uint32(10000 + i),
 			remoteIndex: uint32(10000 + i),
@@ -271,7 +273,7 @@ func TestResponderVictimPeerCapBeforeGlobalCap(t *testing.T) {
 		}
 		tbl.add(pr)
 	}
-	require.Equal(t, int32(kemMaxPendingResponders), tbl.n.Load())
+	require.Equal(t, int32(DefaultHandshakeMaxPendingResponders), tbl.n.Load())
 
 	// peerA's own entries are all young: rejected even though oldestOther is past grace.
 	evict, err := tbl.victim(peerA, now)
@@ -288,4 +290,50 @@ func TestResponderVictimPeerCapBeforeGlobalCap(t *testing.T) {
 	evict, err = tbl.victim(peerA, now)
 	assert.NoError(t, err)
 	assert.Same(t, oldestA, evict)
+}
+
+func TestResponderLimitsConfig(t *testing.T) {
+	c := config.NewC(test.NewLogger())
+
+	maxPending, err := maxPendingRespondersFrom(c)
+	require.NoError(t, err)
+	assert.Equal(t, DefaultHandshakeMaxPendingResponders, maxPending)
+
+	maxPerPeer, err := maxRespondersPerPeerFrom(c)
+	require.NoError(t, err)
+	assert.Equal(t, DefaultHandshakeMaxRespondersPerPeer, maxPerPeer)
+
+	require.NoError(t, c.LoadString("handshakes: {max_pending_responders: 2048, max_responders_per_peer: 16}"))
+	maxPending, err = maxPendingRespondersFrom(c)
+	require.NoError(t, err)
+	assert.Equal(t, 2048, maxPending)
+	maxPerPeer, err = maxRespondersPerPeerFrom(c)
+	require.NoError(t, err)
+	assert.Equal(t, 16, maxPerPeer)
+
+	require.NoError(t, c.LoadString("handshakes: {max_pending_responders: 0, max_responders_per_peer: -1}"))
+	_, err = maxPendingRespondersFrom(c)
+	require.Error(t, err)
+	_, err = maxRespondersPerPeerFrom(c)
+	require.Error(t, err)
+
+	t.Run("custom limits apply", func(t *testing.T) {
+		l := test.NewLogger()
+		cfg := defaultHandshakeConfig
+		cfg.maxPendingResponders = 20
+		cfg.maxRespondersPerPeer = 4
+		hm := NewHandshakeManager(l, newHostMap(l), nil, nil, cfg)
+		t.Cleanup(hm.kem.stop)
+
+		assert.Equal(t, 20, hm.kem.responders.maxPending)
+		assert.Equal(t, 4, hm.kem.responders.maxPerPeer)
+
+		for i := range 9 {
+			addTestResponder(hm, &kemResponder{localIndex: uint32(100 + i), remoteIndex: uint32(200 + i)})
+		}
+		assert.False(t, hm.kem.underLoad(), "9 is below half of max_pending_responders=20")
+
+		addTestResponder(hm, &kemResponder{localIndex: 109, remoteIndex: 209})
+		assert.True(t, hm.kem.underLoad(), "10 is half of max_pending_responders=20")
+	})
 }

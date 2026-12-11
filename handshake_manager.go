@@ -22,9 +22,11 @@ import (
 )
 
 const (
-	DefaultHandshakeTryInterval   = time.Millisecond * 100
-	DefaultHandshakeRetries       = 10
-	DefaultHandshakeTriggerBuffer = 64
+	DefaultHandshakeTryInterval          = time.Millisecond * 100
+	DefaultHandshakeRetries              = 10
+	DefaultHandshakeTriggerBuffer        = 64
+	DefaultHandshakeMaxPendingResponders = 1024
+	DefaultHandshakeMaxRespondersPerPeer = 8
 
 	// maxCachedPackets is how many unsent packets we'll buffer per pending
 	// handshake before dropping further ones.
@@ -64,18 +66,22 @@ func (i *HostInfo) setHandshakeExchange(req, resp []byte) {
 
 var (
 	defaultHandshakeConfig = HandshakeConfig{
-		tryInterval:   DefaultHandshakeTryInterval,
-		retries:       DefaultHandshakeRetries,
-		triggerBuffer: DefaultHandshakeTriggerBuffer,
-		repairDelay:   DefaultHandshakeTryInterval / repairDelayDivisor,
+		tryInterval:          DefaultHandshakeTryInterval,
+		retries:              DefaultHandshakeRetries,
+		triggerBuffer:        DefaultHandshakeTriggerBuffer,
+		repairDelay:          DefaultHandshakeTryInterval / repairDelayDivisor,
+		maxPendingResponders: DefaultHandshakeMaxPendingResponders,
+		maxRespondersPerPeer: DefaultHandshakeMaxRespondersPerPeer,
 	}
 )
 
 type HandshakeConfig struct {
-	tryInterval   time.Duration
-	retries       int64
-	triggerBuffer int
-	repairDelay   time.Duration
+	tryInterval          time.Duration
+	retries              int64
+	triggerBuffer        int
+	repairDelay          time.Duration
+	maxPendingResponders int
+	maxRespondersPerPeer int
 
 	messageMetrics *MessageMetrics
 }

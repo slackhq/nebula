@@ -1339,7 +1339,7 @@ func TestHybridResponderTableIsBounded(t *testing.T) {
 	in := inboundInfo{validated: true, fragID: 777}
 
 	now := time.Now()
-	waiting := make([]*kemResponder, kemMaxPendingResponders)
+	waiting := make([]*kemResponder, DefaultHandshakeMaxPendingResponders)
 	for i := range waiting {
 		waiting[i] = &kemResponder{localIndex: uint32(100000 + i), remoteIndex: uint32(200000 + i), created: now}
 		addTestResponder(hm, waiting[i])
@@ -1349,15 +1349,15 @@ func TestHybridResponderTableIsBounded(t *testing.T) {
 	msg1, _ := hybridMsg1(t, ca, initiator)
 	hm.kem.handleMsg1(via, msg1, in)
 	assert.Empty(t, conn.take(), "no room, and nobody old enough to make any")
-	assert.Equal(t, kemMaxPendingResponders, pendingResponders(hm))
-	assert.Equal(t, kemMaxPendingResponders, pendingIndexes(hm), "the index taken for it is given back")
+	assert.Equal(t, DefaultHandshakeMaxPendingResponders, pendingResponders(hm))
+	assert.Equal(t, DefaultHandshakeMaxPendingResponders, pendingIndexes(hm), "the index taken for it is given back")
 	assert.Equal(t, kemResponderPending, waiting[0].state.Load())
 
 	waiting[0].created = now.Add(-2 * kemResponderGrace)
 	hm.kem.handleMsg1(via, msg1, in)
 	assert.NotEmpty(t, conn.take(), "the oldest makes room")
-	assert.Equal(t, kemMaxPendingResponders, pendingResponders(hm))
-	assert.Equal(t, kemMaxPendingResponders, pendingIndexes(hm))
+	assert.Equal(t, DefaultHandshakeMaxPendingResponders, pendingResponders(hm))
+	assert.Equal(t, DefaultHandshakeMaxPendingResponders, pendingIndexes(hm))
 	assert.Equal(t, kemResponderGone, waiting[0].state.Load())
 	assert.Nil(t, hm.kem.pending(waiting[0].localIndex), "and gives up its index")
 	hm.kem.mu.RLock()
@@ -1367,7 +1367,7 @@ func TestHybridResponderTableIsBounded(t *testing.T) {
 	checkKEMInvariants(t, hm)
 }
 
-// Each CA-verified peer is capped to kemMaxRespondersPerPeer pending responders regardless of source IP, so one
+// Each CA-verified peer is capped to max_responders_per_peer pending responders regardless of source IP, so one
 // certificate cannot crowd out other peers. Repeats of already-answered msg1s still draw msg2 while at cap, and
 // once a peer's oldest pending responder passes kemResponderGrace it makes room for a newer msg1 from that peer
 // without touching another peer's even older responder.
@@ -1403,7 +1403,7 @@ func TestHybridResponderPerPeerCap(t *testing.T) {
 	// peerA fills its per-peer quota using distinct IPv6 /64 source addresses.
 	var peerAFirstMsg1 []byte
 	var peerAFirst *kemResponder
-	for i := range kemMaxRespondersPerPeer {
+	for i := range DefaultHandshakeMaxRespondersPerPeer {
 		idx := uint32(1000 + i)
 		msg1, _ := hybridMsg1WithIndex(t, ca, peerA, idx)
 		hm.kem.handleMsg1(ipv6From(byte(i+1)), msg1, inboundInfo{validated: true, fragID: idx})
@@ -1415,7 +1415,7 @@ func TestHybridResponderPerPeerCap(t *testing.T) {
 			hm.kem.mu.RUnlock()
 		}
 	}
-	require.Equal(t, 1+kemMaxRespondersPerPeer, pendingResponders(hm))
+	require.Equal(t, 1+DefaultHandshakeMaxRespondersPerPeer, pendingResponders(hm))
 	checkKEMInvariants(t, hm)
 
 	// Another distinct msg1 from peerA (from yet another /64) is turned away while all of peerA's are young.
@@ -1423,29 +1423,29 @@ func TestHybridResponderPerPeerCap(t *testing.T) {
 	extraMsg1, _ := hybridMsg1WithIndex(t, ca, peerA, extraIdx)
 	hm.kem.handleMsg1(ipv6From(50), extraMsg1, inboundInfo{validated: true, fragID: extraIdx})
 	assert.Empty(t, conn.take(), "peerA is at its per-peer cap with all young entries")
-	assert.Equal(t, 1+kemMaxRespondersPerPeer, pendingResponders(hm))
-	assert.Equal(t, 1+kemMaxRespondersPerPeer, pendingIndexes(hm), "rejected msg1 returns its reserved index")
+	assert.Equal(t, 1+DefaultHandshakeMaxRespondersPerPeer, pendingResponders(hm))
+	assert.Equal(t, 1+DefaultHandshakeMaxRespondersPerPeer, pendingIndexes(hm), "rejected msg1 returns its reserved index")
 	assert.Equal(t, kemResponderPending, peerBFirst.state.Load(), "peerB's older responder is untouched")
 	checkKEMInvariants(t, hm)
 
 	// A repeat of an already-answered msg1 from peerA still gets msg2 resent while at cap.
 	hm.kem.handleMsg1(ipv6From(1), peerAFirstMsg1, inboundInfo{validated: true, fragID: 1000})
 	assert.NotEmpty(t, conn.take(), "retransmit of an answered msg1 still draws msg2")
-	assert.Equal(t, 1+kemMaxRespondersPerPeer, pendingResponders(hm))
+	assert.Equal(t, 1+DefaultHandshakeMaxRespondersPerPeer, pendingResponders(hm))
 
 	// A different peer (peerB) is unaffected and can still be admitted freely.
 	peerBSecondMsg1, _ := hybridMsg1WithIndex(t, ca, peerB, 501)
 	hm.kem.handleMsg1(ipv6From(101), peerBSecondMsg1, inboundInfo{validated: true, fragID: 501})
 	assert.NotEmpty(t, conn.take(), "peerB is under its own cap")
-	assert.Equal(t, 2+kemMaxRespondersPerPeer, pendingResponders(hm))
+	assert.Equal(t, 2+DefaultHandshakeMaxRespondersPerPeer, pendingResponders(hm))
 	checkKEMInvariants(t, hm)
 
 	// Once peerA's oldest responder passes grace, a new msg1 from peerA evicts peerA's oldest (not peerB's even older one).
 	peerAFirst.created = time.Now().Add(-2 * kemResponderGrace)
 	hm.kem.handleMsg1(ipv6From(51), extraMsg1, inboundInfo{validated: true, fragID: extraIdx})
 	assert.NotEmpty(t, conn.take(), "peerA's oldest entry past grace makes room")
-	assert.Equal(t, 2+kemMaxRespondersPerPeer, pendingResponders(hm))
-	assert.Equal(t, 2+kemMaxRespondersPerPeer, pendingIndexes(hm))
+	assert.Equal(t, 2+DefaultHandshakeMaxRespondersPerPeer, pendingResponders(hm))
+	assert.Equal(t, 2+DefaultHandshakeMaxRespondersPerPeer, pendingIndexes(hm))
 	assert.Equal(t, kemResponderGone, peerAFirst.state.Load())
 	assert.Nil(t, hm.kem.pending(peerAFirst.localIndex), "evicted responder frees its index")
 	assert.Equal(t, kemResponderPending, peerBFirst.state.Load(), "peerB's older responder is still untouched")
