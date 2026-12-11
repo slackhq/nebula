@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/rcrowley/go-metrics"
 	"github.com/slackhq/nebula/cert"
 	"github.com/slackhq/nebula/cert_test"
 	"github.com/slackhq/nebula/config"
@@ -176,6 +177,11 @@ func TestRespondersExpire(t *testing.T) {
 	addTestResponder(hm, young)
 	checkKEMInvariants(t, hm)
 
+	pendingGauge := metrics.GetOrRegisterGauge("handshake_manager.pending_responders", nil)
+	hm.EmitStats()
+	assert.Equal(t, int64(3), pendingGauge.Value())
+
+	expiredBefore := hm.metricRespondersExpired.Count()
 	hm.kem.expire(now)
 	assert.Equal(t, kemResponderGone, old.state.Load())
 	assert.Equal(t, kemResponderGone, older.state.Load())
@@ -184,6 +190,9 @@ func TestRespondersExpire(t *testing.T) {
 	assert.Same(t, young, hm.kem.pending(2))
 	assert.Equal(t, 1, pendingResponders(hm))
 	assert.Equal(t, 1, pendingIndexes(hm))
+	assert.Equal(t, int64(2), hm.metricRespondersExpired.Count()-expiredBefore)
+	hm.EmitStats()
+	assert.Equal(t, int64(1), pendingGauge.Value())
 	checkKEMInvariants(t, hm)
 
 	// Surviving past nominal hsTimeout and right at the wheel-slack deadline.
@@ -196,6 +205,9 @@ func TestRespondersExpire(t *testing.T) {
 	hm.kem.expire(now.Add(timeout + time.Nanosecond))
 	assert.Zero(t, pendingResponders(hm))
 	assert.Zero(t, pendingIndexes(hm))
+	assert.Equal(t, int64(3), hm.metricRespondersExpired.Count()-expiredBefore)
+	hm.EmitStats()
+	assert.Zero(t, pendingGauge.Value())
 	checkKEMInvariants(t, hm)
 }
 
@@ -276,19 +288,22 @@ func TestResponderVictimPeerCapBeforeGlobalCap(t *testing.T) {
 	require.Equal(t, int32(DefaultHandshakeMaxPendingResponders), tbl.n.Load())
 
 	// peerA's own entries are all young: rejected even though oldestOther is past grace.
-	evict, err := tbl.victim(peerA, now)
+	evict, peerCap, err := tbl.victim(peerA, now)
 	require.ErrorIs(t, err, errPeerRespondersFull)
+	assert.True(t, peerCap)
 	assert.Nil(t, evict)
 
 	// A third peer under its own cap can evict oldestOther under the global cap.
-	evict, err = tbl.victim(peerC, now)
+	evict, peerCap, err = tbl.victim(peerC, now)
 	require.NoError(t, err)
+	assert.False(t, peerCap)
 	assert.Same(t, oldestOther, evict)
 
 	// Once peerA's oldest entry passes grace, peerA evicts its own oldest entry, not oldestOther.
 	oldestA.created = now.Add(-kemResponderGrace)
-	evict, err = tbl.victim(peerA, now)
+	evict, peerCap, err = tbl.victim(peerA, now)
 	require.NoError(t, err)
+	assert.True(t, peerCap)
 	assert.Same(t, oldestA, evict)
 }
 

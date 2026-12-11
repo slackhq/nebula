@@ -1348,6 +1348,8 @@ func TestHybridResponderTableIsBounded(t *testing.T) {
 
 	beforeGlobal := hm.metricRejectedRespondersFull.Count()
 	beforePeer := hm.metricRejectedPeerRespondersFull.Count()
+	beforeEvicted := hm.metricRespondersEvicted.Count()
+	beforePeerEvicted := hm.metricRespondersPeerEvicted.Count()
 	msg1, _ := hybridMsg1(t, ca, initiator)
 	hm.kem.handleMsg1(via, msg1, in)
 	assert.Empty(t, conn.take(), "no room, and nobody old enough to make any")
@@ -1356,6 +1358,8 @@ func TestHybridResponderTableIsBounded(t *testing.T) {
 	assert.Equal(t, kemResponderPending, waiting[0].state.Load())
 	assert.Equal(t, int64(1), hm.metricRejectedRespondersFull.Count()-beforeGlobal)
 	assert.Zero(t, hm.metricRejectedPeerRespondersFull.Count()-beforePeer)
+	assert.Zero(t, hm.metricRespondersEvicted.Count()-beforeEvicted)
+	assert.Zero(t, hm.metricRespondersPeerEvicted.Count()-beforePeerEvicted)
 
 	waiting[0].created = now.Add(-2 * kemResponderGrace)
 	hm.kem.handleMsg1(via, msg1, in)
@@ -1366,6 +1370,8 @@ func TestHybridResponderTableIsBounded(t *testing.T) {
 	assert.Nil(t, hm.kem.pending(waiting[0].localIndex), "and gives up its index")
 	assert.Equal(t, int64(1), hm.metricRejectedRespondersFull.Count()-beforeGlobal)
 	assert.Zero(t, hm.metricRejectedPeerRespondersFull.Count()-beforePeer)
+	assert.Equal(t, int64(1), hm.metricRespondersEvicted.Count()-beforeEvicted)
+	assert.Zero(t, hm.metricRespondersPeerEvicted.Count()-beforePeerEvicted)
 	hm.kem.mu.RLock()
 	assert.Same(t, waiting[1], hm.kem.responders.oldest)
 	assert.Equal(t, uint32(777), hm.kem.responders.newest.remoteIndex)
@@ -1427,6 +1433,8 @@ func TestHybridResponderPerPeerCap(t *testing.T) {
 	// Another distinct msg1 from peerA (from yet another /64) is turned away while all of peerA's are young.
 	beforePeer := hm.metricRejectedPeerRespondersFull.Count()
 	beforeGlobal := hm.metricRejectedRespondersFull.Count()
+	beforeEvicted := hm.metricRespondersEvicted.Count()
+	beforePeerEvicted := hm.metricRespondersPeerEvicted.Count()
 	extraIdx := uint32(2000)
 	extraMsg1, _ := hybridMsg1WithIndex(t, ca, peerA, extraIdx)
 	hm.kem.handleMsg1(ipv6From(50), extraMsg1, inboundInfo{validated: true, fragID: extraIdx})
@@ -1436,6 +1444,8 @@ func TestHybridResponderPerPeerCap(t *testing.T) {
 	assert.Equal(t, kemResponderPending, peerBFirst.state.Load(), "peerB's older responder is untouched")
 	assert.Equal(t, int64(1), hm.metricRejectedPeerRespondersFull.Count()-beforePeer)
 	assert.Zero(t, hm.metricRejectedRespondersFull.Count()-beforeGlobal)
+	assert.Zero(t, hm.metricRespondersEvicted.Count()-beforeEvicted)
+	assert.Zero(t, hm.metricRespondersPeerEvicted.Count()-beforePeerEvicted)
 	checkKEMInvariants(t, hm)
 
 	// A repeat of an already-answered msg1 from peerA still gets msg2 resent while at cap.
@@ -1461,12 +1471,16 @@ func TestHybridResponderPerPeerCap(t *testing.T) {
 	assert.Equal(t, kemResponderPending, peerBFirst.state.Load(), "peerB's older responder is still untouched")
 	assert.Equal(t, int64(1), hm.metricRejectedPeerRespondersFull.Count()-beforePeer)
 	assert.Zero(t, hm.metricRejectedRespondersFull.Count()-beforeGlobal)
+	assert.Zero(t, hm.metricRespondersEvicted.Count()-beforeEvicted)
+	assert.Equal(t, int64(1), hm.metricRespondersPeerEvicted.Count()-beforePeerEvicted)
 	checkKEMInvariants(t, hm)
 
-	// Expiring all responders cleans perPeer back to empty.
+	// Expiring all responders cleans perPeer back to empty and counts them.
+	beforeExpired := hm.metricRespondersExpired.Count()
 	hm.kem.expire(time.Now().Add(time.Hour))
 	assert.Zero(t, pendingResponders(hm))
 	assert.Zero(t, pendingIndexes(hm))
+	assert.Equal(t, int64(2+DefaultHandshakeMaxRespondersPerPeer), hm.metricRespondersExpired.Count()-beforeExpired)
 	checkKEMInvariants(t, hm)
 }
 
