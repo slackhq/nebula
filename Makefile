@@ -310,6 +310,8 @@ ifeq ($(CURVE),)
 	cd .github/workflows/smoke/ && $(GOENV) NAME="smoke-P256" ./smoke.sh
 	if [ -z "$(GOFIPS140)" ]; then cd .github/workflows/smoke/ && $(GOENV) NAME="smoke-Ed25519_MLKEM768_MLDSA65" CURVE="Ed25519_MLKEM768_MLDSA65" ./build.sh; fi
 	if [ -z "$(GOFIPS140)" ]; then cd .github/workflows/smoke/ && $(GOENV) NAME="smoke-Ed25519_MLKEM768_MLDSA65" ./smoke.sh; fi
+	cd .github/workflows/smoke/ && $(GOENV) NAME="smoke-P384_MLKEM1024_MLDSA87" CURVE="P384_MLKEM1024_MLDSA87" ./build.sh
+	cd .github/workflows/smoke/ && $(GOENV) NAME="smoke-P384_MLKEM1024_MLDSA87" ./smoke.sh
 else
 	cd .github/workflows/smoke/ && $(GOENV) NAME="smoke-$(CURVE)" CURVE="$(CURVE)" ./build.sh
 	cd .github/workflows/smoke/ && $(GOENV) NAME="smoke-$(CURVE)" ./smoke.sh

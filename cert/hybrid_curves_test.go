@@ -1,0 +1,180 @@
+package cert
+
+import (
+	"encoding/json"
+	"maps"
+	"net/netip"
+	"slices"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+// forEachHybridCurve runs f for every hybrid curve this build has, as a subtest named after it.
+func forEachHybridCurve(t *testing.T, f func(t *testing.T, hc Curve)) {
+	for _, c := range slices.Sorted(maps.Keys(curves)) {
+		if c.Hybrid() {
+			t.Run(c.String(), func(t *testing.T) { f(t, c) })
+		}
+	}
+}
+
+func TestHybridCertificate(t *testing.T) {
+	forEachHybridCurve(t, func(t *testing.T, hc Curve) {
+		ca, _, caKey, caPEM := NewTestCaCert(Version2, hc, time.Time{}, time.Time{}, nil, nil, []string{"g"})
+		assert.Len(t, ca.PublicKey(), curves[hc].signingPublicKeySize)
+		assert.True(t, ca.CheckSignature(ca.PublicKey()))
+		require.NoError(t, ca.VerifyPrivateKey(hc, caKey))
+
+		c, pub, keyPEM, crtPEM := NewTestCert(Version2, hc, ca, caKey, "host", time.Time{}, time.Time{}, nil, nil, []string{"g"})
+		assert.Len(t, pub, curves[hc].publicKeySize)
+		key, _, curve, err := UnmarshalPrivateKeyFromPEM(keyPEM)
+		require.NoError(t, err)
+		assert.Equal(t, hc, curve)
+		require.NoError(t, c.VerifyPrivateKey(curve, key))
+		_, other, err := GenerateKeypair(hc)
+		require.NoError(t, err)
+		require.Error(t, c.VerifyPrivateKey(curve, other))
+
+		fp, err := ca.Fingerprint()
+		require.NoError(t, err)
+		assert.Len(t, fp, 128, "SHA-512")
+		assert.Equal(t, fp, c.Issuer())
+
+		pool, err := NewCAPoolFromPEM(caPEM)
+		require.NoError(t, err)
+		parsed, _, err := UnmarshalCertificateFromPEM(crtPEM)
+		require.NoError(t, err)
+		_, err = pool.VerifyCertificate(time.Now(), parsed)
+		require.NoError(t, err)
+
+		pool.BlocklistFingerprint(mustFingerprint(t, parsed))
+		_, err = pool.VerifyCertificate(time.Now(), parsed)
+		require.ErrorIs(t, err, ErrBlockListed)
+
+		// One pool holds CAs of both curves, and a CA signs only its own.
+		p256CA, _, p256Key, _ := NewTestCaCert(Version2, Curve_P256, time.Time{}, time.Time{}, nil, nil, nil)
+		require.NoError(t, pool.AddCA(p256CA))
+		p256Host, _, _, _ := NewTestCert(Version2, Curve_P256, p256CA, p256Key, "p256", time.Time{}, time.Time{}, nil, nil, nil)
+		_, err = pool.VerifyCertificate(time.Now(), p256Host)
+		require.NoError(t, err)
+		hostPub, _, err := GenerateKeypair(hc)
+		require.NoError(t, err)
+		mixed := &TBSCertificate{
+			Version:   Version2,
+			Curve:     hc,
+			Name:      "mixed",
+			Networks:  []netip.Prefix{netip.MustParsePrefix("10.0.0.2/8")},
+			NotBefore: p256CA.NotBefore(),
+			NotAfter:  p256CA.NotAfter(),
+			PublicKey: hostPub,
+		}
+		_, err = mixed.Sign(p256CA, Curve_P256, p256Key)
+		require.Error(t, err)
+	})
+}
+
+func mustFingerprint(t *testing.T, c Certificate) string {
+	t.Helper()
+	fp, err := c.Fingerprint()
+	require.NoError(t, err)
+	return fp
+}
+
+func TestHybridCertificateRefused(t *testing.T) {
+	forEachHybridCurve(t, func(t *testing.T, hc Curve) {
+		pub, priv, err := GenerateSigningKeypair(hc)
+		require.NoError(t, err)
+		tbs := &TBSCertificate{
+			Version:   Version1,
+			Curve:     hc,
+			Name:      "v1",
+			NotBefore: time.Now(),
+			NotAfter:  time.Now().Add(time.Hour),
+			PublicKey: pub,
+			IsCA:      true,
+		}
+		_, err = tbs.Sign(nil, hc, priv)
+		require.Error(t, err, "the hybrid curve is v2 only")
+
+		// A CA key in a host certificate, or a host key in a CA, is refused.
+		tbs.Version = Version2
+		hostPub, _, err := GenerateKeypair(hc)
+		require.NoError(t, err)
+		tbs.PublicKey = hostPub
+		_, err = tbs.Sign(nil, hc, priv)
+		require.ErrorIs(t, err, ErrInvalidPublicKey)
+
+		ca, _, caKey, _ := NewTestCaCert(Version2, hc, time.Time{}, time.Time{}, nil, nil, nil)
+		host := &TBSCertificate{
+			Version:   Version2,
+			Curve:     hc,
+			Name:      "host",
+			Networks:  []netip.Prefix{netip.MustParsePrefix("10.0.0.1/24")},
+			NotBefore: ca.NotBefore(),
+			NotAfter:  ca.NotAfter(),
+			PublicKey: pub,
+		}
+		_, err = host.Sign(ca, hc, caKey)
+		require.ErrorIs(t, err, ErrInvalidPublicKey)
+	})
+}
+
+func TestHybridKeyPEM(t *testing.T) {
+	forEachHybridCurve(t, func(t *testing.T, hc Curve) {
+		pub, priv, err := GenerateKeypair(hc)
+		require.NoError(t, err)
+		caPub, caPriv, err := GenerateSigningKeypair(hc)
+		require.NoError(t, err)
+
+		b, _, curve, err := UnmarshalPublicKeyFromPEM(MarshalPublicKeyToPEM(hc, pub))
+		require.NoError(t, err)
+		assert.Equal(t, hc, curve)
+		assert.Equal(t, pub, b)
+
+		b, _, curve, err = UnmarshalPrivateKeyFromPEM(MarshalPrivateKeyToPEM(hc, priv))
+		require.NoError(t, err)
+		assert.Equal(t, hc, curve)
+		assert.Equal(t, priv, b)
+
+		b, _, curve, err = UnmarshalSigningPublicKeyFromPEM(MarshalSigningPublicKeyToPEM(hc, caPub))
+		require.NoError(t, err)
+		assert.Equal(t, hc, curve)
+		assert.Equal(t, caPub, b)
+
+		b, _, curve, err = UnmarshalSigningPrivateKeyFromPEM(MarshalSigningPrivateKeyToPEM(hc, caPriv))
+		require.NoError(t, err)
+		assert.Equal(t, hc, curve)
+		assert.Equal(t, caPriv, b)
+
+		// A host key is not a CA key, by banner or by size.
+		_, _, _, err = UnmarshalSigningPrivateKeyFromPEM(MarshalPrivateKeyToPEM(hc, priv))
+		require.Error(t, err)
+		_, _, _, err = UnmarshalPublicKeyFromPEM(MarshalPublicKeyToPEM(hc, caPub))
+		require.Error(t, err)
+
+		kdf := NewArgon2Parameters(64*1024, 4, 3)
+		enc, err := EncryptAndMarshalSigningPrivateKey(hc, caPriv, []byte("pass"), kdf)
+		require.NoError(t, err)
+		_, _, curve, err = UnmarshalSigningPrivateKeyFromPEM(enc)
+		require.ErrorIs(t, err, ErrPrivateKeyEncrypted)
+		assert.Equal(t, hc, curve)
+		curve, b, _, err = DecryptAndUnmarshalSigningPrivateKey([]byte("pass"), enc)
+		require.NoError(t, err)
+		assert.Equal(t, hc, curve)
+		assert.Equal(t, caPriv, b)
+	})
+}
+
+func TestHybridMarshalJSON(t *testing.T) {
+	forEachHybridCurve(t, func(t *testing.T, hc Curve) {
+		ca, _, _, _ := NewTestCaCert(Version2, hc, time.Time{}, time.Time{}, nil, nil, nil)
+		b, err := ca.MarshalJSON()
+		require.NoError(t, err)
+		var j struct{ Curve string }
+		require.NoError(t, json.Unmarshal(b, &j))
+		assert.Equal(t, hc.String(), j.Curve)
+	})
+}
