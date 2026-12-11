@@ -68,6 +68,13 @@ type Machine struct {
 	remoteCertSet  bool
 	payloadSet     bool
 	failed         bool
+
+	// For patterns whose trailing confirm message is produced outside noise
+	// (e.g., flynn/noise ML-KEM patterns that have a fixed 3-message table),
+	// the initiator stashes transport keys here until msg4 decrypts.
+	pendingEKey *noise.CipherState
+	pendingDKey *noise.CipherState
+	confirmed   bool
 }
 
 // NewMachine creates a handshake state machine. The subtype determines both
@@ -126,13 +133,6 @@ func (m *Machine) Complete() bool {
 	return !m.failed && m.result.EKey != nil
 }
 
-// NeedsConfirmation reports whether this Machine is an initiator that completed
-// the handshake by writing the final message (an odd-length pattern such as
-// ix1_mlkem), so the peer has not yet acknowledged it.
-func (m *Machine) NeedsConfirmation() bool {
-	return m.Complete() && m.result.Initiator && len(m.msgs)%2 == 1
-}
-
 // Initiator reports whether this Machine is the initiator side of the handshake.
 func (m *Machine) Initiator() bool {
 	return m.result.Initiator
@@ -160,10 +160,19 @@ func (m *Machine) RemoteIndex() uint32 {
 	return m.result.RemoteIndex
 }
 
+// HandshakeTime returns the peer's handshake timestamp once a message carrying its payload has been read.
+func (m *Machine) HandshakeTime() uint64 {
+	return m.result.HandshakeTime
+}
+
 // MessageIndex returns the noise handshake message index, which equals the
 // wire counter of the most recently sent or received message.
 func (m *Machine) MessageIndex() int {
-	return m.hs.MessageIndex()
+	idx := m.hs.MessageIndex()
+	if m.confirmed {
+		idx++
+	}
+	return idx
 }
 
 // requireComplete checks that both a peer cert and payload have been received.
@@ -259,13 +268,16 @@ func (m *Machine) ProcessPacket(out, packet []byte) ([]byte, *Result, error) {
 		m.failed = true
 		return nil, nil, ErrInitiateNotCalled
 	}
+	if m.pendingDKey != nil {
+		return m.processConfirm(packet)
+	}
 
 	msg, cs1, cs2, err := m.hs.ReadMessage(nil, packet[header.Len:])
 	eKey, dKey := m.cipherStates(cs1, cs2)
 	if err != nil {
-		// noise leaves its state untouched when it rejects a message before
-		// mutating handshake state, so the caller can retry with a different
-		// packet. Any other failure leaves the noise state unusable.
+		// noise leaves its state untouched when it rejects a message for its
+		// length, before processing it, so the caller can retry with a
+		// different packet. Any other failure leaves the noise state unusable.
 		if !errors.Is(err, noise.ErrHandshakeMessageRejected) {
 			m.failed = true
 		}
@@ -290,6 +302,15 @@ func (m *Machine) ProcessPacket(out, packet []byte) ([]byte, *Result, error) {
 		if err := m.requireComplete(); err != nil {
 			return nil, nil, err
 		}
+		if m.myMsgFlags().confirm {
+			confirmOut, err := m.buildConfirm(out, eKey)
+			if err != nil {
+				m.failed = true
+				return nil, nil, err
+			}
+			m.confirmed = true
+			return confirmOut, m.completed(eKey, dKey), nil
+		}
 		return nil, m.completed(eKey, dKey), nil
 	}
 
@@ -308,10 +329,47 @@ func (m *Machine) ProcessPacket(out, packet []byte) ([]byte, *Result, error) {
 		if err := m.requireComplete(); err != nil {
 			return nil, nil, err
 		}
+		if m.myMsgFlags().confirm {
+			m.pendingEKey = ek
+			m.pendingDKey = dk
+			return out, nil, nil
+		}
 		return out, m.completed(ek, dk), nil
 	}
 
 	return out, nil, nil
+}
+
+func (m *Machine) buildConfirm(out []byte, eKey *noise.CipherState) ([]byte, error) {
+	start := len(out)
+	out = slices.Grow(out, header.Len+16)[:start+header.Len]
+	header.Encode(
+		out[start:],
+		header.Version, header.Handshake, m.subtype,
+		m.result.RemoteIndex,
+		uint64(m.hs.MessageIndex()+1),
+	)
+	out, err := eKey.Encrypt(out, m.hs.ChannelBinding(), nil)
+	if err != nil {
+		return nil, fmt.Errorf("confirm encrypt: %w", err)
+	}
+	return out, nil
+}
+
+func (m *Machine) processConfirm(packet []byte) ([]byte, *Result, error) {
+	pt, err := m.pendingDKey.Decrypt(nil, m.hs.ChannelBinding(), packet[header.Len:])
+	if err != nil {
+		return nil, nil, fmt.Errorf("confirm decrypt: %w", err)
+	}
+	if len(pt) != 0 {
+		m.failed = true
+		return nil, nil, ErrUnexpectedContent
+	}
+	ek, dk := m.pendingEKey, m.pendingDKey
+	m.pendingEKey = nil
+	m.pendingDKey = nil
+	m.confirmed = true
+	return nil, m.completed(ek, dk), nil
 }
 
 // cipherStates orders the cipher states noise returns, (cs1, cs2) with cs1 the
@@ -326,7 +384,7 @@ func (m *Machine) cipherStates(cs1, cs2 *noise.CipherState) (*noise.CipherState,
 func (m *Machine) completed(eKey, dKey *noise.CipherState) *Result {
 	m.result.EKey = eKey
 	m.result.DKey = dKey
-	m.result.MessageIndex = uint64(m.hs.MessageIndex())
+	m.result.MessageIndex = uint64(m.MessageIndex())
 	return m.result
 }
 

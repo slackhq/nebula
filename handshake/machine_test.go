@@ -104,7 +104,7 @@ func TestMachineProcessPacketErrors(t *testing.T) {
 		assert.False(t, m.Failed(), "short packet should not kill machine")
 	})
 
-	t.Run("noise decryption failure is recoverable", func(t *testing.T) {
+	t.Run("noise decryption failure is not fatal", func(t *testing.T) {
 		initCS := newTestCertState(t, ca, caKey, "init", []netip.Prefix{netip.MustParsePrefix("10.0.0.1/24")})
 		initM := newTestMachine(t, initCS, v, true, 100)
 		msg1, err := initM.Initiate(nil)
@@ -121,9 +121,27 @@ func TestMachineProcessPacketErrors(t *testing.T) {
 		}
 		_, _, err = initM.ProcessPacket(nil, corrupted)
 		require.Error(t, err)
-		assert.False(t, initM.Failed(), "noise failure should be recoverable")
+		assert.False(t, initM.Failed())
 
-		// And the machine should still complete a real handshake afterward.
+		_, _, err = initM.ProcessPacket(nil, resp)
+		require.NoError(t, err)
+	})
+
+	t.Run("noise short message is recoverable", func(t *testing.T) {
+		initCS := newTestCertState(t, ca, caKey, "init", []netip.Prefix{netip.MustParsePrefix("10.0.0.1/24")})
+		initM := newTestMachine(t, initCS, v, true, 100)
+		msg1, err := initM.Initiate(nil)
+		require.NoError(t, err)
+
+		respM := newTestMachine(t, cs, v, false, 200)
+		resp, _, err := respM.ProcessPacket(nil, msg1)
+		require.NoError(t, err)
+
+		// noise rejects a message too short for the pattern before processing it.
+		_, _, err = initM.ProcessPacket(nil, resp[:header.Len+8])
+		require.ErrorIs(t, err, noise.ErrHandshakeMessageRejected)
+		assert.False(t, initM.Failed(), "short noise message should not kill machine")
+
 		_, result, err := initM.ProcessPacket(nil, resp)
 		require.NoError(t, err)
 		require.NotNil(t, result, "initiator should complete on the legitimate response")
@@ -466,22 +484,29 @@ func TestMachineThreeMessagePattern(t *testing.T) {
 	assert.Nil(t, result, "XX should not complete on msg1")
 	assert.NotEmpty(t, msg2, "responder should produce msg2")
 
-	// Initiator processes msg2: gets responder's cert, produces msg3, and
-	// completes (WriteMessage for msg3 derives keys)
+	// Initiator processes msg2: gets responder's cert, produces msg3, and waits for confirm msg4.
 	msg3, initResult, err := initM.ProcessPacket(nil, msg2)
 	require.NoError(t, err)
-	require.NotNil(t, initResult, "XX initiator should complete after reading msg2 and writing msg3")
+	require.Nil(t, initResult, "XX+confirm initiator must wait for msg4")
 	assert.NotEmpty(t, msg3, "initiator should produce msg3")
-	assert.Equal(t, "resp", initResult.RemoteCert.Certificate.Name())
+	assert.Equal(t, "resp", initM.PeerCert().Certificate.Name())
 
-	// Responder processes msg3: gets initiator's cert and completes
-	_, respResult, err := respM.ProcessPacket(nil, msg3)
+	// Responder processes msg3: gets initiator's cert, produces confirm msg4, and completes.
+	msg4, respResult, err := respM.ProcessPacket(nil, msg3)
 	require.NoError(t, err)
-	require.NotNil(t, respResult, "XX responder should complete on msg3")
+	require.NotEmpty(t, msg4, "responder should produce confirm msg4")
+	require.NotNil(t, respResult, "XX+confirm responder should complete on msg3")
 	assert.Equal(t, "init", respResult.RemoteCert.Certificate.Name())
 
-	assert.Equal(t, uint64(3), initResult.MessageIndex, "XX has 3 messages")
-	assert.Equal(t, uint64(3), respResult.MessageIndex, "XX has 3 messages")
+	// Initiator processes confirm msg4 and completes.
+	out, initResult, err := initM.ProcessPacket(nil, msg4)
+	require.NoError(t, err)
+	require.Nil(t, out)
+	require.NotNil(t, initResult, "XX+confirm initiator should complete on msg4")
+	assert.Equal(t, "resp", initResult.RemoteCert.Certificate.Name())
+
+	assert.Equal(t, uint64(4), initResult.MessageIndex, "XX+confirm has 4 messages")
+	assert.Equal(t, uint64(4), respResult.MessageIndex, "XX+confirm has 4 messages")
 
 	// Verify keys work
 	ct1, err := initResult.EKey.Encrypt(nil, nil, []byte("three messages"))
@@ -676,57 +701,5 @@ func TestMachineVersionNegotiation(t *testing.T) {
 
 		assert.Equal(t, cert.Version1, respResult.MyCert.Version(),
 			"responder should keep V1 when V2 not available")
-	})
-}
-
-func TestMachineNeedsConfirmation(t *testing.T) {
-	ca, _, caKey, _ := ct.NewTestCaCert(
-		cert.Version2, cert.Curve_CURVE25519, time.Time{}, time.Time{}, nil, nil, nil,
-	)
-	v := testVerifier(ct.NewTestCAPool(ca))
-	initCS := newTestCertState(t, ca, caKey, "initiator", []netip.Prefix{netip.MustParsePrefix("10.0.0.1/24")})
-	respCS := newTestCertState(t, ca, caKey, "responder", []netip.Prefix{netip.MustParsePrefix("10.0.0.2/24")})
-
-	t.Run("2-message IX needs no confirmation", func(t *testing.T) {
-		initM, respM, respResult, msg2, err := initiateHandshake(t, initCS, v, respCS, v)
-		require.NoError(t, err)
-		require.NotNil(t, respResult)
-		_, initResult, err := initM.ProcessPacket(nil, msg2)
-		require.NoError(t, err)
-		require.NotNil(t, initResult)
-		assert.True(t, initM.Complete())
-		assert.True(t, respM.Complete())
-		assert.False(t, initM.NeedsConfirmation())
-		assert.False(t, respM.NeedsConfirmation())
-	})
-
-	t.Run("3-message initiator needs confirmation once complete", func(t *testing.T) {
-		registerTestXXInfo(t)
-		initM, err := NewMachine(cert.Version2, initCS.getCredential, v, func() (uint32, error) { return 1, nil }, true, header.HandshakeXXPSK0)
-		require.NoError(t, err)
-		respM, err := NewMachine(cert.Version2, respCS.getCredential, v, func() (uint32, error) { return 2, nil }, false, header.HandshakeXXPSK0)
-		require.NoError(t, err)
-
-		assert.False(t, initM.NeedsConfirmation())
-		msg1, err := initM.Initiate(nil)
-		require.NoError(t, err)
-		assert.False(t, initM.NeedsConfirmation())
-
-		msg2, res, err := respM.ProcessPacket(nil, msg1)
-		require.NoError(t, err)
-		require.Nil(t, res)
-		assert.False(t, respM.NeedsConfirmation())
-
-		msg3, res, err := initM.ProcessPacket(nil, msg2)
-		require.NoError(t, err)
-		require.NotNil(t, res)
-		assert.True(t, initM.Complete())
-		assert.True(t, initM.NeedsConfirmation())
-
-		_, res, err = respM.ProcessPacket(nil, msg3)
-		require.NoError(t, err)
-		require.NotNil(t, res)
-		assert.True(t, respM.Complete())
-		assert.False(t, respM.NeedsConfirmation())
 	})
 }

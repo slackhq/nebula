@@ -9,7 +9,6 @@ import (
 	"log/slog"
 	"net/netip"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/rcrowley/go-metrics"
@@ -43,12 +42,13 @@ var (
 // Instances are immutable once stored on a HostInfo so concurrent readers observe
 // a consistent (req, resp) pair.
 //
+// For classical IX, this is always (msg1, msg2).
+// For KEM IX1+MLKEM, a completed tunnel holds (msg3, msg4).
 // Byte resp[1] carries the wire subtype so IX and KEM managers never match each
 // other's exchanges when both styles run in one process.
 type handshakeExchange struct {
-	req        []byte
-	resp       []byte
-	nextSymbol atomic.Uint32
+	req  []byte
+	resp []byte
 }
 
 func (e *handshakeExchange) subtype() header.MessageSubType {
@@ -67,7 +67,7 @@ var (
 		tryInterval:   DefaultHandshakeTryInterval,
 		retries:       DefaultHandshakeRetries,
 		triggerBuffer: DefaultHandshakeTriggerBuffer,
-		fragment:      fragmentConfig{repairDelay: DefaultHandshakeTryInterval / repairDelayDivisor},
+		repairDelay:   DefaultHandshakeTryInterval / repairDelayDivisor,
 	}
 )
 
@@ -75,7 +75,7 @@ type HandshakeConfig struct {
 	tryInterval   time.Duration
 	retries       int64
 	triggerBuffer int
-	fragment      fragmentConfig
+	repairDelay   time.Duration
 
 	messageMetrics *MessageMetrics
 }
@@ -86,7 +86,7 @@ type HandshakeConfig struct {
 // wire subtype and local index uniqueness is coordinated through pendingIndexes
 // (map[uint32]any, synchronized against mainHostMap.Indexes via mainHostMap's lock).
 // A pending handshake is held there under its local index by the manager that
-// owns it, an *ixOutbound or a *kemHandshake.
+// owns it, an *ixOutbound, a *kemInitiator or a *kemResponder.
 type HandshakeManager struct {
 	ix             *ixHandshakeManager
 	kem            *kemHandshakeManager
@@ -247,7 +247,7 @@ func NewHandshakeManager(l *slog.Logger, mainHostMap *HostMap, lightHouse *Light
 }
 
 func (hm *HandshakeManager) Run(ctx context.Context) {
-	defer hm.kem.stopFragmentTransport()
+	defer hm.kem.stop()
 	clockSource := time.NewTicker(hm.config.tryInterval)
 	defer clockSource.Stop()
 
@@ -257,10 +257,13 @@ func (hm *HandshakeManager) Run(ctx context.Context) {
 			return
 		case vpnIP := <-hm.trigger:
 			hm.ix.handleOutbound(ixRetry{vpnAddr: vpnIP}, true)
-			hm.kem.handleOutbound(outboundRetry{vpnAddr: vpnIP}, true)
+			hm.kem.trigger(vpnIP)
 		case now := <-clockSource.C:
 			hm.ix.nextOutboundTimerTick(now)
 			hm.kem.tick(now)
+		case <-hm.kem.repairs.timer.C:
+			// Repair fragments trail their data by less than a tick, so they have a timer of their own.
+			hm.kem.sendDueRepairs(time.Now())
 		}
 	}
 }
@@ -270,12 +273,19 @@ func (hm *HandshakeManager) NextOutboundHandshakeTimerTick(now time.Time) {
 	hm.kem.nextOutboundTimerTick(now)
 }
 
-func (hm *HandshakeManager) reloadFragment(c *config.C, r *config.Reload) {
-	hm.kem.reloadFragment(c, r)
-}
-
-func (hm *HandshakeManager) testReplyReceived(hostinfo *HostInfo) {
-	hm.kem.testReplyReceived(hostinfo)
+func (hm *HandshakeManager) reloadRepairDelay(c *config.C, r *config.Reload) {
+	if !c.HasChanged("handshakes.repair_delay") {
+		return
+	}
+	// handshakes.try_interval does not reload, so the default repair delay follows the one in effect.
+	d, err := repairDelayFrom(c, hm.config.tryInterval)
+	if err != nil {
+		hm.l.Error("Failed to reload handshakes.repair_delay, keeping the previous value", "error", err)
+		r.Failed()
+		return
+	}
+	old := time.Duration(hm.kem.repairDelay.Swap(int64(d)))
+	hm.l.Info("Handshake repair_delay changed", "repairDelay", d, "oldRepairDelay", old)
 }
 
 func (hm *HandshakeManager) HandleIncoming(via ViaSender, packet []byte, h *header.H) {
@@ -294,11 +304,11 @@ func (hm *HandshakeManager) HandleIncoming(via ViaSender, packet []byte, h *head
 		}
 		hm.ix.handleIncoming(via, packet, h)
 
-	case header.HandshakeIX1MLKEM, header.HandshakeIX1MLKEMFragmented:
+	case header.HandshakeIX1MLKEM:
 		if h.MessageCounter == 1 && !hm.acceptsMsg1(via, h) {
 			return
 		}
-		hm.kem.receivePacket(via, packet, h)
+		hm.kem.handleIncoming(via, packet, h)
 
 	default:
 		hm.l.Debug("dropping handshake with unsupported subtype", "from", via, "subtype", h.Subtype)
@@ -394,28 +404,19 @@ func (hm *HandshakeManager) CheckAndComplete(hostinfo *HostInfo, f *Interface) (
 	return hm.unlockedCheckAndComplete(hostinfo, f, nil)
 }
 
-// checkAndCompleteFor is CheckAndComplete allowing allowedPendingOwner to own
-// hostinfo.localIndexId in pendingIndexes.
-func (hm *HandshakeManager) checkAndCompleteFor(hostinfo *HostInfo, f *Interface, allowedPendingOwner any) (*HostInfo, error) {
-	hm.mainHostMap.Lock()
-	defer hm.mainHostMap.Unlock()
-
-	return hm.unlockedCheckAndComplete(hostinfo, f, allowedPendingOwner)
-}
-
 // unlockedCheckAndComplete performs the conflict checks and inserts hostinfo
 // into mainHostMap. Callers must hold hm.mainHostMap.Lock().
 // allowedPendingOwner, when non-nil, is the pending owner whose reservation of
-// hostinfo.localIndexId is being promoted and does not count as a collision.
+// hostinfo.localIndexId is being promoted (a kemResponder completing on
+// msg3) and does not count as a collision.
 func (hm *HandshakeManager) unlockedCheckAndComplete(hostinfo *HostInfo, f *Interface, allowedPendingOwner any) (*HostInfo, error) {
 	// Check if we already have a tunnel with this vpn ip
 	existingHostInfo, found := hm.mainHostMap.Hosts[hostinfo.vpnAddrs[0]]
 	if found && existingHostInfo != nil {
-		if ex := hostinfo.handshakeExchange.Load(); ex != nil && len(ex.req) > 0 {
-			st := ex.subtype()
-			// Is it just a delayed msg1? Check every hostinfo we hold for this address.
+		if ex := hostinfo.handshakeExchange.Load(); ex != nil && len(ex.req) > 0 && ex.subtype() == header.HandshakeIXPSK0 {
+			// Is it just a delayed IX msg1? Check every hostinfo we hold for this address.
 			for _, testHostInfo := range hm.mainHostMap.unlockedGetHostList(hostinfo.vpnAddrs[0]) {
-				if tex := testHostInfo.handshakeExchange.Load(); tex != nil && tex.subtype() == st && bytes.Equal(ex.req, tex.req) {
+				if tex := testHostInfo.handshakeExchange.Load(); tex != nil && tex.subtype() == header.HandshakeIXPSK0 && bytes.Equal(ex.req, tex.req) {
 					return testHostInfo, ErrAlreadySeen
 				}
 			}
@@ -463,10 +464,7 @@ func (hm *HandshakeManager) QueryVpnAddr(vpnIp netip.Addr) *HostInfo {
 	if hh := hm.ix.queryVpnIp(vpnIp); hh != nil {
 		return hh.hostinfo
 	}
-	if hh := hm.kem.queryVpnIp(vpnIp); hh != nil {
-		return hh.hostinfo
-	}
-	return nil
+	return hm.kem.pendingHostInfo(vpnIp)
 }
 
 func (hm *HandshakeManager) hasPendingVpnAddr(vpnIp netip.Addr) bool {
@@ -482,10 +480,7 @@ func (hm *HandshakeManager) QueryIndex(index uint32) *HostInfo {
 	if hh := hm.ix.queryIndex(index); hh != nil {
 		return hh.hostinfo
 	}
-	if hh := hm.kem.queryIndex(index); hh != nil {
-		return hh.hostinfo
-	}
-	return nil
+	return hm.kem.indexHostInfo(index)
 }
 
 func (hm *HandshakeManager) GetPreferredRanges() []netip.Prefix {
@@ -604,14 +599,6 @@ func (hm *HandshakeManager) certVerifier() handshake.CertVerifier {
 	}
 }
 
-// patternOf returns the base handshake pattern for a subtype, stripping any fragment flag.
-func patternOf(st header.MessageSubType) header.MessageSubType {
-	if p, ok := header.FragmentedPattern(st); ok {
-		return p
-	}
-	return st
-}
-
 // answersPattern reports whether this node's curve matches the incoming msg1's pattern.
 func (hm *HandshakeManager) answersPattern(via ViaSender, subtype header.MessageSubType) bool {
 	if hm.f == nil || hm.f.pki == nil {
@@ -629,14 +616,13 @@ func (hm *HandshakeManager) answersPattern(via ViaSender, subtype header.Message
 	if cred.Cert.Curve().Hybrid() {
 		mine = header.HandshakeIX1MLKEM
 	}
-	theirs := patternOf(subtype)
-	if mine == theirs {
+	if mine == subtype {
 		return true
 	}
 	if l, ok := logging.RateLimited(hm.l, hm.curveLimiter); ok {
 		l.Info("Dropping handshake from a peer on another curve",
 			"from", via,
-			"style", header.SubTypeName(header.Handshake, theirs),
+			"style", header.SubTypeName(header.Handshake, subtype),
 			"ours", header.SubTypeName(header.Handshake, mine),
 			"curve", cred.Cert.Curve().String(),
 		)
