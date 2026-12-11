@@ -191,7 +191,7 @@ build/linux-mips-%: GOENV += GOMIPS=$(word 3, $(subst -, ,$*))
 build/linux-mips-softfloat/%: LDFLAGS += -s -w
 
 # fips140
-FIPSVERSION = v1.0.0
+FIPSVERSION = v1.26.0
 $(foreach _rule, $(ALL_FIPS140), build/$(_rule)/%): GOENV += GOFIPS140=$(FIPSVERSION)
 $(foreach _rule, $(ALL_FIPS140), build/$(_rule)/%): BUILD_ARGS += -tags fips140enforce
 
