@@ -562,6 +562,24 @@ func (lh *LightHouse) QueryServer(vpnAddr netip.Addr) {
 	}
 }
 
+// RefreshFromHandshake updates the RemoteList with the vpn addresses learned from a completed handshake
+// and indexes it under every one of them that is not in the addrMap yet. Without this, a RemoteList created
+// with only some of the addresses of the certificate (StartHandshake toward one of them, or QueryCache on the
+// responder side) can only be found through those, until a HostUpdateNotification arrives. A lighthouse
+// never sends one (StartUpdateWorker returns early), so another lighthouse would never answer queries for
+// its other addresses. Addresses that already point to a RemoteList are left alone.
+func (lh *LightHouse) RefreshFromHandshake(rl *RemoteList, vpnAddrs []netip.Addr) {
+	rl.RefreshFromHandshake(vpnAddrs)
+
+	lh.Lock()
+	defer lh.Unlock()
+	for _, addr := range vpnAddrs {
+		if _, ok := lh.addrMap[addr]; !ok {
+			lh.addrMap[addr] = rl
+		}
+	}
+}
+
 func (lh *LightHouse) QueryCache(vpnAddrs []netip.Addr) *RemoteList {
 	lh.RLock()
 	if v, ok := lh.addrMap[vpnAddrs[0]]; ok {
@@ -724,11 +742,14 @@ func (lh *LightHouse) addCalculatedRemotes(vpnAddr netip.Addr) bool {
 // unlockedGetRemoteList assumes you have the lh lock
 func (lh *LightHouse) unlockedGetRemoteList(allAddrs []netip.Addr) *RemoteList {
 	// before we go and make a new remotelist, we need to make sure we don't have one for any of this set of vpnaddrs yet
-	for i, addr := range allAddrs {
+	for _, addr := range allAddrs {
 		am, ok := lh.addrMap[addr]
 		if ok {
-			if i != 0 {
-				lh.addrMap[allAddrs[0]] = am
+			// Index the existing list under every address of the set, not only the first one.
+			// An entry created with a subset of the addresses (for example by a handshake
+			// toward one of them) would otherwise never be found by the others.
+			for _, a := range allAddrs {
+				lh.addrMap[a] = am
 			}
 			return am
 		}
