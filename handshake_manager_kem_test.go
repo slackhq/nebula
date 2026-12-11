@@ -277,18 +277,18 @@ func TestResponderVictimPeerCapBeforeGlobalCap(t *testing.T) {
 
 	// peerA's own entries are all young: rejected even though oldestOther is past grace.
 	evict, err := tbl.victim(peerA, now)
+	require.ErrorIs(t, err, errPeerRespondersFull)
 	assert.Nil(t, evict)
-	assert.ErrorIs(t, err, errPeerRespondersFull)
 
 	// A third peer under its own cap can evict oldestOther under the global cap.
 	evict, err = tbl.victim(peerC, now)
-	assert.NoError(t, err)
+	require.NoError(t, err)
 	assert.Same(t, oldestOther, evict)
 
 	// Once peerA's oldest entry passes grace, peerA evicts its own oldest entry, not oldestOther.
 	oldestA.created = now.Add(-kemResponderGrace)
 	evict, err = tbl.victim(peerA, now)
-	assert.NoError(t, err)
+	require.NoError(t, err)
 	assert.Same(t, oldestA, evict)
 }
 
