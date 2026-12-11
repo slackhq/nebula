@@ -1,8 +1,6 @@
 package handshake
 
 import (
-	"fmt"
-
 	"github.com/flynn/noise"
 	"github.com/slackhq/nebula/cert"
 )
@@ -16,19 +14,19 @@ type Credential struct {
 	privateKey  []byte            // static private key
 	publicKey   []byte            // static public key
 	cipherSuite noise.CipherSuite // pre-built cipher suite (DH + cipher + hash)
-	// kemSuite, only on a hybrid curve, is the ML-KEM cipher suite bound to the static key, prepared once rather
-	// than in every handshake.
+	// kemSuite, only on a curve whose handshakes run a KEM pattern, is the ML-KEM cipher suite bound to the static
+	// key, prepared once rather than in every handshake.
 	kemSuite noise.CipherSuite
 }
 
 // NewCredential creates a Credential with all material needed for handshake
 // participation. The cipherSuite should be pre-built by the caller with the
-// appropriate DH function, cipher, and hash; on a hybrid curve its cipher and
-// hash also go into the ML-KEM suite.
+// appropriate DH function, cipher, and hash, as CurveCipherSuite does; on a
+// curve with a KEM its cipher and hash also go into the ML-KEM suite.
 //
-// On a hybrid curve privateKey is the host key, holding both the DH private
-// key and the KEM seed, matching Cert.PublicKey(); one that does not fit the
-// curve is an error, as is a hybrid curve with no KEM.
+// On a curve with a KEM privateKey is the host key, the KEM seed followed on a
+// hybrid curve by the DH private key, matching Cert.PublicKey(); one that does
+// not fit the curve is an error.
 func NewCredential(
 	c cert.Certificate,
 	hsBytes []byte,
@@ -42,12 +40,8 @@ func NewCredential(
 		publicKey:   c.PublicKey(),
 		cipherSuite: cipherSuite,
 	}
-	if curve := c.Curve(); curve.Hybrid() {
-		s := curveSuites[curve]
-		if s.kem.Name() == "" {
-			return nil, fmt.Errorf("no KEM for curve %s", curve)
-		}
-		// The host key is laid out as noise wants it, the KEM seed followed by the DH private key.
+	if s := curveSuites[c.Curve()]; s.withKEM() {
+		// The host key is laid out as noise wants it, the KEM seed followed on a hybrid curve by the DH private key.
 		sk, err := s.kem.PrepareStaticKey(privateKey)
 		if err != nil {
 			return nil, err
@@ -72,6 +66,11 @@ func (hc *Credential) buildHandshakeState(initiator bool, info subtypeInfo) (*no
 		Initiator:     initiator,
 		StaticKeypair: noise.DHKey{Private: hc.privateKey, Public: hc.publicKey},
 	})
+}
+
+// WithKEM reports whether the credential's handshakes run a KEM pattern.
+func (hc *Credential) WithKEM() bool {
+	return hc.kemSuite != nil
 }
 
 // GetCredentialFunc returns the handshake credential for the given version,

@@ -21,7 +21,13 @@ Curve ::= ENUMERATED {
     -- CAs: id-MLDSA87-ECDSA-P384-SHA512 of RFC 10073, with an empty ctx,
     -- publicKey is the ML-DSA-87 key (2592) || uncompressed P-384 point (97), and signature is
     -- the ML-DSA-87 signature (4627) || DER ECDSA signature, which must be low-s.
-    p384-mlkem1024-mldsa87 (7)
+    p384-mlkem1024-mldsa87 (7),
+    -- A post-quantum curve with no classical part.
+    -- Hosts: publicKey is the ML-KEM-1024 encapsulation key (1568).
+    -- CAs: publicKey is the ML-DSA-87 key (2592), and signature is the ML-DSA-87
+    -- signature (4627), with an empty ctx.
+    -- The fingerprint, and so the issuer, is SHA-512 as on the hybrid curves.
+    mlkem1024-mldsa87 (8)
 }
 
 -- The maximum size of a certificate must not exceed 65536 bytes

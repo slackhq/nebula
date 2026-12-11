@@ -98,9 +98,9 @@ func NewMachine(
 	if cred == nil {
 		return nil, fmt.Errorf("%w: %v", ErrNoCredential, version)
 	}
-	// Certificates on a hybrid curve go with KEM patterns and nothing else.
-	if curve := cred.Cert.Curve(); info.withKEM != curve.Hybrid() {
-		return nil, fmt.Errorf("%w: %s", ErrCurveMismatch, curve)
+	// Certificates on a curve with a KEM go with KEM patterns and nothing else.
+	if info.withKEM != cred.WithKEM() {
+		return nil, fmt.Errorf("%w: %s", ErrCurveMismatch, cred.Cert.Curve())
 	}
 
 	hs, err := cred.buildHandshakeState(initiator, info)

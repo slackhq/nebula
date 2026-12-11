@@ -424,7 +424,7 @@ AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
 	require.EqualError(t, err, "input did not contain a valid PEM encoded block")
 }
 
-// TestPQBannerValues pins the banners of the hybrid curves, which name existing key files.
+// TestPQBannerValues pins the banners of the post-quantum curves, which name existing key files.
 func TestPQBannerValues(t *testing.T) {
 	assert.Equal(t, "NEBULA X25519MLKEM768 PUBLIC KEY", X25519MLKEM768PublicKeyBanner)
 	assert.Equal(t, "NEBULA X25519MLKEM768 PRIVATE KEY", X25519MLKEM768PrivateKeyBanner)
@@ -437,4 +437,10 @@ func TestPQBannerValues(t *testing.T) {
 	assert.Equal(t, "NEBULA MLDSA87 ECDSA P384 PUBLIC KEY", MLDSA87ECDSAP384PublicKeyBanner)
 	assert.Equal(t, "NEBULA MLDSA87 ECDSA P384 PRIVATE KEY", MLDSA87ECDSAP384PrivateKeyBanner)
 	assert.Equal(t, "NEBULA MLDSA87 ECDSA P384 ENCRYPTED PRIVATE KEY", EncryptedMLDSA87ECDSAP384PrivateKeyBanner)
+
+	assert.Equal(t, "NEBULA MLKEM1024 PUBLIC KEY", MLKEM1024PublicKeyBanner)
+	assert.Equal(t, "NEBULA MLKEM1024 PRIVATE KEY", MLKEM1024PrivateKeyBanner)
+	assert.Equal(t, "NEBULA MLDSA87 PUBLIC KEY", MLDSA87PublicKeyBanner)
+	assert.Equal(t, "NEBULA MLDSA87 PRIVATE KEY", MLDSA87PrivateKeyBanner)
+	assert.Equal(t, "NEBULA MLDSA87 ENCRYPTED PRIVATE KEY", EncryptedMLDSA87PrivateKeyBanner)
 }

@@ -15,7 +15,8 @@ import (
 // A hybrid curve pairs classical algorithms with post-quantum ones: a host key agrees on keys with a DH function and a
 // KEM side by side, and a CA key signs with an RFC 10073 composite of a classical signature and ML-DSA. Hybrid curves
 // are for version 2 certificates only, whose public keys and signatures are opaque, so a new curve needs no new
-// certificate format.
+// certificate format. Nor does a curve that is post-quantum alone, with KEM host keys and ML-DSA CA keys and no
+// classical part, which is not a hybrid.
 type curveInfo struct {
 	// flags are the names nebula-cert -curve accepts for the curve, the first being the one its help shows.
 	flags []string
