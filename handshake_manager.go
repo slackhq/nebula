@@ -98,17 +98,19 @@ type HandshakeManager struct {
 	kem            *kemHandshakeManager
 	pendingIndexes sync.Map
 
-	mainHostMap               *HostMap
-	lightHouse                *LightHouse
-	outside                   udp.Conn
-	config                    HandshakeConfig
-	messageMetrics            *MessageMetrics
-	metricInitiated           metrics.Counter
-	metricTimedOut            metrics.Counter
-	metricRejectedBlocklisted metrics.Counter
-	ecmpGateways              *ecmpGateways
-	f                         *Interface
-	l                         *slog.Logger
+	mainHostMap                      *HostMap
+	lightHouse                       *LightHouse
+	outside                          udp.Conn
+	config                           HandshakeConfig
+	messageMetrics                   *MessageMetrics
+	metricInitiated                  metrics.Counter
+	metricTimedOut                   metrics.Counter
+	metricRejectedBlocklisted        metrics.Counter
+	metricRejectedRespondersFull     metrics.Counter
+	metricRejectedPeerRespondersFull metrics.Counter
+	ecmpGateways                     *ecmpGateways
+	f                                *Interface
+	l                                *slog.Logger
 
 	// can be used to trigger outbound handshake for the given vpnIp
 	trigger chan netip.Addr
@@ -234,17 +236,19 @@ func (g *ecmpGateways) markUp(addrs ...netip.Addr) {
 
 func NewHandshakeManager(l *slog.Logger, mainHostMap *HostMap, lightHouse *LightHouse, outside udp.Conn, config HandshakeConfig) *HandshakeManager {
 	hm := &HandshakeManager{
-		mainHostMap:               mainHostMap,
-		lightHouse:                lightHouse,
-		outside:                   outside,
-		config:                    config,
-		trigger:                   make(chan netip.Addr, config.triggerBuffer),
-		messageMetrics:            config.messageMetrics,
-		metricInitiated:           metrics.GetOrRegisterCounter("handshake_manager.initiated", nil),
-		metricTimedOut:            metrics.GetOrRegisterCounter("handshake_manager.timed_out", nil),
-		metricRejectedBlocklisted: metrics.GetOrRegisterCounter("handshake_manager.rejected.blocklisted", nil),
-		ecmpGateways:              newECMPGateways(),
-		l:                         l,
+		mainHostMap:                      mainHostMap,
+		lightHouse:                       lightHouse,
+		outside:                          outside,
+		config:                           config,
+		trigger:                          make(chan netip.Addr, config.triggerBuffer),
+		messageMetrics:                   config.messageMetrics,
+		metricInitiated:                  metrics.GetOrRegisterCounter("handshake_manager.initiated", nil),
+		metricTimedOut:                   metrics.GetOrRegisterCounter("handshake_manager.timed_out", nil),
+		metricRejectedBlocklisted:        metrics.GetOrRegisterCounter("handshake_manager.rejected.blocklisted", nil),
+		metricRejectedRespondersFull:     metrics.GetOrRegisterCounter("handshake_manager.rejected.responders_full", nil),
+		metricRejectedPeerRespondersFull: metrics.GetOrRegisterCounter("handshake_manager.rejected.peer_responders_full", nil),
+		ecmpGateways:                     newECMPGateways(),
+		l:                                l,
 	}
 	hm.curveLimiter, _ = ratelimit.New(1, time.Second)
 	hm.ix = newIXHandshakeManager(hm)

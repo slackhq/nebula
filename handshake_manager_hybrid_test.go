@@ -1346,12 +1346,16 @@ func TestHybridResponderTableIsBounded(t *testing.T) {
 	}
 	assert.True(t, hm.kem.underLoad())
 
+	beforeGlobal := hm.metricRejectedRespondersFull.Count()
+	beforePeer := hm.metricRejectedPeerRespondersFull.Count()
 	msg1, _ := hybridMsg1(t, ca, initiator)
 	hm.kem.handleMsg1(via, msg1, in)
 	assert.Empty(t, conn.take(), "no room, and nobody old enough to make any")
 	assert.Equal(t, DefaultHandshakeMaxPendingResponders, pendingResponders(hm))
 	assert.Equal(t, DefaultHandshakeMaxPendingResponders, pendingIndexes(hm), "the index taken for it is given back")
 	assert.Equal(t, kemResponderPending, waiting[0].state.Load())
+	assert.Equal(t, int64(1), hm.metricRejectedRespondersFull.Count()-beforeGlobal)
+	assert.Zero(t, hm.metricRejectedPeerRespondersFull.Count()-beforePeer)
 
 	waiting[0].created = now.Add(-2 * kemResponderGrace)
 	hm.kem.handleMsg1(via, msg1, in)
@@ -1360,6 +1364,8 @@ func TestHybridResponderTableIsBounded(t *testing.T) {
 	assert.Equal(t, DefaultHandshakeMaxPendingResponders, pendingIndexes(hm))
 	assert.Equal(t, kemResponderGone, waiting[0].state.Load())
 	assert.Nil(t, hm.kem.pending(waiting[0].localIndex), "and gives up its index")
+	assert.Equal(t, int64(1), hm.metricRejectedRespondersFull.Count()-beforeGlobal)
+	assert.Zero(t, hm.metricRejectedPeerRespondersFull.Count()-beforePeer)
 	hm.kem.mu.RLock()
 	assert.Same(t, waiting[1], hm.kem.responders.oldest)
 	assert.Equal(t, uint32(777), hm.kem.responders.newest.remoteIndex)
@@ -1419,6 +1425,8 @@ func TestHybridResponderPerPeerCap(t *testing.T) {
 	checkKEMInvariants(t, hm)
 
 	// Another distinct msg1 from peerA (from yet another /64) is turned away while all of peerA's are young.
+	beforePeer := hm.metricRejectedPeerRespondersFull.Count()
+	beforeGlobal := hm.metricRejectedRespondersFull.Count()
 	extraIdx := uint32(2000)
 	extraMsg1, _ := hybridMsg1WithIndex(t, ca, peerA, extraIdx)
 	hm.kem.handleMsg1(ipv6From(50), extraMsg1, inboundInfo{validated: true, fragID: extraIdx})
@@ -1426,6 +1434,8 @@ func TestHybridResponderPerPeerCap(t *testing.T) {
 	assert.Equal(t, 1+DefaultHandshakeMaxRespondersPerPeer, pendingResponders(hm))
 	assert.Equal(t, 1+DefaultHandshakeMaxRespondersPerPeer, pendingIndexes(hm), "rejected msg1 returns its reserved index")
 	assert.Equal(t, kemResponderPending, peerBFirst.state.Load(), "peerB's older responder is untouched")
+	assert.Equal(t, int64(1), hm.metricRejectedPeerRespondersFull.Count()-beforePeer)
+	assert.Zero(t, hm.metricRejectedRespondersFull.Count()-beforeGlobal)
 	checkKEMInvariants(t, hm)
 
 	// A repeat of an already-answered msg1 from peerA still gets msg2 resent while at cap.
@@ -1449,6 +1459,8 @@ func TestHybridResponderPerPeerCap(t *testing.T) {
 	assert.Equal(t, kemResponderGone, peerAFirst.state.Load())
 	assert.Nil(t, hm.kem.pending(peerAFirst.localIndex), "evicted responder frees its index")
 	assert.Equal(t, kemResponderPending, peerBFirst.state.Load(), "peerB's older responder is still untouched")
+	assert.Equal(t, int64(1), hm.metricRejectedPeerRespondersFull.Count()-beforePeer)
+	assert.Zero(t, hm.metricRejectedRespondersFull.Count()-beforeGlobal)
 	checkKEMInvariants(t, hm)
 
 	// Expiring all responders cleans perPeer back to empty.
