@@ -48,7 +48,7 @@ was working.
 Each handshake pattern has a fragmented subtype of its own, its value with 0x80 added:
 `header.HandshakeIXPSK0Fragmented` (0x80, shown as `ix_psk0_fragmented`) for classical IX,
 `header.HandshakeXXPSK0Fragmented` (0x81) reserved alongside XX, and
-`header.HandshakeIXHybridFragmented` (0x83, `ix_hybrid_fragmented`) for hybrid IX. Every packet of
+`header.HandshakeIX1MLKEMFragmented` (0x83, `ix1_mlkem_fragmented`) for hybrid IX1. Every packet of
 a fragmented message is:
 
 ```

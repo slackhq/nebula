@@ -2,11 +2,12 @@ package handshake
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"slices"
 	"time"
 
-	"github.com/DefinedNet/noise"
+	"github.com/flynn/noise"
 	"github.com/slackhq/nebula/cert"
 	"github.com/slackhq/nebula/header"
 )
@@ -63,7 +64,6 @@ type Machine struct {
 	msgs           []msgFlags
 	myVersion      cert.Version
 	subtype        header.MessageSubType
-	withKEM        bool
 	indexAllocated bool
 	remoteCertSet  bool
 	payloadSet     bool
@@ -105,7 +105,6 @@ func NewMachine(
 		hs:         hs,
 		subtype:    subtype,
 		msgs:       info.msgs,
-		withKEM:    info.withKEM,
 		getCred:    getCred,
 		allocIndex: allocIndex,
 		verifier:   verifier,
@@ -129,7 +128,7 @@ func (m *Machine) Complete() bool {
 
 // NeedsConfirmation reports whether this Machine is an initiator that completed
 // the handshake by writing the final message (an odd-length pattern such as
-// ix_hybrid), so the peer has not yet acknowledged it.
+// ix1_mlkem), so the peer has not yet acknowledged it.
 func (m *Machine) NeedsConfirmation() bool {
 	return m.Complete() && m.result.Initiator && len(m.msgs)%2 == 1
 }
@@ -264,9 +263,12 @@ func (m *Machine) ProcessPacket(out, packet []byte) ([]byte, *Result, error) {
 	msg, cs1, cs2, err := m.hs.ReadMessage(nil, packet[header.Len:])
 	eKey, dKey := m.cipherStates(cs1, cs2)
 	if err != nil {
-		// Noise ReadMessage failed. The noise library checkpoints and rolls back
-		// on failure, so the Machine is still alive. The caller can retry with
-		// a different packet.
+		// noise leaves its state untouched when it rejects a message before
+		// mutating handshake state, so the caller can retry with a different
+		// packet. Any other failure leaves the noise state unusable.
+		if !errors.Is(err, noise.ErrHandshakeMessageRejected) {
+			m.failed = true
+		}
 		return nil, nil, fmt.Errorf("noise ReadMessage: %w", err)
 	}
 
@@ -385,33 +387,15 @@ func (m *Machine) processPayload(msg []byte, flags msgFlags) error {
 	return nil
 }
 
-// hybridPeerStatic lays out the composite static key noise hands back, the
-// DH key of dhLen bytes followed by the KEM key, as a certificate on curve
-// does. A key that does not fit the curve is left as it is, for Recombine to
-// refuse.
-func hybridPeerStatic(curve cert.Curve, dhLen int, ps []byte) []byte {
-	if len(ps) < dhLen {
-		return ps
-	}
-	pk, err := cert.JoinHybridPublicKey(curve, ps[:dhLen], ps[dhLen:])
-	if err != nil {
-		return ps
-	}
-	return pk
-}
-
 func (m *Machine) validateCert(payload Payload) error {
 	cred := m.getCred(m.myVersion)
 	if cred == nil {
 		m.failed = true
 		return fmt.Errorf("%w: %v", ErrNoCredential, m.myVersion)
 	}
-	// PeerStatic builds a fresh composite key, DH || KEM, on every call for
-	// hybrid patterns, which a hybrid curve's certificate may lay out otherwise.
+	// On ML-KEM patterns PeerStatic is the composite key, KEM || DH, laid out
+	// as a hybrid curve's certificate lays it out.
 	peerStatic := m.hs.PeerStatic()
-	if m.withKEM {
-		peerStatic = hybridPeerStatic(cred.Cert.Curve(), cred.cipherSuite.DHLen(), peerStatic)
-	}
 	rc, err := cert.Recombine(
 		cert.Version(payload.CertVersion),
 		payload.Cert,

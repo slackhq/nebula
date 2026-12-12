@@ -64,7 +64,7 @@ func hybridMsg1(t *testing.T, ca cert.Certificate, initiator *CertState) ([]byte
 		func(c cert.Certificate) (*cert.CachedCertificate, error) {
 			return pool.VerifyCertificate(time.Now(), c)
 		},
-		func() (uint32, error) { return 777, nil }, true, header.HandshakeIXHybrid)
+		func() (uint32, error) { return 777, nil }, true, header.HandshakeIX1MLKEM)
 	require.NoError(t, err)
 	msg1, err := m.Initiate(nil)
 	require.NoError(t, err)
@@ -79,7 +79,7 @@ func responderFragIDs(t *testing.T, pkts [][]byte) (map[uint32]int, int) {
 	for _, p := range pkts {
 		var h header.H
 		require.NoError(t, h.Parse(p))
-		if h.Subtype != header.HandshakeIXHybridFragmented || h.MessageCounter != 2 {
+		if h.Subtype != header.HandshakeIX1MLKEMFragmented || h.MessageCounter != 2 {
 			continue
 		}
 		fh, _, err := fragment.Parse(p[header.Len:])
@@ -299,16 +299,16 @@ func TestHybridAnswersPattern(t *testing.T) {
 	via := ViaSender{UdpAddr: netip.MustParseAddrPort("192.0.2.1:4242")}
 
 	hybrid, _ := newHybridTestManager(t, ca, responder)
-	assert.True(t, hybrid.answersPattern(via, header.HandshakeIXHybrid))
-	assert.True(t, hybrid.answersPattern(via, header.HandshakeIXHybridFragmented))
+	assert.True(t, hybrid.answersPattern(via, header.HandshakeIX1MLKEM))
+	assert.True(t, hybrid.answersPattern(via, header.HandshakeIX1MLKEMFragmented))
 	assert.False(t, hybrid.answersPattern(via, header.HandshakeIXPSK0))
 	assert.False(t, hybrid.answersPattern(via, header.HandshakeIXPSK0Fragmented))
 
 	classical, _ := newFragTestManager(t)
 	assert.True(t, classical.answersPattern(via, header.HandshakeIXPSK0))
 	assert.True(t, classical.answersPattern(via, header.HandshakeIXPSK0Fragmented))
-	assert.False(t, classical.answersPattern(via, header.HandshakeIXHybrid))
-	assert.False(t, classical.answersPattern(via, header.HandshakeIXHybridFragmented))
+	assert.False(t, classical.answersPattern(via, header.HandshakeIX1MLKEM))
+	assert.False(t, classical.answersPattern(via, header.HandshakeIX1MLKEMFragmented))
 
 	// A classical node drops a hybrid msg1 fragment before it reaches the table, a hybrid node a classical one.
 	p, h := hybridMsg1Fragment(t, 7)
@@ -328,7 +328,7 @@ func TestHybridAnswersPattern(t *testing.T) {
 	assert.Equal(t, 1, hybrid.fragTable.Len(), "never drops hybrid fragments too")
 
 	// A hybrid msg1 that is one packet is read as one; this one is not a message and starts nothing.
-	single := header.Encode(make([]byte, header.Len, header.Len+100), header.Version, header.Handshake, header.HandshakeIXHybrid, 0, 1)
+	single := header.Encode(make([]byte, header.Len, header.Len+100), header.Version, header.Handshake, header.HandshakeIX1MLKEM, 0, 1)
 	single = append(single, make([]byte, 100)...)
 	var sh header.H
 	require.NoError(t, sh.Parse(single))
@@ -340,7 +340,7 @@ func TestHybridAnswersPattern(t *testing.T) {
 // hybridMsg1Fragment builds the first fragment of a hybrid msg1.
 func hybridMsg1Fragment(t *testing.T, fragID uint32) ([]byte, *header.H) {
 	t.Helper()
-	pkt := header.Encode(make([]byte, header.Len, header.Len+2000), header.Version, header.Handshake, header.HandshakeIXHybrid, 0, 1)
+	pkt := header.Encode(make([]byte, header.Len, header.Len+2000), header.Version, header.Handshake, header.HandshakeIX1MLKEM, 0, 1)
 	s, err := fragment.NewSender(append(pkt, make([]byte, 2000)...), fragID)
 	require.NoError(t, err)
 	pkts, _, err := s.Attempt(0)
@@ -350,7 +350,7 @@ func hybridMsg1Fragment(t *testing.T, fragID uint32) ([]byte, *header.H) {
 	return pkts[0], &h
 }
 
-// A hybrid node initiates ix_hybrid. Its msg1 is too big for one packet, so it travels as fragments unless
+// A hybrid node initiates ix1_mlkem. Its msg1 is too big for one packet, so it travels as fragments unless
 // handshakes.fragment is never, as any message that size does.
 func TestHybridInitiates(t *testing.T) {
 	ca, responder, _ := newHybridPeers(t)
@@ -358,7 +358,7 @@ func TestHybridInitiates(t *testing.T) {
 	newAttempt := func() *HandshakeHostInfo {
 		hh := &HandshakeHostInfo{hostinfo: &HostInfo{vpnAddrs: []netip.Addr{netip.MustParseAddr("10.0.0.2")}, HandshakePacket: map[uint8][]byte{}}}
 		require.True(t, hm.buildInitialPacket(hh))
-		assert.Equal(t, header.HandshakeIXHybrid, hh.machine.Subtype())
+		assert.Equal(t, header.HandshakeIX1MLKEM, hh.machine.Subtype())
 		return hh
 	}
 
@@ -369,7 +369,7 @@ func TestHybridInitiates(t *testing.T) {
 	for _, p := range append(now, later...) {
 		var h header.H
 		require.NoError(t, h.Parse(p))
-		assert.Equal(t, header.HandshakeIXHybridFragmented, h.Subtype)
+		assert.Equal(t, header.HandshakeIX1MLKEMFragmented, h.Subtype)
 		assert.LessOrEqual(t, len(p), fragment.MaxPacketLen)
 	}
 
@@ -382,7 +382,7 @@ func TestHybridInitiates(t *testing.T) {
 	assert.Empty(t, later)
 	var h header.H
 	require.NoError(t, h.Parse(now[0]))
-	assert.Equal(t, header.HandshakeIXHybrid, h.Subtype)
+	assert.Equal(t, header.HandshakeIX1MLKEM, h.Subtype)
 	assert.Greater(t, len(now[0]), fragment.MaxPacketLen)
 }
 
