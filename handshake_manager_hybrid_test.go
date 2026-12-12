@@ -1354,7 +1354,7 @@ func TestHybridResponderTableIsBounded(t *testing.T) {
 	hm.kem.handleMsg1(via, msg1, in)
 	assert.Empty(t, conn.take(), "no room, and nobody old enough to make any")
 	assert.Equal(t, DefaultHandshakeMaxPendingResponders, pendingResponders(hm))
-	assert.Equal(t, DefaultHandshakeMaxPendingResponders, pendingIndexes(hm), "the index taken for it is given back")
+	assert.Equal(t, DefaultHandshakeMaxPendingResponders, pendingIndexes(hm), "no index is kept for it")
 	assert.Equal(t, kemResponderPending, waiting[0].state.Load())
 	assert.Equal(t, int64(1), hm.metricRejectedRespondersFull.Count()-beforeGlobal)
 	assert.Zero(t, hm.metricRejectedPeerRespondersFull.Count()-beforePeer)
@@ -1376,6 +1376,111 @@ func TestHybridResponderTableIsBounded(t *testing.T) {
 	assert.Same(t, waiting[1], hm.kem.responders.oldest)
 	assert.Equal(t, uint32(777), hm.kem.responders.newest.remoteIndex)
 	hm.kem.mu.RUnlock()
+	checkKEMInvariants(t, hm)
+}
+
+// When the global pending-responder table is full of entries younger than kemResponderGrace, handleMsg1 rejects
+// new msg1 packets before ProcessPacket (avoiding handshake crypto and index reservation), while still resending
+// msg2 for repeats of already-answered msg1s. Once the oldest entry passes kemResponderGrace, msg1 proceeds.
+func TestHybridResponderGlobalCapPreCheck(t *testing.T) {
+	ca, _, caKey, _ := cert_test.NewTestCaCert(cert.Version2, cert.Curve_Ed25519_MLKEM768_MLDSA65, time.Time{}, time.Time{}, nil, nil, nil)
+	mkPeer := func(name, network string) *CertState {
+		c, _, keyPEM, _ := cert_test.NewTestCert(cert.Version2, cert.Curve_Ed25519_MLKEM768_MLDSA65, ca, caKey, name, time.Time{}, time.Time{}, []netip.Prefix{netip.MustParsePrefix(network)}, nil, nil)
+		key, _, curve, err := cert.UnmarshalPrivateKeyFromPEM(keyPEM)
+		require.NoError(t, err)
+		cs, err := newCertState(cert.Version2, nil, c, false, curve, key, "aes")
+		require.NoError(t, err)
+		return cs
+	}
+
+	responder := mkPeer("responder", "10.0.0.1/24")
+	initiator := mkPeer("initiator", "10.0.0.2/24")
+	blockedInitiator := mkPeer("blocked", "10.0.0.3/24")
+
+	hm, conn := newHybridTestManager(t, ca, responder)
+	blockedFP, err := blockedInitiator.v2Cert.Fingerprint()
+	require.NoError(t, err)
+	hm.f.pki.caPool.Load().BlocklistFingerprint(blockedFP)
+
+	via := ViaSender{UdpAddr: netip.MustParseAddrPort("192.0.2.2:4242")}
+
+	// Pre-build all msg1 packets before filling the table so young entries stay well within kemResponderGrace.
+	answeredMsg1, _ := hybridMsg1WithIndex(t, ca, initiator, 700)
+	blockedMsg1, _ := hybridMsg1WithIndex(t, ca, blockedInitiator, 701)
+	freshMsg1, _ := hybridMsg1WithIndex(t, ca, initiator, 703)
+	malformedMsg1 := header.Encode(make([]byte, header.Len+32), header.Version, header.Handshake, header.HandshakeIX1MLKEM, 0, 1)
+
+	// Admit one real responder, then fill the remaining global slots with young entries.
+	hm.kem.handleMsg1(via, answeredMsg1, inboundInfo{validated: true, fragID: 700})
+	require.NotEmpty(t, conn.take())
+	answered := onlyResponder(hm)
+	require.NotNil(t, answered)
+
+	now := time.Now()
+	for i := 1; i < DefaultHandshakeMaxPendingResponders; i++ {
+		addTestResponder(hm, &kemResponder{
+			localIndex:  uint32(100000 + i),
+			remoteIndex: uint32(200000 + i),
+			created:     now,
+		})
+	}
+	require.Equal(t, DefaultHandshakeMaxPendingResponders, pendingResponders(hm))
+	require.True(t, hm.kem.respondersFull(now))
+
+	beforeGlobal := hm.metricRejectedRespondersFull.Count()
+	beforeBlocklisted := hm.metricRejectedBlocklisted.Count()
+	beforeEvicted := hm.metricRespondersEvicted.Count()
+
+	// Repeat of an already-answered msg1 still gets msg2 resent even while the table is full of young entries.
+	hm.kem.handleMsg1(via, answeredMsg1, inboundInfo{validated: true, fragID: 700})
+	assert.NotEmpty(t, conn.take(), "repeat of already-answered msg1 must still draw msg2 while full")
+	assert.Zero(t, hm.metricRejectedRespondersFull.Count()-beforeGlobal)
+	assert.Equal(t, DefaultHandshakeMaxPendingResponders, pendingResponders(hm))
+	assert.Equal(t, DefaultHandshakeMaxPendingResponders, pendingIndexes(hm))
+
+	// A msg1 with a blocklisted cert is rejected before ProcessPacket: responders_full increments, blocklisted does not.
+	hm.kem.handleMsg1(via, blockedMsg1, inboundInfo{validated: true, fragID: 701})
+	assert.Empty(t, conn.take())
+	assert.Equal(t, int64(1), hm.metricRejectedRespondersFull.Count()-beforeGlobal)
+	assert.Zero(t, hm.metricRejectedBlocklisted.Count()-beforeBlocklisted)
+	assert.Equal(t, DefaultHandshakeMaxPendingResponders, pendingResponders(hm))
+	assert.Equal(t, DefaultHandshakeMaxPendingResponders, pendingIndexes(hm))
+
+	// A malformed msg1 payload is likewise rejected by the pre-check before ProcessPacket.
+	hm.kem.handleMsg1(via, malformedMsg1, inboundInfo{validated: true, fragID: 702})
+	assert.Empty(t, conn.take())
+	assert.Equal(t, int64(2), hm.metricRejectedRespondersFull.Count()-beforeGlobal)
+	assert.Zero(t, hm.metricRejectedBlocklisted.Count()-beforeBlocklisted)
+
+	// A valid msg1 is rejected before reading cert state, running crypto, or reserving an index.
+	// Clearing the responder's cert state proves handleMsg1 returned before getCertState / NewMachine / reserveIndex.
+	hm.f.pki.cs.Store(&CertState{})
+	hm.kem.handleMsg1(via, freshMsg1, inboundInfo{validated: true, fragID: 703})
+	hm.f.pki.cs.Store(responder)
+	assert.Empty(t, conn.take())
+	assert.Equal(t, int64(3), hm.metricRejectedRespondersFull.Count()-beforeGlobal)
+	assert.Equal(t, DefaultHandshakeMaxPendingResponders, pendingResponders(hm))
+	assert.Equal(t, DefaultHandshakeMaxPendingResponders, pendingIndexes(hm))
+	assert.Equal(t, kemResponderPending, answered.state.Load())
+
+	// Once the oldest entry passes kemResponderGrace, the pre-check lets msg1 proceed to ProcessPacket.
+	answered.created = time.Now().Add(-2 * kemResponderGrace)
+	assert.False(t, hm.kem.respondersFull(time.Now()))
+
+	hm.kem.handleMsg1(via, blockedMsg1, inboundInfo{validated: true, fragID: 701})
+	assert.Empty(t, conn.take())
+	assert.Equal(t, int64(3), hm.metricRejectedRespondersFull.Count()-beforeGlobal)
+	assert.Equal(t, int64(1), hm.metricRejectedBlocklisted.Count()-beforeBlocklisted)
+	assert.Equal(t, kemResponderPending, answered.state.Load(), "failed ProcessPacket must not evict oldest")
+
+	hm.kem.handleMsg1(via, freshMsg1, inboundInfo{validated: true, fragID: 703})
+	assert.NotEmpty(t, conn.take(), "valid msg1 proceeds and evicts oldest once grace elapses")
+	assert.Equal(t, int64(3), hm.metricRejectedRespondersFull.Count()-beforeGlobal)
+	assert.Equal(t, int64(1), hm.metricRespondersEvicted.Count()-beforeEvicted)
+	assert.Equal(t, kemResponderGone, answered.state.Load())
+	assert.Nil(t, hm.kem.pending(answered.localIndex))
+	assert.Equal(t, DefaultHandshakeMaxPendingResponders, pendingResponders(hm))
+	assert.Equal(t, DefaultHandshakeMaxPendingResponders, pendingIndexes(hm))
 	checkKEMInvariants(t, hm)
 }
 

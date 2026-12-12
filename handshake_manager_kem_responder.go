@@ -298,6 +298,21 @@ func (m *kemHandshakeManager) tunnelAnswered(index uint32) bool {
 	return hi != nil && hi.handshakeExchange.Load().subtype() == header.HandshakeIX1MLKEM
 }
 
+// respondersFull reports whether the global pending-responder table is at cap and every entry is still within
+// kemResponderGrace, so a new msg1 cannot be admitted yet. Used as a pre-check in handleMsg1 before running
+// handshake crypto; admit re-checks authoritatively under mu.Lock.
+func (m *kemHandshakeManager) respondersFull(now time.Time) bool {
+	if int(m.responders.n.Load()) < m.responders.maxPending {
+		return false
+	}
+	m.mu.RLock()
+	full := int(m.responders.n.Load()) >= m.responders.maxPending &&
+		m.responders.oldest != nil &&
+		now.Sub(m.responders.oldest.created) < kemResponderGrace
+	m.mu.RUnlock()
+	return full
+}
+
 // handleMsg1Fragment reads one fragment of a msg1. A copy of a msg1 already answered is counted, a whole copy's
 // worth draws msg2 again, and nothing is reassembled or computed for it. Anything else is reassembled, if its sender
 // may keep state here, and answered once whole.
@@ -355,6 +370,12 @@ func (m *kemHandshakeManager) handleMsg1(via ViaSender, packet []byte, in inboun
 	// A copy by another path of a msg1 that was reassembled and answered meanwhile is known by its sender's index.
 	if pr := m.answeredWhole(in.fragID, packet[header.Len:]); pr != nil {
 		m.resendMsg2(via, pr, in)
+		return
+	}
+
+	if m.respondersFull(time.Now()) {
+		hm.metricRejectedRespondersFull.Inc(1)
+		hm.l.Debug("Dropping handshake msg1, too many responders are waiting for msg3", "from", via)
 		return
 	}
 
