@@ -359,3 +359,24 @@ func payloadsEqual(a, b Payload) bool {
 		a.Time == b.Time &&
 		a.CertVersion == b.CertVersion
 }
+
+func TestMarshalPayloadSingleAlloc(t *testing.T) {
+	p := Payload{
+		Cert:           make([]byte, 4700),
+		InitiatorIndex: 12345,
+		ResponderIndex: 67890,
+		Time:           1700000000000000000,
+		CertVersion:    2,
+	}
+
+	got := MarshalPayload(nil, p)
+	wantSize := protowire.SizeTag(1) + protowire.SizeBytes(payloadDetailsSize(p))
+	assert.Len(t, got, wantSize)
+
+	buf := make([]byte, 0, wantSize)
+	allocs := testing.AllocsPerRun(100, func() {
+		buf = MarshalPayload(buf[:0], p)
+	})
+	assert.Zero(t, allocs)
+	assert.Equal(t, got, buf)
+}
