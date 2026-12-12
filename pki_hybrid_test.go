@@ -1,5 +1,3 @@
-//go:build !fips140v1.0
-
 package nebula
 
 import (

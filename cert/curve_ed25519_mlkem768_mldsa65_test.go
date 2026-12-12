@@ -1,5 +1,3 @@
-//go:build !fips140v1.0
-
 package cert
 
 import (
@@ -232,8 +230,7 @@ func TestHybridMarshalJSON(t *testing.T) {
 	assert.Equal(t, Curve_Ed25519_MLKEM768_MLDSA65.String(), j.Curve)
 }
 
-// TestBannersExported checks the curve uses the exported banners, which pem.go defines so fips140v1.0 builds that
-// cannot build this curve still have them.
+// TestBannersExported checks the curve uses the exported banners defined in pem.go.
 func TestBannersExported(t *testing.T) {
 	ci := curves[Curve_Ed25519_MLKEM768_MLDSA65]
 	assert.Equal(t, X25519MLKEM768PublicKeyBanner, ci.publicKeyBanner)

@@ -287,7 +287,7 @@ ifeq ($(words $(MAKECMDGOALS)),1)
 endif
 
 # To test the future pending module, use like `make fips140-latest test`
-ALL_GOFIPS140 = v1.0.0 v1.26.0 latest
+ALL_GOFIPS140 = v1.26.0 latest
 define FIPS140_rule
 fips140-$(1): GOFIPS140 = $(1)
 fips140-$(1): fips140

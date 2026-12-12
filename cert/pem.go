@@ -81,8 +81,6 @@ const ( //key-agreement-key banners
 	P256PrivateKeyBanner   = "NEBULA P256 PRIVATE KEY"
 	P256PublicKeyBanner    = "NEBULA P256 PUBLIC KEY"
 
-	// Ed25519_MLKEM768_MLDSA65 banners (here and below) live in pem.go, not the build-tagged curve file, so fips140v1.0
-	// builds still export them.
 	X25519MLKEM768PrivateKeyBanner = "NEBULA X25519MLKEM768 PRIVATE KEY"
 	X25519MLKEM768PublicKeyBanner  = "NEBULA X25519MLKEM768 PUBLIC KEY"
 )

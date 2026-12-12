@@ -75,9 +75,6 @@ func TestRetrySendsOutboundMessage(t *testing.T) {
 // completedHybridInitiator drives a real HandshakeIXHybrid initiator Machine to completion (NeedsConfirmation == true).
 func completedHybridInitiator(t *testing.T) *handshake.Machine {
 	t.Helper()
-	if !cert.Curve_Ed25519_MLKEM768_MLDSA65.Known() {
-		t.Skip("Ed25519_MLKEM768_MLDSA65 curve not compiled in this build")
-	}
 	ca, _, caKey, _ := cert_test.NewTestCaCert(cert.Version2, cert.Curve_Ed25519_MLKEM768_MLDSA65, time.Time{}, time.Time{}, nil, nil, nil)
 	pool := cert_test.NewTestCAPool(ca)
 	verify := func(c cert.Certificate) (*cert.CachedCertificate, error) {

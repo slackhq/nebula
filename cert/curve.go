@@ -68,8 +68,7 @@ type curveInfo struct {
 	splitPrivateKey func(sk []byte) (dh, seed []byte)
 }
 
-// curves holds every curve this build supports. Each curve adds itself from its own file, which a build that can not
-// run the curve's algorithms leaves out with a build constraint, so to that build the curve is unknown like any other.
+// curves holds every curve this version supports. Each curve adds itself from its own file.
 var curves = map[Curve]*curveInfo{}
 
 // Known is false for curves this version of nebula can not use, likely ones a newer version added.
