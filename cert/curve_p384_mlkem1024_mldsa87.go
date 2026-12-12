@@ -100,8 +100,8 @@ const (
 const mldsa87P384Label = "COMPSIG-MLDSA87-ECDSA-P384-SHA512"
 
 // mldsa87P384Verify checks a composite signature, mldsaSig || ecdsaSig, of m by a composite public key,
-// mldsaPK || P-384 point, as RFC 10073 §3.3 does. Both halves must verify, and the ECDSA one must be low-s: its high-s
-// twin is just as valid, and would give the certificate a second fingerprint.
+// mldsaPK || P-384 point, as RFC 10073 §3.3 does. Both halves must verify, and the ECDSA one must be low-s so
+// signatures are canonical.
 func mldsa87P384Verify(pk, m, sig []byte) bool {
 	if len(pk) != mldsa87P384SigningPublicKeySize || len(sig) <= mldsa.MLDSA87SignatureSize {
 		return false
