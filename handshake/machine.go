@@ -56,18 +56,20 @@ type Result struct {
 // retransmit) and the Machine can accept another packet. If Failed() is
 // true the Machine is unrecoverable and the caller must abandon it.
 type Machine struct {
-	hs             *noise.HandshakeState
-	getCred        GetCredentialFunc
-	allocIndex     IndexAllocator
-	verifier       CertVerifier
-	result         *Result
-	msgs           []msgFlags
-	myVersion      cert.Version
-	subtype        header.MessageSubType
-	indexAllocated bool
-	remoteCertSet  bool
-	payloadSet     bool
-	failed         bool
+	hs               *noise.HandshakeState
+	getCred          GetCredentialFunc
+	allocIndex       IndexAllocator
+	verifier         CertVerifier
+	result           *Result
+	msgs             []msgFlags
+	myVersion        cert.Version
+	subtype          header.MessageSubType
+	publicKeyLen     int
+	kemCiphertextLen int
+	indexAllocated   bool
+	remoteCertSet    bool
+	payloadSet       bool
+	failed           bool
 
 	// For patterns whose trailing confirm message is produced outside noise
 	// (e.g., flynn/noise ML-KEM patterns that have a fixed 3-message table),
@@ -104,13 +106,15 @@ func NewMachine(
 	}
 
 	return &Machine{
-		hs:         hs,
-		subtype:    subtype,
-		msgs:       info.msgs,
-		getCred:    getCred,
-		allocIndex: allocIndex,
-		verifier:   verifier,
-		myVersion:  version,
+		hs:               hs,
+		subtype:          subtype,
+		msgs:             info.msgs,
+		getCred:          getCred,
+		allocIndex:       allocIndex,
+		verifier:         verifier,
+		myVersion:        version,
+		publicKeyLen:     len(cred.publicKey),
+		kemCiphertextLen: curveSuites[cred.Cert.Curve()].kemCiphertextLen,
 		result: &Result{
 			Initiator: initiator,
 			Cipher:    cred.cipherSuite,
@@ -524,6 +528,10 @@ func (m *Machine) marshalOutgoing(flags msgFlags) ([]byte, error) {
 	return MarshalPayload(nil, p), nil
 }
 
+func (m *Machine) noiseOverhead(flags msgFlags) int {
+	return flags.keys*m.publicKeyLen + flags.kems*m.kemCiphertextLen + flags.tags*16
+}
+
 func (m *Machine) buildResponse(out []byte) ([]byte, *noise.CipherState, *noise.CipherState, error) {
 	flags := m.myMsgFlags()
 	hsBytes, err := m.marshalOutgoing(flags)
@@ -531,12 +539,13 @@ func (m *Machine) buildResponse(out []byte) ([]byte, *noise.CipherState, *noise.
 		return nil, nil, nil, err
 	}
 
-	// Extend out by header.Len to make room for the header. slices.Grow is a
-	// no-op when the cap is already sufficient (the zero-copy case where the
-	// caller passed a pre-sized buffer). header.Encode overwrites the new
-	// bytes, so they don't need to be zeroed.
+	// Pre-grow out for header + full Noise message so WriteMessage appends
+	// without repeated slice reallocations. slices.Grow is a no-op when the
+	// caller already passed a buffer with enough capacity. header.Encode
+	// overwrites the header bytes, so they don't need to be zeroed.
 	start := len(out)
-	out = slices.Grow(out, header.Len)[:start+header.Len]
+	need := header.Len + m.noiseOverhead(flags) + len(hsBytes)
+	out = slices.Grow(out, need)[:start+header.Len]
 	header.Encode(
 		out[start:],
 		header.Version, header.Handshake, m.subtype,

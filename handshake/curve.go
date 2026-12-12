@@ -17,7 +17,8 @@ type curveSuite struct {
 	// kem, on a curve whose handshakes run a KEM pattern, is the KEM they run: a hybrid one on a hybrid curve, the KEM
 	// key followed by the DH key, and plain ML-KEM on a curve without a DH function. Its keys are laid out as the
 	// curve's host keys are.
-	kem noise.KEM
+	kem              noise.KEM
+	kemCiphertextLen int
 }
 
 // withKEM reports whether the curve's handshakes run a KEM pattern.

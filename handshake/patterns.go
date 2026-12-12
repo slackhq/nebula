@@ -15,6 +15,12 @@ type msgFlags struct {
 	// Noise pattern so the handshake ends on a responder message and the initiator
 	// never derives transport keys until the responder proves possession of its keys.
 	confirm bool
+
+	// Noise wire overhead counts (excluding the application payload) used to
+	// pre-size outgoing message buffers before WriteMessage.
+	keys int // public keys (e, s)
+	kems int // KEM ciphertexts (ekem, skem)
+	tags int // 16-byte AEAD tags (encrypted tokens + encrypted payload)
 }
 
 // noisePattern abstracts classical Noise handshake patterns and ML-KEM patterns
@@ -126,8 +132,8 @@ var subtypeInfos = map[header.MessageSubType]subtypeInfo{
 	header.HandshakeIXPSK0: {
 		pattern: classicalPattern{noise.HandshakeIX},
 		msgs: []msgFlags{
-			{expectsPayload: true, expectsCert: true},
-			{expectsPayload: true, expectsCert: true},
+			{expectsPayload: true, expectsCert: true, keys: 2},
+			{expectsPayload: true, expectsCert: true, keys: 2, tags: 2},
 		},
 	},
 
@@ -146,9 +152,9 @@ var subtypeInfos = map[header.MessageSubType]subtypeInfo{
 	header.HandshakeIX1MLKEM: {
 		pattern: kemPattern(noise.KEMPatternIX1),
 		msgs: []msgFlags{
-			{expectsPayload: true, expectsCert: true},
-			{expectsPayload: true, expectsCert: true},
-			{},
+			{expectsPayload: true, expectsCert: true, keys: 2},
+			{expectsPayload: true, expectsCert: true, keys: 1, kems: 2, tags: 3},
+			{kems: 1, tags: 2},
 			{confirm: true},
 		},
 	},

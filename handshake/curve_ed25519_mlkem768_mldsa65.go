@@ -2,6 +2,7 @@ package handshake
 
 import (
 	"crypto/ecdh"
+	"crypto/mlkem"
 	"fmt"
 
 	"github.com/flynn/noise"
@@ -10,8 +11,9 @@ import (
 
 func init() {
 	curveSuites[cert.Curve_Ed25519_MLKEM768_MLDSA65] = curveSuite{
-		dh:  noise.DH25519,
-		kem: noise.MLKEM768.WithDH(hybridDH25519{noise.DH25519}),
+		dh:               noise.DH25519,
+		kem:              noise.MLKEM768.WithDH(hybridDH25519{noise.DH25519}),
+		kemCiphertextLen: mlkem.CiphertextSize768 + 32,
 	}
 }
 

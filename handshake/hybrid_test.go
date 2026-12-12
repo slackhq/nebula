@@ -3,6 +3,7 @@ package handshake
 import (
 	"crypto/mlkem"
 	"net/netip"
+	"slices"
 	"testing"
 	"time"
 
@@ -312,5 +313,73 @@ func TestHybridIX_CrossCurve(t *testing.T) {
 			assert.Nil(t, res)
 			assert.Nil(t, msg2)
 		}
+	}
+}
+
+func TestBuildResponseNoiseOverheadExact(t *testing.T) {
+	checkExact := func(t *testing.T, m *Machine, flags msgFlags, out []byte, payload Payload) {
+		t.Helper()
+		var payloadLen int
+		if flags.expectsPayload || flags.expectsCert {
+			payloadLen = len(MarshalPayload(nil, payload))
+		}
+		wantLen := header.Len + m.noiseOverhead(flags) + payloadLen
+		assert.Len(t, out, wantLen)
+		assert.Equal(t, cap(slices.Grow([]byte(nil), wantLen)), cap(out), "WriteMessage reallocated out buffer")
+	}
+
+	for _, curve := range []cert.Curve{
+		cert.Curve_CURVE25519,
+		cert.Curve_P256,
+		cert.Curve_Ed25519_MLKEM768_MLDSA65,
+		cert.Curve_P384_MLKEM1024_MLDSA87,
+		cert.Curve_MLKEM1024_MLDSA87,
+	} {
+		t.Run(curve.String(), func(t *testing.T) {
+			ca, _, caKey, _ := ct.NewTestCaCert(cert.Version2, curve, time.Now().Add(-time.Hour), time.Now().Add(time.Hour), nil, nil, nil)
+			pool := cert.NewCAPool()
+			require.NoError(t, pool.AddCA(ca))
+			initCS, _ := newHybridCertState(t, curve, ca, caKey, "initiator", "10.0.0.1/24")
+			respCS, _ := newHybridCertState(t, curve, ca, caKey, "responder", "10.0.0.2/24")
+			v := testVerifier(pool)
+
+			subtype := header.HandshakeIXPSK0
+			if curveSuites[curve].withKEM() {
+				subtype = header.HandshakeIX1MLKEM
+			}
+
+			initM, err := NewMachine(cert.Version2, initCS.getCredential, v, func() (uint32, error) { return 1000, nil }, true, subtype)
+			require.NoError(t, err)
+			respM, err := NewMachine(cert.Version2, respCS.getCredential, v, func() (uint32, error) { return 2000, nil }, false, subtype)
+			require.NoError(t, err)
+
+			f1 := initM.msgs[0]
+			msg1, err := initM.Initiate(nil)
+			require.NoError(t, err)
+			checkExact(t, initM, f1, msg1, Payload{
+				InitiatorIndex: 1000,
+				Time:           uint64(time.Now().UnixNano()),
+				Cert:           initCS.getCredential(cert.Version2).Bytes,
+				CertVersion:    uint32(cert.Version2),
+			})
+
+			f2 := respM.msgs[1]
+			msg2, _, err := respM.ProcessPacket(nil, msg1)
+			require.NoError(t, err)
+			checkExact(t, respM, f2, msg2, Payload{
+				InitiatorIndex: 1000,
+				ResponderIndex: 2000,
+				Time:           uint64(time.Now().UnixNano()),
+				Cert:           respCS.getCredential(cert.Version2).Bytes,
+				CertVersion:    uint32(cert.Version2),
+			})
+
+			if subtype == header.HandshakeIX1MLKEM {
+				f3 := initM.msgs[2]
+				msg3, _, err := initM.ProcessPacket(nil, msg2)
+				require.NoError(t, err)
+				checkExact(t, initM, f3, msg3, Payload{})
+			}
+		})
 	}
 }
