@@ -3,6 +3,7 @@ package handshake
 import (
 	"errors"
 	"math"
+	"slices"
 
 	"google.golang.org/protobuf/encoding/protowire"
 )
@@ -31,35 +32,56 @@ const (
 	fieldCertVersion    = 8 // uint32
 )
 
+func payloadDetailsSize(p Payload) int {
+	var n int
+	if len(p.Cert) > 0 {
+		n += protowire.SizeTag(fieldCert) + protowire.SizeBytes(len(p.Cert))
+	}
+	if p.InitiatorIndex != 0 {
+		n += protowire.SizeTag(fieldInitiatorIndex) + protowire.SizeVarint(uint64(p.InitiatorIndex))
+	}
+	if p.ResponderIndex != 0 {
+		n += protowire.SizeTag(fieldResponderIndex) + protowire.SizeVarint(uint64(p.ResponderIndex))
+	}
+	if p.Time != 0 {
+		n += protowire.SizeTag(fieldTime) + protowire.SizeVarint(p.Time)
+	}
+	if p.CertVersion != 0 {
+		n += protowire.SizeTag(fieldCertVersion) + protowire.SizeVarint(uint64(p.CertVersion))
+	}
+	return n
+}
+
 // MarshalPayload encodes a handshake payload in protobuf wire format compatible
 // with NebulaHandshake{Details: NebulaHandshakeDetails{...}}.
 // Returns out (which may be nil), with the marshalled Payload appended to it.
 func MarshalPayload(out []byte, p Payload) []byte {
-	var details []byte
-
-	if len(p.Cert) > 0 {
-		details = protowire.AppendTag(details, fieldCert, protowire.BytesType)
-		details = protowire.AppendBytes(details, p.Cert)
-	}
-	if p.InitiatorIndex != 0 {
-		details = protowire.AppendTag(details, fieldInitiatorIndex, protowire.VarintType)
-		details = protowire.AppendVarint(details, uint64(p.InitiatorIndex))
-	}
-	if p.ResponderIndex != 0 {
-		details = protowire.AppendTag(details, fieldResponderIndex, protowire.VarintType)
-		details = protowire.AppendVarint(details, uint64(p.ResponderIndex))
-	}
-	if p.Time != 0 {
-		details = protowire.AppendTag(details, fieldTime, protowire.VarintType)
-		details = protowire.AppendVarint(details, p.Time)
-	}
-	if p.CertVersion != 0 {
-		details = protowire.AppendTag(details, fieldCertVersion, protowire.VarintType)
-		details = protowire.AppendVarint(details, uint64(p.CertVersion))
-	}
+	detailsLen := payloadDetailsSize(p)
+	out = slices.Grow(out, protowire.SizeTag(1)+protowire.SizeBytes(detailsLen))
 
 	out = protowire.AppendTag(out, 1, protowire.BytesType)
-	out = protowire.AppendBytes(out, details)
+	out = protowire.AppendVarint(out, uint64(detailsLen))
+
+	if len(p.Cert) > 0 {
+		out = protowire.AppendTag(out, fieldCert, protowire.BytesType)
+		out = protowire.AppendBytes(out, p.Cert)
+	}
+	if p.InitiatorIndex != 0 {
+		out = protowire.AppendTag(out, fieldInitiatorIndex, protowire.VarintType)
+		out = protowire.AppendVarint(out, uint64(p.InitiatorIndex))
+	}
+	if p.ResponderIndex != 0 {
+		out = protowire.AppendTag(out, fieldResponderIndex, protowire.VarintType)
+		out = protowire.AppendVarint(out, uint64(p.ResponderIndex))
+	}
+	if p.Time != 0 {
+		out = protowire.AppendTag(out, fieldTime, protowire.VarintType)
+		out = protowire.AppendVarint(out, p.Time)
+	}
+	if p.CertVersion != 0 {
+		out = protowire.AppendTag(out, fieldCertVersion, protowire.VarintType)
+		out = protowire.AppendVarint(out, uint64(p.CertVersion))
+	}
 
 	return out
 }
