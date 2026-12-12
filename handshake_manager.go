@@ -22,9 +22,11 @@ import (
 )
 
 const (
-	DefaultHandshakeTryInterval   = time.Millisecond * 100
-	DefaultHandshakeRetries       = 10
-	DefaultHandshakeTriggerBuffer = 64
+	DefaultHandshakeTryInterval          = time.Millisecond * 100
+	DefaultHandshakeRetries              = 10
+	DefaultHandshakeTriggerBuffer        = 64
+	DefaultHandshakeMaxPendingResponders = 1024
+	DefaultHandshakeMaxRespondersPerPeer = 8
 
 	// maxCachedPackets is how many unsent packets we'll buffer per pending
 	// handshake before dropping further ones.
@@ -64,18 +66,22 @@ func (i *HostInfo) setHandshakeExchange(req, resp []byte) {
 
 var (
 	defaultHandshakeConfig = HandshakeConfig{
-		tryInterval:   DefaultHandshakeTryInterval,
-		retries:       DefaultHandshakeRetries,
-		triggerBuffer: DefaultHandshakeTriggerBuffer,
-		repairDelay:   DefaultHandshakeTryInterval / repairDelayDivisor,
+		tryInterval:          DefaultHandshakeTryInterval,
+		retries:              DefaultHandshakeRetries,
+		triggerBuffer:        DefaultHandshakeTriggerBuffer,
+		repairDelay:          DefaultHandshakeTryInterval / repairDelayDivisor,
+		maxPendingResponders: DefaultHandshakeMaxPendingResponders,
+		maxRespondersPerPeer: DefaultHandshakeMaxRespondersPerPeer,
 	}
 )
 
 type HandshakeConfig struct {
-	tryInterval   time.Duration
-	retries       int64
-	triggerBuffer int
-	repairDelay   time.Duration
+	tryInterval          time.Duration
+	retries              int64
+	triggerBuffer        int
+	repairDelay          time.Duration
+	maxPendingResponders int
+	maxRespondersPerPeer int
 
 	messageMetrics *MessageMetrics
 }
@@ -92,17 +98,22 @@ type HandshakeManager struct {
 	kem            *kemHandshakeManager
 	pendingIndexes sync.Map
 
-	mainHostMap               *HostMap
-	lightHouse                *LightHouse
-	outside                   udp.Conn
-	config                    HandshakeConfig
-	messageMetrics            *MessageMetrics
-	metricInitiated           metrics.Counter
-	metricTimedOut            metrics.Counter
-	metricRejectedBlocklisted metrics.Counter
-	ecmpGateways              *ecmpGateways
-	f                         *Interface
-	l                         *slog.Logger
+	mainHostMap                      *HostMap
+	lightHouse                       *LightHouse
+	outside                          udp.Conn
+	config                           HandshakeConfig
+	messageMetrics                   *MessageMetrics
+	metricInitiated                  metrics.Counter
+	metricTimedOut                   metrics.Counter
+	metricRejectedBlocklisted        metrics.Counter
+	metricRejectedRespondersFull     metrics.Counter
+	metricRejectedPeerRespondersFull metrics.Counter
+	metricRespondersEvicted          metrics.Counter
+	metricRespondersPeerEvicted      metrics.Counter
+	metricRespondersExpired          metrics.Counter
+	ecmpGateways                     *ecmpGateways
+	f                                *Interface
+	l                                *slog.Logger
 
 	// can be used to trigger outbound handshake for the given vpnIp
 	trigger chan netip.Addr
@@ -228,17 +239,22 @@ func (g *ecmpGateways) markUp(addrs ...netip.Addr) {
 
 func NewHandshakeManager(l *slog.Logger, mainHostMap *HostMap, lightHouse *LightHouse, outside udp.Conn, config HandshakeConfig) *HandshakeManager {
 	hm := &HandshakeManager{
-		mainHostMap:               mainHostMap,
-		lightHouse:                lightHouse,
-		outside:                   outside,
-		config:                    config,
-		trigger:                   make(chan netip.Addr, config.triggerBuffer),
-		messageMetrics:            config.messageMetrics,
-		metricInitiated:           metrics.GetOrRegisterCounter("handshake_manager.initiated", nil),
-		metricTimedOut:            metrics.GetOrRegisterCounter("handshake_manager.timed_out", nil),
-		metricRejectedBlocklisted: metrics.GetOrRegisterCounter("handshake_manager.rejected.blocklisted", nil),
-		ecmpGateways:              newECMPGateways(),
-		l:                         l,
+		mainHostMap:                      mainHostMap,
+		lightHouse:                       lightHouse,
+		outside:                          outside,
+		config:                           config,
+		trigger:                          make(chan netip.Addr, config.triggerBuffer),
+		messageMetrics:                   config.messageMetrics,
+		metricInitiated:                  metrics.GetOrRegisterCounter("handshake_manager.initiated", nil),
+		metricTimedOut:                   metrics.GetOrRegisterCounter("handshake_manager.timed_out", nil),
+		metricRejectedBlocklisted:        metrics.GetOrRegisterCounter("handshake_manager.rejected.blocklisted", nil),
+		metricRejectedRespondersFull:     metrics.GetOrRegisterCounter("handshake_manager.rejected.responders_full", nil),
+		metricRejectedPeerRespondersFull: metrics.GetOrRegisterCounter("handshake_manager.rejected.peer_responders_full", nil),
+		metricRespondersEvicted:          metrics.GetOrRegisterCounter("handshake_manager.responders.evicted", nil),
+		metricRespondersPeerEvicted:      metrics.GetOrRegisterCounter("handshake_manager.responders.peer_evicted", nil),
+		metricRespondersExpired:          metrics.GetOrRegisterCounter("handshake_manager.responders.expired", nil),
+		ecmpGateways:                     newECMPGateways(),
+		l:                                l,
 	}
 	hm.curveLimiter, _ = ratelimit.New(1, time.Second)
 	hm.ix = newIXHandshakeManager(hm)
@@ -500,9 +516,11 @@ func (hm *HandshakeManager) ForEachIndex(f controlEach) {
 func (hm *HandshakeManager) EmitStats() {
 	hostLen := hm.ix.pendingHostsLen() + hm.kem.pendingHostsLen()
 	indexLen := hm.ix.pendingIndexesLen() + hm.kem.pendingIndexesLen()
+	pendingResponders := hm.kem.responders.n.Load()
 
 	metrics.GetOrRegisterGauge("hostmap.pending.hosts", nil).Update(int64(hostLen))
 	metrics.GetOrRegisterGauge("hostmap.pending.indexes", nil).Update(int64(indexLen))
+	metrics.GetOrRegisterGauge("handshake_manager.pending_responders", nil).Update(int64(pendingResponders))
 	hm.mainHostMap.EmitStats()
 }
 

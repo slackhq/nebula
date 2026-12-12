@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
+	"math"
 	"net/netip"
 	"slices"
 	"sync"
@@ -12,23 +14,44 @@ import (
 	"time"
 
 	"github.com/slackhq/nebula/cert"
+	"github.com/slackhq/nebula/config"
 	"github.com/slackhq/nebula/handshake"
 	"github.com/slackhq/nebula/handshake/fragment"
 	"github.com/slackhq/nebula/header"
 )
 
 const (
-	// kemMaxPendingResponders bounds the responders waiting for msg3. Each holds its msg1, its msg2 and a Machine,
-	// some tens of kilobytes, for a sender that has only shown a certificate anyone on its path can copy. A
-	// handshake that is going well waits one round trip, so this many are busy only when about this many msg1s
-	// arrive every round trip.
-	kemMaxPendingResponders = 1024
-
 	// kemResponderGrace is how long a pending responder is safe from making room for a newer one: time enough for
 	// its msg3 to arrive. When every one of them is that young a new msg1 is dropped instead, and its sender's next
 	// try finds room, so more handshakes than fit slow down rather than all push each other out.
 	kemResponderGrace = time.Second
 )
+
+func maxPendingRespondersFrom(c *config.C) (int, error) {
+	v := c.GetInt("handshakes.max_pending_responders", DefaultHandshakeMaxPendingResponders)
+	if v <= 0 || v > math.MaxInt32 {
+		return 0, fmt.Errorf("handshakes.max_pending_responders must be between 1 and %d, got: %d", math.MaxInt32, v)
+	}
+	return v, nil
+}
+
+func maxRespondersPerPeerFrom(c *config.C) (int, error) {
+	v := c.GetInt("handshakes.max_responders_per_peer", DefaultHandshakeMaxRespondersPerPeer)
+	if v <= 0 || v > math.MaxInt32 {
+		return 0, fmt.Errorf("handshakes.max_responders_per_peer must be between 1 and %d, got: %d", math.MaxInt32, v)
+	}
+	return v, nil
+}
+
+// kemPeerKey identifies the CA-verified peer a pending responder counts against for max_responders_per_peer.
+// Keying is isolated to this type and kemPeerKeyFor so the certificate attribute used (e.g., primary VPN address,
+// fingerprint, or name) can be changed in one place.
+type kemPeerKey netip.Addr
+
+// kemPeerKeyFor derives the pending-responder quota key from a validated peer certificate.
+func kemPeerKeyFor(remoteCert *cert.CachedCertificate) kemPeerKey {
+	return kemPeerKey(remoteCert.Certificate.Networks()[0].Addr())
+}
 
 const (
 	// kemResponderNew is being made from a msg1 and is not in the table yet, though its index is reserved.
@@ -62,9 +85,10 @@ type kemResponder struct {
 	remoteIndex   uint32 // the initiator's index, the FragID of its fragments
 	handshakeTime uint64
 	vpnAddrs      []netip.Addr
-	from          ViaSender // where the msg1 came from, for display: the tunnel's remote is where msg3 comes from
-	msg1          []byte    // the initiator's msg1 without its header, to recognise copies of it by
-	msg2          []byte    // the answer as one packet, sent again for every copy
+	peerKey       kemPeerKey // quota key derived from the peer's CA-verified certificate
+	from          ViaSender  // where the msg1 came from, for display: the tunnel's remote is where msg3 comes from
+	msg1          []byte     // the initiator's msg1 without its header, to recognise copies of it by
+	msg2          []byte     // the answer as one packet, sent again for every copy
 
 	// nextSymbol is the first msg2 symbol not sent yet, so each send offers the initiator fresh ones.
 	nextSymbol atomic.Uint32
@@ -93,20 +117,43 @@ func (pr *kemResponder) snapshotHostInfo() *HostInfo {
 	return hi
 }
 
-// kemResponderTable holds the pending responders, at most kemMaxPendingResponders of them, by age. It is guarded by
-// kemHandshakeManager.mu.
+// kemResponderTable holds the pending responders, bounded globally by maxPending and per peerKey by maxPerPeer,
+// ordered by age. Its maps and list links are guarded by kemHandshakeManager.mu.
 type kemResponderTable struct {
 	// byInitiator finds the responders that answered an initiator's index, to recognise copies of its msg1 before
 	// anything is computed for them. Two initiators may pick the same index, so there can be several.
 	byInitiator map[uint32][]*kemResponder
+	// perPeer counts pending responders by peerKey, to enforce maxPerPeer.
+	perPeer map[kemPeerKey]int
 	// oldest and newest end the list of every responder by age, which is also the order they expire in.
 	oldest, newest *kemResponder
 	// n is how many there are, readable without the lock.
 	n atomic.Int32
+	// maxPending and maxPerPeer are the caps configured at startup (handshakes.max_pending_responders and
+	// handshakes.max_responders_per_peer).
+	// TODO: consider making these reloadable (ensuring excess entries drain down when limits shrink).
+	maxPending int
+	maxPerPeer int
+}
+
+func newKEMResponderTable(maxPending, maxPerPeer int) *kemResponderTable {
+	if maxPending <= 0 {
+		maxPending = DefaultHandshakeMaxPendingResponders
+	}
+	if maxPerPeer <= 0 {
+		maxPerPeer = DefaultHandshakeMaxRespondersPerPeer
+	}
+	return &kemResponderTable{
+		byInitiator: map[uint32][]*kemResponder{},
+		perPeer:     map[kemPeerKey]int{},
+		maxPending:  maxPending,
+		maxPerPeer:  maxPerPeer,
+	}
 }
 
 func (t *kemResponderTable) add(pr *kemResponder) {
 	t.byInitiator[pr.remoteIndex] = append(t.byInitiator[pr.remoteIndex], pr)
+	t.perPeer[pr.peerKey]++
 	pr.older = t.newest
 	if t.newest != nil {
 		t.newest.newer = pr
@@ -128,6 +175,15 @@ func (t *kemResponderTable) remove(pr *kemResponder) {
 		t.byInitiator = map[uint32][]*kemResponder{}
 	}
 
+	if n := t.perPeer[pr.peerKey] - 1; n > 0 {
+		t.perPeer[pr.peerKey] = n
+	} else {
+		delete(t.perPeer, pr.peerKey)
+	}
+	if len(t.perPeer) == 0 {
+		t.perPeer = map[kemPeerKey]int{}
+	}
+
 	if pr.older != nil {
 		pr.older.newer = pr.newer
 	} else {
@@ -140,6 +196,33 @@ func (t *kemResponderTable) remove(pr *kemResponder) {
 	}
 	pr.older, pr.newer = nil, nil
 	t.n.Add(-1)
+}
+
+// victim returns the pending responder that must be evicted to admit a new responder for peerKey at now, whether
+// the per-peer cap (true) or global cap (false) triggered it, or nil when there is room without eviction. If a cap
+// is reached and the oldest eligible responder is still within kemResponderGrace, it returns errPeerRespondersFull
+// or errRespondersFull.
+func (t *kemResponderTable) victim(peerKey kemPeerKey, now time.Time) (*kemResponder, bool, error) {
+	if t.perPeer[peerKey] >= t.maxPerPeer {
+		for pr := t.oldest; pr != nil; pr = pr.newer {
+			if pr.peerKey != peerKey {
+				continue
+			}
+			if now.Sub(pr.created) < kemResponderGrace {
+				return nil, true, errPeerRespondersFull
+			}
+			return pr, true, nil
+		}
+		return nil, true, errPeerRespondersFull
+	}
+	if int(t.n.Load()) >= t.maxPending {
+		oldest := t.oldest
+		if oldest == nil || now.Sub(oldest.created) < kemResponderGrace {
+			return nil, false, errRespondersFull
+		}
+		return oldest, false, nil
+	}
+	return nil, false, nil
 }
 
 // unlockedRemove takes a pending responder out of the table and frees its index. Callers hold mu.
@@ -179,6 +262,7 @@ func (m *kemHandshakeManager) expireResponders(now time.Time) {
 	defer m.mu.Unlock()
 	for pr := m.responders.oldest; pr != nil && now.Sub(pr.created) > timeout; pr = m.responders.oldest {
 		m.unlockedRemove(pr)
+		m.hm.metricRespondersExpired.Inc(1)
 	}
 }
 
@@ -329,6 +413,7 @@ func (m *kemHandshakeManager) handleMsg1(via ViaSender, packet []byte, in inboun
 	pr.remoteIndex = machine.RemoteIndex()
 	pr.handshakeTime = machine.HandshakeTime()
 	pr.vpnAddrs = vpnAddrs
+	pr.peerKey = kemPeerKeyFor(remoteCert)
 	pr.from = ViaSender{UdpAddr: via.UdpAddr, IsRelayed: via.IsRelayed}
 	pr.msg1 = packet[header.Len:]
 	pr.msg2 = response
@@ -345,9 +430,16 @@ func (m *kemHandshakeManager) handleMsg1(via ViaSender, packet []byte, in inboun
 		case errors.Is(err, ErrExistingHostInfo):
 			hm.l.Debug("Ignoring stale handshake msg1, existing tunnel is newer or equal",
 				"vpnAddrs", vpnAddrs, "from", via, "incomingTime", pr.handshakeTime)
-		default:
+		case errors.Is(err, errPeerRespondersFull):
+			hm.metricRejectedPeerRespondersFull.Inc(1)
+			hm.l.Debug("Dropping handshake msg1, peer has too many responders waiting for msg3",
+				"vpnAddrs", vpnAddrs, "from", via)
+		case errors.Is(err, errRespondersFull):
+			hm.metricRejectedRespondersFull.Inc(1)
 			hm.l.Debug("Dropping handshake msg1, too many responders are waiting for msg3",
 				"vpnAddrs", vpnAddrs, "from", via)
+		default:
+			hm.l.Debug("Dropping handshake msg1", "vpnAddrs", vpnAddrs, "from", via, "error", err)
 		}
 		return
 	}
@@ -371,13 +463,18 @@ func (m *kemHandshakeManager) handleMsg1(via ViaSender, packet []byte, in inboun
 	m.sendMsg2(via, pr, false, in)
 }
 
-// errRespondersFull is a msg1 turned away because every pending responder is too young to make room for it.
-var errRespondersFull = errors.New("too many pending responders")
+var (
+	// errRespondersFull is a msg1 turned away because every pending responder is too young to make room for it.
+	errRespondersFull = errors.New("too many pending responders")
+	// errPeerRespondersFull is a msg1 turned away because the peer's own pending responders are at cap and too young.
+	errPeerRespondersFull = errors.New("too many pending responders for peer")
+)
 
 // admit puts pr in the table, unless its msg1 needs no new answer. It returns the responder that already answered
 // the same msg1 with ErrAlreadySeen, ErrAlreadySeen alone when the tunnel that msg1 asked for is up,
-// ErrExistingHostInfo when a tunnel with the peer is newer than the msg1, and errRespondersFull when there is no
-// room. All of it is checked again, against what is true then, when msg3 completes the handshake.
+// ErrExistingHostInfo when a tunnel with the peer is newer than the msg1, and errPeerRespondersFull or
+// errRespondersFull when there is no room. All of it is checked again, against what is true then, when msg3
+// completes the handshake.
 func (m *kemHandshakeManager) admit(pr *kemResponder) (*kemResponder, error) {
 	hm := m.hm
 	hm.mainHostMap.RLock()
@@ -404,12 +501,17 @@ func (m *kemHandshakeManager) admit(pr *kemResponder) (*kemResponder, error) {
 
 	// Stamped under the lock, so the list is in the order of the stamps.
 	pr.created = time.Now()
-	if m.responders.n.Load() >= kemMaxPendingResponders {
-		oldest := m.responders.oldest
-		if pr.created.Sub(oldest.created) < kemResponderGrace {
-			return nil, errRespondersFull
+	evict, peerCap, err := m.responders.victim(pr.peerKey, pr.created)
+	if err != nil {
+		return nil, err
+	}
+	if evict != nil {
+		m.unlockedRemove(evict)
+		if peerCap {
+			hm.metricRespondersPeerEvicted.Inc(1)
+		} else {
+			hm.metricRespondersEvicted.Inc(1)
 		}
-		m.unlockedRemove(oldest)
 	}
 
 	pr.state.Store(kemResponderPending)

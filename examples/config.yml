@@ -524,6 +524,14 @@ logging:
   # It defaults to a tenth of try_interval. Reloadable.
   #repair_delay: 10ms
 
+  # max_pending_responders bounds how many inbound KEM handshakes may wait for msg3 at once.
+  # Not reloadable.
+  #max_pending_responders: 1024
+
+  # max_responders_per_peer bounds how many inbound KEM handshakes any single CA-verified peer
+  # may hold waiting for msg3 at once. Not reloadable.
+  #max_responders_per_peer: 8
+
 # Tunnel manager settings
 #tunnels:
   # drop_inactive controls whether inactive tunnels are maintained or dropped after the inactive_timeout period has
