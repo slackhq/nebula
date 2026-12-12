@@ -84,18 +84,25 @@ func TestHybridIX(t *testing.T) {
 	require.Nil(t, respResult)
 	require.NotEmpty(t, msg2)
 
-	// The initiator completes by writing msg3.
+	// The initiator answers msg2 with msg3 and waits for msg4 before deriving transport keys.
 	msg3, initResult, err := initM.ProcessPacket(nil, msg2)
 	require.NoError(t, err)
-	require.NotNil(t, initResult)
+	require.Nil(t, initResult)
 	require.NotEmpty(t, msg3)
 
-	out, respResult, err := respM.ProcessPacket(nil, msg3)
+	// The responder completes on msg3 and produces the empty authenticated msg4.
+	msg4, respResult, err := respM.ProcessPacket(nil, msg3)
 	require.NoError(t, err)
-	require.Nil(t, out)
+	require.NotEmpty(t, msg4)
 	require.NotNil(t, respResult)
 
-	for i, msg := range [][]byte{msg1, msg2, msg3} {
+	// The initiator completes when msg4 decrypts, proving responder possession of its static KEM key.
+	out, initResult, err := initM.ProcessPacket(nil, msg4)
+	require.NoError(t, err)
+	require.Nil(t, out)
+	require.NotNil(t, initResult)
+
+	for i, msg := range [][]byte{msg1, msg2, msg3, msg4} {
 		h := &header.H{}
 		require.NoError(t, h.Parse(msg))
 		assert.Equal(t, header.HandshakeIX1MLKEM, h.Subtype)
@@ -109,8 +116,8 @@ func TestHybridIX(t *testing.T) {
 	assert.Equal(t, "responder", initResult.RemoteCert.Certificate.Name())
 	assert.Equal(t, "initiator", respResult.RemoteCert.Certificate.Name())
 	assert.Equal(t, hybridCurve, initResult.MyCert.Curve())
-	assert.Equal(t, uint64(3), initResult.MessageIndex)
-	assert.Equal(t, uint64(3), respResult.MessageIndex)
+	assert.Equal(t, uint64(4), initResult.MessageIndex)
+	assert.Equal(t, uint64(4), respResult.MessageIndex)
 
 	// The keys pair up in both directions.
 	for _, pair := range [][2]*Result{{initResult, respResult}, {respResult, initResult}} {
@@ -151,7 +158,8 @@ func TestHybridIX_UntrustedCA(t *testing.T) {
 	require.ErrorIs(t, err, cert.ErrCaNotFound)
 }
 
-// A corrupted msg3 is dropped without killing the responder, and the real one still completes.
+// A corrupted msg3 fails the responder (flynn/noise makes decryption errors terminal),
+// while a corrupted msg4 is dropped without killing the initiator so the real msg4 still completes.
 func TestHybridIX_CorruptMsg3(t *testing.T) {
 	p := newHybridPeers(t)
 	v := testVerifier(p.pool)
@@ -165,15 +173,29 @@ func TestHybridIX_CorruptMsg3(t *testing.T) {
 	msg3, _, err := initM.ProcessPacket(nil, msg2)
 	require.NoError(t, err)
 
-	bad := append([]byte(nil), msg3...)
-	bad[header.Len+10] ^= 1
-	_, res, err := respM.ProcessPacket(nil, bad)
+	// A too-short msg3 is rejected without killing the responder.
+	_, res, err := respM.ProcessPacket(nil, msg3[:header.Len+10])
 	require.Error(t, err)
 	require.Nil(t, res)
 	require.False(t, respM.Failed())
 
-	_, res, err = respM.ProcessPacket(nil, msg3)
+	// The real msg3 completes and emits msg4.
+	msg4, res, err := respM.ProcessPacket(nil, msg3)
 	require.NoError(t, err)
+	require.NotEmpty(t, msg4)
+	require.NotNil(t, res)
+
+	// A corrupted msg4 is dropped without killing the initiator, and the real one completes.
+	bad4 := append([]byte(nil), msg4...)
+	bad4[len(bad4)-1] ^= 1
+	_, res, err = initM.ProcessPacket(nil, bad4)
+	require.Error(t, err)
+	require.Nil(t, res)
+	require.False(t, initM.Failed())
+
+	out, res, err := initM.ProcessPacket(nil, msg4)
+	require.NoError(t, err)
+	require.Nil(t, out)
 	require.NotNil(t, res)
 }
 

@@ -14,52 +14,31 @@ messages are always several packets long, and works the same for classical ones.
 
 ## When a message is fragmented
 
-`handshakes.fragment` says when a node sends its own handshake messages as fragments:
+Hybrid KEM handshakes (`header.HandshakeIX1MLKEM`, shown as `ix1_mlkem`) always send msg1, msg2,
+and msg3 as fragments, regardless of message size, and send the fixed 32-byte msg4 confirmation
+as a single unframed packet. Classical IX handshakes (`header.HandshakeIXPSK0`) are unaffected
+and remain single-packet.
 
-- `auto` (the default): a message too big for one packet (over 1200 bytes) goes as fragments,
-  and so does a response to a msg1 that came as fragments, since its sender can reassemble them.
-  Every other message goes as one packet, as before, so today's certificates see no change.
-- `always`: every handshake message goes as fragments.
-- `never`: every message goes as one packet however big, and fragments from others are dropped
-  unread: the node has no fragment support, as before this change. A node whose certificate is on
-  a curve with a handshake message bigger than any packet nebula reads refuses to start with
-  `never`, and refuses a reload that sets it.
-
-Under `auto` and `always` a node reassembles fragments from others. `handshakes.repair_delay` is
-how long repair fragments trail the data fragments; unset, it is a tenth of
-`handshakes.try_interval` (10ms by default). Both settings reload. With message metrics on
-(`stats.message_metrics`), fragment packets and cookie replies are counted in
-`messages.{tx,rx}.handshake_ixpsk0_fragmented` (and `handshake_xxpsk0_fragmented`), apart from
-the single-packet `handshake_ixpsk0`, and hybrid handshakes in `handshake_ixhybrid_fragmented` and
-`handshake_ixhybrid` likewise.
-
-`handshakes.fragment` governs hybrid handshakes as it does classical ones. Their first two messages
-are several kilobytes, so under `auto` they always travel as fragments, and under `never` each
-goes as one packet that size.
-
-A peer running an older nebula, or set to `never`, can not reassemble fragments. A message too
-big for one packet goes to it as fragments anyway: the oversized datagram it could have read
-depended on IP fragmentation, which is what fails, so nothing that worked reliably is lost. Such a
-handshake times out as it may have before; `never` on both sides keeps the old behaviour where it
-was working.
+`handshakes.repair_delay` is how long repair fragments trail the data fragments; unset, it is a
+tenth of `handshakes.try_interval` (10ms by default), and it reloads. With message metrics on
+(`stats.message_metrics`), hybrid handshake packets (fragments, cookie replies, and msg4) are
+counted in `messages.{tx,rx}.handshake_ix1mlkem`, and classical IX packets in
+`messages.{tx,rx}.handshake_ixpsk0`.
 
 ## Wire format
 
-Each handshake pattern has a fragmented subtype of its own, its value with 0x80 added:
-`header.HandshakeIXPSK0Fragmented` (0x80, shown as `ix_psk0_fragmented`) for classical IX,
-`header.HandshakeXXPSK0Fragmented` (0x81) reserved alongside XX, and
-`header.HandshakeIX1MLKEMFragmented` (0x83, `ix1_mlkem_fragmented`) for hybrid IX1. Every packet of
-a fragmented message is:
+Hybrid KEM handshakes use a single subtype, `header.HandshakeIX1MLKEM` (3, shown as `ix1_mlkem`):
+counter `0` is a cookie reply, counters `1..3` are fragment packets, and counter `4` is the plain
+32-byte responder confirmation. Every packet of a fragmented message is:
 
 ```
-Nebula header (16)   Version | Type=Handshake | Subtype (fragmented) | Reserved=0 | RemoteIndex | Counter
+Nebula header (16)   Version | Type=Handshake | Subtype=HandshakeIX1MLKEM | Reserved=0 | RemoteIndex | Counter
 Fragment header (8)  FragID u32 | MsgLen u16 | Index u8 | Flags u8
 Cookie (16)          only when Flags has 0x01
 Symbol               SymbolSize bytes
 ```
 
-- `Counter` is the handshake message number (1, 2). `RemoteIndex` is 0 for msg1, as for an
-  unfragmented msg1.
+- `Counter` is the handshake message number (1, 2, or 3). `RemoteIndex` is 0 for msg1.
 - `FragID` is the sender's local index (random, non-zero).
 - `MsgLen` is the length of the whole message. Being a u16, it bounds every message a node
   reassembles to 65535 bytes; there is no other size limit. Both ends derive the layout from it:
@@ -74,7 +53,7 @@ Symbol               SymbolSize bytes
 A cookie reply is a bare 32 byte packet:
 
 ```
-Nebula header (16)   Version | Type=Handshake | Subtype (fragmented) | Reserved=0 | RemoteIndex=FragID | Counter=0
+Nebula header (16)   Version | Type=Handshake | Subtype=HandshakeIX1MLKEM | Reserved=0 | RemoteIndex=FragID | Counter=0
 Cookie (16)
 ```
 
