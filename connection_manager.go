@@ -179,6 +179,9 @@ func (cm *connectionManager) Start(ctx context.Context) {
 
 func (cm *connectionManager) doTrafficCheck(localIndex uint32, p, nb, out []byte, now time.Time) {
 	decision, hostinfo, primary := cm.makeTrafficDecision(localIndex, now)
+	if hostinfo != nil && decision != deleteTunnel && decision != closeTunnel {
+		cm.intf.checkReturnPath(hostinfo, nb, out)
+	}
 
 	switch decision {
 	case deleteTunnel:
@@ -414,6 +417,9 @@ func (cm *connectionManager) makeTrafficDecision(localIndex uint32, now time.Tim
 			// Just maintain NAT state if configured to do so.
 			cm.punchy.SendPunch(hostinfo)
 			cm.trafficTimer.Add(hostinfo.localIndexId, cm.checkInterval)
+			if hostinfo.nativeReturnPath() != nil {
+				return doNothing, hostinfo, nil
+			}
 			return doNothing, nil, nil
 		}
 
