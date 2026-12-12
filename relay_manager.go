@@ -58,24 +58,22 @@ func (rm *relayManager) GetUseRelays() bool {
 // StartRelays drives the relay-establishment side of an outbound handshake attempt.
 // For each candidate relay it either kicks off a handshake to the relay, sends a CreateRelayRequest, retransmits
 // one that may have been lost, or, once the relay is Established, forwards the in-progress
-// stage 0 handshake packets for vpnIp through it: now immediately and later after the
-// handshake repair delay.
-func (rm *relayManager) StartRelays(f *Interface, vpnIp netip.Addr, hh *HandshakeHostInfo, now, later [][]byte) {
-	hostinfo := hh.hostinfo
+// stage 0 handshake packets for vpnIp through it via send.
+func (rm *relayManager) StartRelays(f *Interface, vpnIp netip.Addr, hostinfo *HostInfo, lastRelays *[]netip.Addr, send func(func([]byte) error) error) {
 	var relays []netip.Addr
 	if rm.GetUseRelays() {
 		relays = hostinfo.remotes.CopyRelays()
 	}
 	if len(relays) == 0 {
-		hh.lastRelays = nil
+		*lastRelays = nil
 		return
 	}
 
 	listLevel := slog.LevelDebug
-	prior := hh.lastRelays
+	prior := *lastRelays
 	if !slices.Equal(relays, prior) {
 		listLevel = slog.LevelInfo
-		hh.lastRelays = slices.Clone(relays)
+		*lastRelays = slices.Clone(relays)
 	}
 	hl := hostinfo.logger(rm.l)
 	hl.Log(context.Background(), listLevel, "Attempt to relay through hosts", "relays", relays)
@@ -166,10 +164,10 @@ func (rm *relayManager) StartRelays(f *Interface, vpnIp netip.Addr, hh *Handshak
 		switch existingRelay.State {
 		case Established:
 			hl.Log(context.Background(), level, "Send handshake via relay", "relay", relay.String())
-			_ = f.handshakeManager.sendFragmented(now, later, func(p []byte) error {
+			_ = send(func(p []byte) error {
 				f.sendHandshakeVia(relayHostInfo, existingRelay, p)
 				return nil
-			}, hh.repairOwner())
+			})
 		case Disestablished:
 			// Mark this relay as 'requested'
 			relayHostInfo.relayState.UpdateRelayForByIpState(vpnIp, Requested)
