@@ -31,7 +31,7 @@ func newFuzzHybridPeers(tb testing.TB) hybridPeers {
 		if err != nil {
 			tb.Fatalf("MarshalForHandshakes: %v", err)
 		}
-		cred, err := NewCredential(c, hs, priv, hybridCipherSuite)
+		cred, err := NewCredential(c, hs, priv, hybridCipherSuite(tb, hybridCurve))
 		if err != nil {
 			tb.Fatalf("NewCredential: %v", err)
 		}
@@ -42,7 +42,7 @@ func newFuzzHybridPeers(tb testing.TB) hybridPeers {
 	}
 	initCS, initPriv := mk("initiator", "10.0.0.1/24")
 	respCS, respPriv := mk("responder", "10.0.0.2/24")
-	return hybridPeers{pool: pool, initCS: initCS, respCS: respCS, initPriv: initPriv, respPriv: respPriv}
+	return hybridPeers{curve: hybridCurve, pool: pool, ca: ca, initCS: initCS, respCS: respCS, initPriv: initPriv, respPriv: respPriv}
 }
 
 func newFuzzHybridMachine(tb testing.TB, cs *testCertState, verifier CertVerifier, initiator bool, localIndex uint32) *Machine {
