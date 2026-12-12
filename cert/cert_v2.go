@@ -344,14 +344,20 @@ func (c *certificateV2) fromTBSCertificate(t *TBSCertificate) error {
 	}
 	c.curve = t.Curve
 	c.publicKey = t.PublicKey
-	return c.validate()
+	return c.validate(true)
 }
 
-func (c *certificateV2) validate() error {
+func (c *certificateV2) validate(checkPublicKeyValid bool) error {
 	// Only check the public key if we know the curve. A certificate with an unknown curve must still parse, callers
 	// reject it later with CheckKnownCurve.
-	if ci := curves[c.curve]; ci != nil && !ci.checkPublicKey(c.details.isCA, c.publicKey) {
-		return ErrInvalidPublicKey
+	if ci := curves[c.curve]; ci != nil {
+		if checkPublicKeyValid || c.details.isCA {
+			if !ci.checkPublicKey(c.details.isCA, c.publicKey) {
+				return ErrInvalidPublicKey
+			}
+		} else if len(c.publicKey) != ci.publicKeySize {
+			return ErrInvalidPublicKey
+		}
 	}
 
 	// Mirror the name and group rules in unmarshalDetails so signing fails instead of producing an unparseable certificate
@@ -541,7 +547,7 @@ func (d *detailsV2) Marshal() ([]byte, error) {
 	return b.Bytes()
 }
 
-func unmarshalCertificateV2(b []byte, publicKey []byte, curve Curve) (*certificateV2, error) {
+func unmarshalCertificateV2(b []byte, publicKey []byte, expectedCurve Curve, checkPublicKeyValid bool) (*certificateV2, error) {
 	l := len(b)
 	if l == 0 || l > MaxCertificateSize {
 		return nil, ErrBadFormat
@@ -559,12 +565,12 @@ func unmarshalCertificateV2(b []byte, publicKey []byte, curve Curve) (*certifica
 		return nil, ErrBadFormat
 	}
 
-	//Maybe grab the curve
+	// Maybe grab the curve
 	var rawCurve byte
-	if !readOptionalASN1Byte(&input, &rawCurve, TagCertCurve, byte(curve)) {
+	if !readOptionalASN1Byte(&input, &rawCurve, TagCertCurve, byte(expectedCurve)) {
 		return nil, ErrBadFormat
 	}
-	curve = Curve(rawCurve)
+	curve := Curve(rawCurve)
 
 	// Maybe grab the public key
 	var rawPublicKey cryptobyte.String
@@ -576,8 +582,12 @@ func unmarshalCertificateV2(b []byte, publicKey []byte, curve Curve) (*certifica
 		}
 		rawPublicKey = make(cryptobyte.String, len(publicKey))
 		copy(rawPublicKey, publicKey)
-	} else if !input.ReadOptionalASN1(&rawPublicKey, nil, TagCertPublicKey) {
-		return nil, ErrBadFormat
+	} else {
+		// If we were not passed a pubkey, we must be sure to validate the one in the cert.
+		checkPublicKeyValid = true
+		if !input.ReadOptionalASN1(&rawPublicKey, nil, TagCertPublicKey) {
+			return nil, ErrBadFormat
+		}
 	}
 
 	if len(rawPublicKey) == 0 {
@@ -604,7 +614,9 @@ func unmarshalCertificateV2(b []byte, publicKey []byte, curve Curve) (*certifica
 		signature:  rawSignature,
 	}
 
-	err = c.validate()
+	// Force a pubkey check if the cert declared a different curve than expected.
+	checkPublicKeyValid = checkPublicKeyValid || c.curve != expectedCurve
+	err = c.validate(checkPublicKeyValid)
 	if err != nil {
 		return nil, err
 	}
