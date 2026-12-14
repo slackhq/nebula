@@ -139,7 +139,7 @@ func unmarshalCertificateBlock(block *pem.Block) (Certificate, error) {
 	case CertificateBanner:
 		return unmarshalCertificateV1(block.Bytes, nil)
 	case CertificateV2Banner:
-		return unmarshalCertificateV2(block.Bytes, nil, Curve_CURVE25519, true)
+		return unmarshalCertificateV2(block.Bytes, nil)
 	default:
 		if strings.HasPrefix(block.Type, CertificateBanner+" V") {
 			return nil, fmt.Errorf("%w: %s", ErrUnknownVersion, quoteBanner(block.Type))

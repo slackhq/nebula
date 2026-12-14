@@ -124,17 +124,17 @@ func (cc *CachedCertificate) String() string {
 // reassemble the actual certificate structure with that in mind.
 // Implementations MUST assert the public key is not in the raw certificate bytes if the passed in public key is not empty.
 func Recombine(v Version, rawCertBytes, publicKey []byte, curve Curve) (Certificate, error) {
-	return recombine(v, rawCertBytes, publicKey, curve, true)
-}
-
-// RecombineValidatedKey is like Recombine, but skips re-validating publicKey as a host key for curve when the caller
-// has already validated it (for example, during Noise ReadMessage on ML-KEM patterns). CA certificates and curve
-// mismatches still run full public key validation.
-func RecombineValidatedKey(v Version, rawCertBytes, publicKey []byte, curve Curve) (Certificate, error) {
 	return recombine(v, rawCertBytes, publicKey, curve, false)
 }
 
-func recombine(v Version, rawCertBytes, publicKey []byte, curve Curve, checkPublicKeyValid bool) (Certificate, error) {
+// RecombineValidatedKey is like Recombine, but skips re-validating publicKey as a host key for curve when the caller
+// has already validated it (for example, during Noise ReadMessage on ML-KEM patterns). CA certificates still run full
+// public key validation, and curve mismatches are rejected.
+func RecombineValidatedKey(v Version, rawCertBytes, publicKey []byte, curve Curve) (Certificate, error) {
+	return recombine(v, rawCertBytes, publicKey, curve, true)
+}
+
+func recombine(v Version, rawCertBytes, publicKey []byte, curve Curve, keyValidated bool) (Certificate, error) {
 	if len(publicKey) == 0 {
 		return nil, ErrNoPeerStaticKey
 	}
@@ -151,7 +151,11 @@ func recombine(v Version, rawCertBytes, publicKey []byte, curve Curve, checkPubl
 	case VersionPre1, Version1:
 		c, err = unmarshalCertificateV1(rawCertBytes, publicKey)
 	case Version2:
-		c, err = unmarshalCertificateV2(rawCertBytes, publicKey, curve, checkPublicKeyValid)
+		c, err = unmarshalCertificateV2(rawCertBytes, &HandshakeData{
+			publicKey:     publicKey,
+			expectedCurve: curve,
+			validated:     keyValidated,
+		})
 	default:
 		return nil, ErrUnknownVersion
 	}
@@ -161,7 +165,7 @@ func recombine(v Version, rawCertBytes, publicKey []byte, curve Curve, checkPubl
 	}
 
 	if c.Curve() != curve {
-		return nil, fmt.Errorf("certificate curve %s does not match expected %s", c.Curve().String(), curve.String())
+		return nil, ErrUnexpectedCurve
 	}
 
 	return c, nil
