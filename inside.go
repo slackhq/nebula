@@ -518,6 +518,7 @@ func (f *Interface) SendVia(via *HostInfo, relay *Relay, ad, nb, out []byte, noc
 
 	err = f.writers[q].WriteTo(toSend, via.GetRemote())
 	if err != nil {
+		f.metricTxDropped.Inc(1)
 		if l, ok := logging.RateLimited(f.l, f.udpRelayTxErrLimiter); ok {
 			via.logger(l).Info("Failed to WriteTo in sendVia", "error", err)
 		}
@@ -595,6 +596,7 @@ func (f *Interface) sendNoMetrics(t header.MessageType, st header.MessageSubType
 	if remote.IsValid() {
 		err = f.writers[q].WriteTo(out, remote)
 		if err != nil {
+			f.metricTxDropped.Inc(1)
 			if l, ok := logging.RateLimited(f.l, f.udpTxErrLimiter); ok {
 				hostinfo.logger(l).Error("Failed to write outgoing packet",
 					"error", err,
@@ -605,6 +607,7 @@ func (f *Interface) sendNoMetrics(t header.MessageType, st header.MessageSubType
 	} else if hr := hostinfo.GetRemote(); hr.IsValid() {
 		err = f.writers[q].WriteTo(out, hr)
 		if err != nil {
+			f.metricTxDropped.Inc(1)
 			if l, ok := logging.RateLimited(f.l, f.udpTxErrLimiter); ok {
 				hostinfo.logger(l).Error("Failed to write outgoing packet",
 					"error", err,

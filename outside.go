@@ -517,7 +517,11 @@ func (f *Interface) sendRecvError(endpoint netip.AddrPort, index uint32) {
 	f.messageMetrics.Tx(header.RecvError, 0, 1)
 
 	b := header.Encode(make([]byte, header.Len), header.Version, header.RecvError, 0, index, 0)
-	_ = f.outside.WriteTo(b, endpoint)
+	if err := f.outside.WriteTo(b, endpoint); err != nil {
+		// Counted without logging: this answers an unsolicited inbound packet, so a log
+		// line here would be remote-controlled log volume.
+		f.metricTxDropped.Inc(1)
+	}
 	if f.l.Enabled(context.Background(), slog.LevelDebug) {
 		f.l.Debug("Recv error sent",
 			"index", index,
