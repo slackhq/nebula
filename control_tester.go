@@ -136,7 +136,7 @@ func (c *Control) GetRebindEpochFor(vpnAddr netip.Addr) (uint32, bool) {
 // HasPendingHandshake reports whether a handshake with vpnIp is in progress. Unlike GetHostInfoByVpnAddr it reads no
 // fields of the pending hostinfo, which the handshake is still writing.
 func (c *Control) HasPendingHandshake(vpnIp netip.Addr) bool {
-	return c.f.handshakeManager.queryVpnIp(vpnIp) != nil
+	return c.f.handshakeManager.hasPendingVpnAddr(vpnIp)
 }
 
 // HasTunnel reports whether we have an established tunnel with vpnIp.

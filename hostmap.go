@@ -261,13 +261,9 @@ type HostInfo struct {
 	networks   *bart.Table[NetworkType]
 	relayState RelayState
 
-	// HandshakePacket records the packets used to create this hostinfo
-	// We need these to avoid replayed handshake packets creating new hostinfos which causes churn
-	HandshakePacket map[uint8][]byte
-
-	// handshakeNextSymbol is the next fragment symbol index a responder offers when it resends a fragmented
-	// handshake response, so every resend carries symbols it has not sent before.
-	handshakeNextSymbol atomic.Uint32
+	// handshakeExchange records the most recent request/reply pair answered by this
+	// responder hostinfo, used to detect and re-answer repeated initiator messages.
+	handshakeExchange atomic.Pointer[handshakeExchange]
 
 	// nextLHQuery is the earliest we can ask the lighthouse for new information.
 	// This is used to limit lighthouse re-queries in chatty clients
