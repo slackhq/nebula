@@ -17,56 +17,99 @@ type msgFlags struct {
 	confirm bool
 }
 
+// noisePattern abstracts classical Noise handshake patterns and ML-KEM patterns
+// so subtypeInfo does not carry mutually exclusive fields.
+type noisePattern interface {
+	name() string
+	validate(noiseMsgs int) error
+	build(cred *Credential, initiator bool) (*noise.HandshakeState, error)
+}
+
+type classicalPattern struct {
+	noise.HandshakePattern
+}
+
+func (p classicalPattern) name() string { return p.Name }
+
+func (p classicalPattern) validate(noiseMsgs int) error {
+	if len(p.Messages) != noiseMsgs {
+		return fmt.Errorf("pattern %q has %d Noise messages, expected %d", p.Name, len(p.Messages), noiseMsgs)
+	}
+	return nil
+}
+
+func (p classicalPattern) build(cred *Credential, initiator bool) (*noise.HandshakeState, error) {
+	if cred.kemSuite != nil {
+		return nil, fmt.Errorf("%w: %s", ErrCurveMismatch, cred.Cert.Curve())
+	}
+	hs, err := noise.NewHandshakeState(noise.Config{
+		CipherSuite:   cred.cipherSuite,
+		Pattern:       p.HandshakePattern,
+		Initiator:     initiator,
+		StaticKeypair: noise.DHKey{Private: cred.privateKey, Public: cred.publicKey},
+	})
+	if err != nil {
+		return nil, fmt.Errorf("build noise state: %w", err)
+	}
+	return hs, nil
+}
+
+type kemPattern noise.KEMPattern
+
+func (p kemPattern) name() string { return string(p) }
+
+func (p kemPattern) validate(int) error {
+	if p == "" {
+		return fmt.Errorf("KEM subtype missing pattern")
+	}
+	return nil
+}
+
+func (p kemPattern) build(cred *Credential, initiator bool) (*noise.HandshakeState, error) {
+	if cred.kemSuite == nil {
+		return nil, fmt.Errorf("%w: %s", ErrCurveMismatch, cred.Cert.Curve())
+	}
+	hs, err := noise.NewKEMHandshakeState(noise.KEMPattern(p), noise.Config{
+		CipherSuite: cred.kemSuite,
+		Initiator:   initiator,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("build noise state: %w", err)
+	}
+	return hs, nil
+}
+
 // subtypeInfo bundles the noise pattern with the per-message flags for a
 // given handshake subtype.
 type subtypeInfo struct {
-	pattern noise.HandshakePattern
+	pattern noisePattern
 	msgs    []msgFlags
-
-	// withKEM patterns are ML-KEM patterns, kemPattern in place of pattern,
-	// running the hybrid KEM chosen by the certificate's curve. They carry
-	// composite static keys and need certificates on a hybrid curve on both
-	// sides; every other pattern refuses them.
-	withKEM    bool
-	kemPattern noise.KEMPattern
 }
 
 // validate enforces that every handshake pattern ends on a responder message
 // (HandshakeManager only retries initiator messages while awaiting a reply)
 // and that msgFlags aligns with the Noise pattern.
 func (info subtypeInfo) validate() error {
+	if info.pattern == nil {
+		return fmt.Errorf("subtype missing noise pattern")
+	}
 	n := len(info.msgs)
 	if n == 0 || n%2 != 0 {
-		return fmt.Errorf("pattern %q ends on an initiator message (%d messages); add a trailing confirm message", info.pattern.Name, n)
+		return fmt.Errorf("pattern %q ends on an initiator message (%d messages); add a trailing confirm message", info.pattern.name(), n)
 	}
 	for i := range n - 1 {
 		if info.msgs[i].confirm {
-			return fmt.Errorf("pattern %q sets confirm on non-final message %d", info.pattern.Name, i+1)
+			return fmt.Errorf("pattern %q sets confirm on non-final message %d", info.pattern.name(), i+1)
 		}
 	}
-	last := info.msgs[n-1]
-	if info.withKEM {
-		if info.kemPattern == "" {
-			return fmt.Errorf("withKEM subtype missing kemPattern")
+	noiseMsgs := n
+	if info.msgs[n-1].confirm {
+		if info.msgs[n-1].expectsPayload || info.msgs[n-1].expectsCert {
+			return fmt.Errorf("pattern %q confirm message must not expect payload or cert", info.pattern.name())
 		}
-		if last.confirm && (last.expectsPayload || last.expectsCert) {
-			return fmt.Errorf("pattern %q confirm message must not expect payload or cert", info.kemPattern)
-		}
-		return nil
+		noiseMsgs--
 	}
-	if last.confirm {
-		if len(info.pattern.Messages) != n-1 {
-			return fmt.Errorf("pattern %q with confirm must have %d Noise messages, got %d", info.pattern.Name, n-1, len(info.pattern.Messages))
-		}
-		if last.expectsPayload || last.expectsCert {
-			return fmt.Errorf("pattern %q confirm message must not expect payload or cert", info.pattern.Name)
-		}
-		return nil
-	}
-	if len(info.pattern.Messages) != n {
-		return fmt.Errorf("pattern %q has %d Noise messages but %d msgFlags entries", info.pattern.Name, len(info.pattern.Messages), n)
-	}
-	return nil
+	return info.pattern.validate(noiseMsgs)
 }
 
 func init() {
@@ -81,7 +124,7 @@ func init() {
 var subtypeInfos = map[header.MessageSubType]subtypeInfo{
 	// IX: 2 messages, both carry payload and cert
 	header.HandshakeIXPSK0: {
-		pattern: noise.HandshakeIX,
+		pattern: classicalPattern{noise.HandshakeIX},
 		msgs: []msgFlags{
 			{expectsPayload: true, expectsCert: true},
 			{expectsPayload: true, expectsCert: true},
@@ -101,8 +144,7 @@ var subtypeInfos = map[header.MessageSubType]subtypeInfo{
 	// msg4; the initiator authenticates the responder's static key when msg4
 	// decrypts, so neither side exposes transport keys until both sides are verified.
 	header.HandshakeIX1MLKEM: {
-		withKEM:    true,
-		kemPattern: noise.KEMPatternIX1,
+		pattern: kemPattern(noise.KEMPatternIX1),
 		msgs: []msgFlags{
 			{expectsPayload: true, expectsCert: true},
 			{expectsPayload: true, expectsCert: true},
@@ -117,7 +159,7 @@ var subtypeInfos = map[header.MessageSubType]subtypeInfo{
 	//   msg3 (I->R): cert only
 	//   msg4 (R->I): (empty confirm)
 	//header.HandshakeXXPSK0: {
-	//	pattern: noise.HandshakeXX,
+	//	pattern: classicalPattern{noise.HandshakeXX},
 	//	msgs: []msgFlags{
 	//		{expectsPayload: true, expectsCert: false},
 	//		{expectsPayload: true, expectsCert: true},
