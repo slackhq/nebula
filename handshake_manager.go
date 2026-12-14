@@ -1142,6 +1142,9 @@ func (hm *HandshakeManager) beginHandshake(via ViaSender, packet []byte, h *head
 		return
 	}
 
+	if !via.IsRelayed {
+		hostinfo.returnPath.Store(awaitingMixedHandshake)
+	}
 	if hm.finishResponder(via, hostinfo, result, subtype, in) {
 		hm.sendHandshakeResponse(via, response, hostinfo, false, in)
 	}
@@ -1640,6 +1643,9 @@ func (hm *HandshakeManager) answerAlreadySeen(via ViaSender, existing *HostInfo,
 	// ephemeral keys; a freshly-built one would have different keys and break
 	// the tunnel even though both sides "completed" the handshake.
 	if msg := existing.HandshakePacket[handshakePacketStage2]; msg != nil {
+		if via.IsRelayed {
+			existing.returnPath.CompareAndSwap(awaitingMixedHandshake, awaitingRelayTraffic)
+		}
 		hm.sendHandshakeResponse(via, msg, existing, true, in)
 	}
 }

@@ -241,6 +241,7 @@ const (
 )
 
 type HostInfo struct {
+	returnPath      atomic.Pointer[relayReturnPath]
 	remote          atomic.Pointer[netip.AddrPort]
 	ConnectionState *ConnectionState
 
@@ -852,6 +853,7 @@ func (i *HostInfo) SetRemote(remote netip.AddrPort) {
 	// We copy here because we likely got this remote from a source that reuses the object
 	if i.GetRemote() != remote {
 		i.remote.Store(&remote)
+		i.returnPath.Store(nil)
 		i.remotes.LearnRemote(i.vpnAddrs[0], remote)
 	}
 }
