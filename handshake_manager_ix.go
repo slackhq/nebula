@@ -300,6 +300,8 @@ func (m *ixHandshakeManager) buildStage0Packet(hh *ixOutbound) bool {
 	msg, err := machine.Initiate(nil)
 	if err != nil {
 		hm.f.l.Error("Failed to initiate handshake", "vpnAddrs", hh.hostinfo.vpnAddrs, "error", err)
+		// Initiate may have reserved an index before it failed. The next try reserves its own.
+		m.releaseIndex(hh)
 		return false
 	}
 
@@ -659,6 +661,19 @@ func (m *ixHandshakeManager) allocateIndex(hh *ixOutbound) (uint32, error) {
 		return index, nil
 	}
 	return 0, errors.New("failed to generate unique localIndexId")
+}
+
+// releaseIndex gives back the local index reserved for hh, so nothing sent to it finds the handshake again. A
+// handshake that is deleted releases the index it holds then; this is for one that goes on to reserve another.
+func (m *ixHandshakeManager) releaseIndex(hh *ixOutbound) {
+	m.Lock()
+	defer m.Unlock()
+	index := hh.hostinfo.localIndexId
+	if cur, ok := m.indexes[index]; ok && cur == hh {
+		delete(m.indexes, index)
+		m.hm.pendingIndexes.CompareAndDelete(index, hh)
+	}
+	hh.hostinfo.localIndexId = 0
 }
 
 func (m *ixHandshakeManager) complete(hh *ixOutbound, f *Interface) {

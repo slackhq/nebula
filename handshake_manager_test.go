@@ -481,6 +481,55 @@ func TestEndedAttemptRetryIgnored(t *testing.T) {
 	})
 }
 
+// An outbound classical handshake holds one index at most. One that Initiate reserved before it failed is given back:
+// the index the next try reserves is the only one that finds the handshake, and deleting the handshake leaves none.
+func TestIXFailedInitiateReleasesIndex(t *testing.T) {
+	hm, conn := newFragTestManager(t)
+	hm.mainHostMap.preferredRanges.Store(&[]netip.Prefix{})
+	hm.f.relayManager = &relayManager{l: hm.l, hostmap: hm.mainHostMap}
+	vpnAddr := netip.MustParseAddr("10.0.0.2")
+	hostinfo := hm.StartHandshake(vpnAddr, func(h *HandshakeHostInfo) {
+		h.hostinfo.remotes.LearnRemote(vpnAddr, netip.MustParseAddrPort("192.0.2.2:4242"))
+	})
+	hh := hm.ix.queryVpnIp(vpnAddr)
+	require.NotNil(t, hh)
+	reserved := func() (n int) {
+		hm.pendingIndexes.Range(func(_, _ any) bool { n++; return true })
+		return n
+	}
+
+	// What an Initiate that fails after reserving its index leaves: the index, and no msg1.
+	stale, err := hm.ix.allocateIndex(hh)
+	require.NoError(t, err)
+	require.Same(t, hh, hm.ix.queryIndex(stale))
+	require.Equal(t, 1, reserved())
+
+	hm.ix.releaseIndex(hh)
+	assert.Nil(t, hm.ix.queryIndex(stale), "nothing sent to the index finds the handshake")
+	assert.Zero(t, hm.ix.pendingIndexesLen())
+	assert.Zero(t, reserved())
+
+	// The next try reserves its own and sends msg1.
+	now := time.Now()
+	hm.NextOutboundHandshakeTimerTick(now)
+	sent := 0
+	for range 5 {
+		now = now.Add(hm.config.tryInterval)
+		hm.NextOutboundHandshakeTimerTick(now)
+		if sent = len(conn.take()); sent > 0 {
+			break
+		}
+	}
+	require.Positive(t, sent, "msg1 goes out")
+	assert.Same(t, hh, hm.ix.queryIndex(hostinfo.localIndexId))
+	assert.Equal(t, 1, hm.ix.pendingIndexesLen())
+	assert.Equal(t, 1, reserved(), "one index for the handshake, not one for every try")
+
+	hm.DeleteHostInfo(hostinfo)
+	assert.Zero(t, hm.ix.pendingIndexesLen())
+	assert.Zero(t, reserved(), "and none once it is gone")
+}
+
 // A responder's handshake is pending for as long as its Machine waits for the peer. A classical one never does: the
 // index its Machine took is released when the tunnel is up, and one the Machine refuses takes no index at all.
 func TestResponderPendingFollowsMachine(t *testing.T) {
