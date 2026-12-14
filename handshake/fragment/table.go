@@ -101,7 +101,7 @@ func (t *Table[K, S]) Add(key K, source S, now time.Time, h Header, sym []byte) 
 	}
 	if !ok {
 		var err error
-		e, err = t.insert(key, source, h)
+		e, err = t.insert(key, source, h, sym)
 		if err != nil {
 			t.mu.Unlock()
 			return nil, err
@@ -212,11 +212,11 @@ func (t *Table[K, S]) Load() float64 {
 	return max(float64(t.bytes)/float64(t.cfg.MaxBytes), float64(len(t.entries))/float64(t.cfg.MaxEntries))
 }
 
-func (t *Table[K, S]) insert(key K, source S, h Header) (*tableEntry[K, S], error) {
+func (t *Table[K, S]) insert(key K, source S, h Header, sym []byte) (*tableEntry[K, S], error) {
 	if t.perSource[source] >= t.cfg.MaxPerSource {
 		return nil, ErrSourceQuota
 	}
-	a, err := NewAssembly(h)
+	a, err := NewAssembly(h, sym)
 	if err != nil {
 		return nil, err
 	}

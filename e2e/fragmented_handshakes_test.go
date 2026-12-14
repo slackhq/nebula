@@ -31,8 +31,11 @@ func handshakeOf(p *udp.Packet) (*header.H, *fragment.Header) {
 		return nil, nil
 	}
 	if h.Type == header.Message && h.Subtype == header.MessageRelay {
-		// Relays authenticate but do not encrypt the inner packet.
-		b = b[header.Len:]
+		// Relays authenticate but do not encrypt the inner packet, which still has the relay's AEAD tag on the end.
+		if len(b) < 2*header.Len+16 {
+			return nil, nil
+		}
+		b = b[header.Len : len(b)-16]
 		if h.Parse(b) != nil {
 			return nil, nil
 		}
@@ -43,16 +46,11 @@ func handshakeOf(p *udp.Packet) (*header.H, *fragment.Header) {
 	if _, fragmented := header.FragmentedPattern(h.Subtype); !fragmented || h.MessageCounter == 0 {
 		return h, nil
 	}
-	// A relayed packet still has the relay's AEAD tag on the end.
-	for _, tag := range []int{0, 16} {
-		if len(b) < header.Len+tag {
-			break
-		}
-		if fh, _, err := fragment.Parse(b[header.Len : len(b)-tag]); err == nil {
-			return h, &fh
-		}
+	fh, _, err := fragment.Parse(b[header.Len:])
+	if err != nil {
+		return h, nil
 	}
-	return h, nil
+	return h, &fh
 }
 
 // fragmentTally counts the handshake packets a test routes.
@@ -267,7 +265,7 @@ func TestFragmentedHandshake_CookieResendAnsweredAtOnce(t *testing.T) {
 		case fh == nil:
 		case h.MessageCounter == 1 && fh.HasCookie():
 			cookieFragments++
-			l, err := fh.Layout()
+			l, err := fragment.SenderLayout(int(fh.MsgLen))
 			require.NoError(t, err)
 			attempt = l.K + fragment.DefaultRepair(l.K)
 		case h.MessageCounter == 2 && answeredAfter < 0:
@@ -332,7 +330,7 @@ func TestFragmentedHandshake_LostResponse(t *testing.T) {
 			return router.KeepRouting
 		}
 		fragIDs[fh.FragID] = true
-		l, err := fh.Layout()
+		l, err := fragment.SenderLayout(int(fh.MsgLen))
 		require.NoError(t, err)
 		if int(fh.Index) < l.K+fragment.DefaultRepair(l.K) {
 			// The whole first send of msg2.

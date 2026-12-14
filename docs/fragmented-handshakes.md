@@ -62,11 +62,17 @@ Symbol               SymbolSize bytes
   unfragmented msg1.
 - `FragID` is the sender's local index (random, non-zero).
 - `MsgLen` is the length of the whole message. Being a u16, it bounds every message a node
-  reassembles to 65535 bytes; there is no other size limit. Both ends derive the layout from it:
-  `K = ceil(MsgLen / 1160)`, `SymbolSize = ceil(MsgLen / K)`. Every symbol has the same size.
-  Room for a cookie is always reserved, so a packet is at most 16 + 8 + 16 + 1160 = 1200 bytes
-  with or without one, and 1232 relayed (a 16 byte header and a 16 byte tag), the IPv6 minimum
-  MTU budget also used by DNS Flag Day 2020.
+  reassembles to 65535 bytes; there is no other size limit.
+- `SymbolSize` is the sender's choice and is not sent. A receiver takes it from the first fragment
+  of a message and derives `K = ceil(MsgLen / SymbolSize)`. `K` can't be larger than 64; symbols
+  must be at least 512 bytes (or the entire message, if it's smaller), and the symbol size must be
+  chosen so that the fragmented data is balanced across symbols. This means each `K` has exactly
+  one accepted symbol size, `ceil(MsgLen / K)`.
+
+  This sender balances its symbols, `K = ceil(MsgLen / 1160)` and `SymbolSize = ceil(MsgLen / K)`,
+  and reserves room for a cookie, so a packet is at most 16 + 8 + 16 + 1160 = 1200 bytes with or
+  without one, and 1232 relayed (a 16 byte header and a 16 byte tag), the IPv6 minimum MTU budget
+  also used by DNS Flag Day 2020.
 - `Index < K` is a data symbol (a slice of the message, the last one zero padded);
   `Index >= K` is a repair symbol.
 - `Flags` bit 0x01 means a cookie follows the fragment header. Other bits are sent as zero and ignored when received.
@@ -140,18 +146,16 @@ Implemented in `handshake/fragment` (`Sender`, `Assembly`, and the capped `Table
 
 ## Retransmission and amplification
 
-- Only timers cause transmission, with one reactive exception: the responder resends its cached
-  msg2 for every K fragments of an already handled msg1 that arrive on a path, a whole copy's
-  worth, as an unfragmented repeat of msg1 gets it, in symbols it has not sent before, on the
-  path the copy came by. An initiator sends msg1 to every address it knows and through its
-  relays, the responder counts each path separately, and each path is answered on its own, so a
-  path that only works one way is covered by the others in the same attempt. Counting never
-  misses a retry that delivers K fragments. A retry sends K+m, so the m beyond K carry into the
-  next count and a path gets about (K+m)/K answers per retry: with the default m about one retry
-  in three is answered twice, and a small message's trailing repair can reach K on its own. That
-  costs bandwidth within the amplification budget and nothing else: the initiator drops what it
-  no longer needs. Telling the two apart exactly would need the initiator to number its attempts
-  on the wire.
+- In addition to timers causing retransmits, the responder also resends its cached msg2 for every
+  K fragments of an already handled msg1 it receives, where K is the larger of how it would have
+  sent the msg1, or how the initiator actually sent it. An initiator sends msg1 to every address
+  it knows and through its relays, the responder counts each path separately, and each path is
+  answered separately. For each path, if the responder has received K fragments, it sends a
+  response. A retry sends K+m, so the m beyond K carry into the next count and a path gets about
+  (K+m)/K answers per retry: with the default m about one retry in three is answered twice, and a
+  small message's trailing repair can reach K on its own. That costs bandwidth within the
+  amplification budget and nothing else: the initiator drops what it no longer needs. Telling the
+  two apart exactly would need the initiator to number its attempts on the wire.
 - Before an address is validated, a responder sends at most 3x the bytes it received from it as
   fragments (QUIC's rule). Normal handshakes sit near 1x. A response that would need more, a
   responder whose certificate is several times the initiator's, is held back: the responder
