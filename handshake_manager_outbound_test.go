@@ -72,7 +72,7 @@ func TestRetrySendsOutboundMessage(t *testing.T) {
 	assert.Nil(t, hm.queryIndex(99))
 }
 
-// completedHybridInitiator drives a real HandshakeIXHybrid initiator Machine to completion (NeedsConfirmation == true).
+// completedHybridInitiator drives a real HandshakeIX1MLKEM initiator Machine to completion (NeedsConfirmation == true).
 func completedHybridInitiator(t *testing.T) *handshake.Machine {
 	t.Helper()
 	ca, _, caKey, _ := cert_test.NewTestCaCert(cert.Version2, cert.Curve_Ed25519_MLKEM768_MLDSA65, time.Time{}, time.Time{}, nil, nil, nil)
@@ -97,9 +97,9 @@ func completedHybridInitiator(t *testing.T) *handshake.Machine {
 	initCred := makeCred("initiator", "10.0.0.1/24")
 	respCred := makeCred("responder", "10.0.0.2/24")
 
-	initM, err := handshake.NewMachine(cert.Version2, func(cert.Version) *handshake.Credential { return initCred }, verify, func() (uint32, error) { return 99, nil }, true, header.HandshakeIXHybrid)
+	initM, err := handshake.NewMachine(cert.Version2, func(cert.Version) *handshake.Credential { return initCred }, verify, func() (uint32, error) { return 99, nil }, true, header.HandshakeIX1MLKEM)
 	require.NoError(t, err)
-	respM, err := handshake.NewMachine(cert.Version2, func(cert.Version) *handshake.Credential { return respCred }, verify, func() (uint32, error) { return 7, nil }, false, header.HandshakeIXHybrid)
+	respM, err := handshake.NewMachine(cert.Version2, func(cert.Version) *handshake.Credential { return respCred }, verify, func() (uint32, error) { return 7, nil }, false, header.HandshakeIX1MLKEM)
 	require.NoError(t, err)
 
 	msg1, err := initM.Initiate(nil)

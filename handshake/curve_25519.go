@@ -1,7 +1,7 @@
 package handshake
 
 import (
-	"github.com/DefinedNet/noise"
+	"github.com/flynn/noise"
 	"github.com/slackhq/nebula/cert"
 )
 

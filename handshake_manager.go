@@ -289,7 +289,7 @@ func (hm *HandshakeManager) HandleIncoming(via ViaSender, packet []byte, h *head
 	// don't yet support) are dropped here rather than silently routed through
 	// the IX path. Add a case when introducing a new pattern.
 	switch h.Subtype {
-	case header.HandshakeIXPSK0, header.HandshakeIXPSK0Fragmented, header.HandshakeIXHybrid, header.HandshakeIXHybridFragmented:
+	case header.HandshakeIXPSK0, header.HandshakeIXPSK0Fragmented, header.HandshakeIX1MLKEM, header.HandshakeIX1MLKEMFragmented:
 		// supported
 	default:
 		hm.l.Debug("dropping handshake with unsupported subtype", "from", via, "subtype", h.Subtype)
@@ -1721,7 +1721,7 @@ func patternOf(st header.MessageSubType) header.MessageSubType {
 // patternFor returns the handshake pattern used by certificates on curve.
 func patternFor(curve cert.Curve) header.MessageSubType {
 	if curve.Hybrid() {
-		return header.HandshakeIXHybrid
+		return header.HandshakeIX1MLKEM
 	}
 	return header.HandshakeIXPSK0
 }

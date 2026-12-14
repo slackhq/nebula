@@ -3,7 +3,7 @@ package noiseutil
 import (
 	"crypto/fips140"
 
-	"github.com/DefinedNet/noise"
+	"github.com/flynn/noise"
 )
 
 // EncryptLockNeeded indicates if calls to Encrypt need a lock
