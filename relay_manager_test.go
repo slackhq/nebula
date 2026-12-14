@@ -8,6 +8,7 @@ import (
 
 	"github.com/gaissmai/bart"
 	"github.com/slackhq/nebula/cert"
+	"github.com/slackhq/nebula/config"
 	"github.com/slackhq/nebula/test"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -151,4 +152,19 @@ func TestHandleCreateRelayRequestRejectsSpoofedFrom(t *testing.T) {
 	assert.Equal(t, Established, r.State, "victim's relay must not be reset by a request from another peer")
 	assert.Len(t, hm.Relays, relaysBefore, "spoofed requests must not allocate relay entries")
 	assert.Empty(t, mallory.relayState.CopyAllRelayFor(), "spoofed requests must not create state on the sender")
+}
+
+func TestRelayManager_amRelayKeepsUseRelays(t *testing.T) {
+	l := test.NewLogger()
+	c := config.NewC(l)
+	require.NoError(t, c.LoadString("relay:\n  am_relay: true\n  use_relays: true\n"))
+	hm := newHostMap(l)
+	rm := NewRelayManager(t.Context(), l, hm, c)
+
+	assert.True(t, rm.GetAmRelay())
+	assert.True(t, rm.GetUseRelays())
+
+	require.NoError(t, c.ReloadConfigString("relay:\n  am_relay: true\n  use_relays: false\n").Err)
+	assert.True(t, rm.GetAmRelay())
+	assert.False(t, rm.GetUseRelays())
 }

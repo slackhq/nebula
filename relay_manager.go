@@ -42,7 +42,11 @@ func (rm *relayManager) reload(c *config.C, initial bool) error {
 	if initial || c.HasChanged("relay.am_relay") || c.HasChanged("relay.use_relays") {
 		amRelay := c.GetBool("relay.am_relay", false)
 		rm.amRelay.Store(amRelay)
-		rm.useRelays.Store(c.GetBool("relay.use_relays", true) && !amRelay)
+		// Forwarding for others and using relays of one's own are independent:
+		// a relay host may still need another relay to reach peers it has no
+		// direct path to. Chains cannot form as a result because
+		// handleCreateRelayRequest only forwards to peers with a direct tunnel.
+		rm.useRelays.Store(c.GetBool("relay.use_relays", true))
 	}
 	return nil
 }
