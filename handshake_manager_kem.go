@@ -396,8 +396,9 @@ func (m *kemHandshakeManager) startHandshake(vpnAddr netip.Addr, cacheCb func(*H
 	m.attempts++
 	hh := &kemHandshake{
 		HandshakeHostInfo: HandshakeHostInfo{
-			hostinfo:  hostinfo,
-			startTime: time.Now(),
+			hostinfo:       hostinfo,
+			startTime:      time.Now(),
+			maxPacketStore: hm.config.cachedPackets,
 		},
 		attempt: m.attempts,
 	}

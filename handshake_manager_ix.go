@@ -103,8 +103,9 @@ func (m *ixHandshakeManager) startHandshake(vpnAddr netip.Addr, cacheCb func(*Ha
 	m.attempts++
 	hh := &ixOutbound{
 		HandshakeHostInfo: HandshakeHostInfo{
-			hostinfo:  hostinfo,
-			startTime: time.Now(),
+			hostinfo:       hostinfo,
+			startTime:      time.Now(),
+			maxPacketStore: hm.config.cachedPackets,
 		},
 		attempt: m.attempts,
 	}

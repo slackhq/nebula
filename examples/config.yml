@@ -520,6 +520,12 @@ logging:
   # after receiving the response for lighthouse queries. Not reloadable.
   #trigger_buffer: 64
 
+  # cached_packets sets how many outbound packets are buffered per pending tunnel
+  # while its handshake completes. Excess packets are dropped and counted in
+  # hostinfo.cached_packets.dropped. Values <= 0 fall back to the default of 100.
+  # Not reloadable.
+  #cached_packets: 100
+
   # fragment says when handshake messages are sent as fragments, each small enough for the IPv6 minimum MTU, so
   # certificates bigger than one packet do not depend on IP fragmentation. auto fragments a message too big for one
   # packet and answers fragments with fragments, always fragments every message, never sends every message as one
