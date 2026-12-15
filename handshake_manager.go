@@ -730,19 +730,36 @@ func (f *Interface) sendHandshakeVia(via *HostInfo, relay *Relay, p []byte) {
 	f.SendVia(via, relay, p, make([]byte, 12), out, false, 0)
 }
 
+// refreshRemotes points a pending handshake at the lighthouse's current RemoteList for vpnIp.
+//
+// Closing a tunnel evicts the cached RemoteList via LightHouse.DeleteVpnAddrs, so any addresses
+// learned afterwards (from a lighthouse reply or static/injected update) land in a new RemoteList.
+// Without refreshing here, a handshake that was already pending keeps retrying against the orphaned
+// list until it times out.
+func (hm *HandshakeManager) refreshRemotes(hostinfo *HostInfo, vpnIp netip.Addr) {
+	current := hm.lightHouse.QueryCache([]netip.Addr{vpnIp})
+	if current != hostinfo.GetRemotes() {
+		hostinfo.SetRemotes(current)
+		if current == nil || len(current.CopyAddrs(nil)) == 0 {
+			hm.lightHouse.QueryServer(vpnIp)
+		}
+	}
+}
+
 // newOutboundHostInfo creates the initial pending HostInfo for an outbound handshake.
 func newOutboundHostInfo(vpnAddr netip.Addr, remotes *RemoteList) *HostInfo {
-	return &HostInfo{
+	hostinfo := &HostInfo{
 		vpnAddrs: []netip.Addr{vpnAddr},
-		// Attached here so a pending hostinfo never exists without one: SetRemote dereferences
-		// it, and create-tunnel -address can reach SetRemote before the handshake loop runs.
-		remotes: remotes,
 		relayState: RelayState{
 			relays:         nil,
 			relayForByAddr: map[netip.Addr]*Relay{},
 			relayForByIdx:  map[uint32]*Relay{},
 		},
 	}
+	// Attached here so a pending hostinfo never exists without one: SetRemote dereferences
+	// it, and create-tunnel -address can reach SetRemote before the handshake loop runs.
+	hostinfo.SetRemotes(remotes)
+	return hostinfo
 }
 
 // selectInitVersion picks the certificate version for an outbound handshake.

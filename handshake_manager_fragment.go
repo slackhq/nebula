@@ -165,7 +165,7 @@ func (m *kemHandshakeManager) sendOutboundBroadcast(hh *kemHandshake, vpnIp neti
 	if err != nil {
 		return err
 	}
-	hh.hostinfo.remotes.ForEach(m.hm.mainHostMap.GetPreferredRanges(), func(addr netip.AddrPort, _ bool) {
+	hh.hostinfo.GetRemotes().ForEach(m.hm.mainHostMap.GetPreferredRanges(), func(addr netip.AddrPort, _ bool) {
 		err := m.sendFragmented(now, later, func(p []byte) error {
 			return m.hm.outside.WriteTo(p, addr)
 		}, hh.repairOwner())

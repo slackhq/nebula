@@ -195,7 +195,7 @@ func (m *kemHandshakeManager) handleOutbound(retryAttempt outboundRetry, lightho
 func (m *kemHandshakeManager) timeoutHandshake(hh *kemHandshake, vpnIp netip.Addr) {
 	hm := m.hm
 	fields := []any{
-		"udpAddrs", hh.hostinfo.remotes.CopyAddrs(hm.mainHostMap.GetPreferredRanges()),
+		"udpAddrs", hh.hostinfo.GetRemotes().CopyAddrs(hm.mainHostMap.GetPreferredRanges()),
 		"initiatorIndex", hh.hostinfo.localIndexId,
 		"durationNs", time.Since(hh.startTime).Nanoseconds(),
 	}
@@ -237,7 +237,8 @@ func (m *kemHandshakeManager) retryBroadcast(hh *kemHandshake, retryAttempt outb
 	vpnIp := retryAttempt.vpnAddr
 	hostinfo := hh.hostinfo
 
-	remotes := hostinfo.remotes.CopyAddrs(hm.mainHostMap.GetPreferredRanges())
+	hm.refreshRemotes(hostinfo, vpnIp)
+	remotes := hostinfo.GetRemotes().CopyAddrs(hm.mainHostMap.GetPreferredRanges())
 	remotesHaveChanged := !slices.Equal(remotes, hh.lastRemotes)
 
 	// We only care about a lighthouse trigger if we have new remotes to send to.
@@ -427,7 +428,7 @@ func (m *kemHandshakeManager) startHandshake(vpnAddr netip.Addr, cacheCb func(*H
 	m.Unlock()
 	hm.lightHouse.QueryServer(vpnAddr)
 	// If this host came from a static_map hostname its addresses may have moved, retries will pick up anything new
-	hostinfo.remotes.ResolveHostnames()
+	hostinfo.GetRemotes().ResolveHostnames()
 	return hostinfo
 }
 
@@ -695,13 +696,13 @@ func (m *kemHandshakeManager) beginHandshake(via ViaSender, packet []byte, h *he
 		localIndexId:  machine.LocalIndex(),
 		remoteIndexId: machine.RemoteIndex(),
 		vpnAddrs:      vpnAddrs,
-		remotes:       f.lightHouse.QueryCache(vpnAddrs),
 		relayState: RelayState{
 			relays:         nil,
 			relayForByAddr: map[netip.Addr]*Relay{},
 			relayForByIdx:  map[uint32]*Relay{},
 		},
 	}
+	hostinfo.SetRemotes(f.lightHouse.QueryCache(vpnAddrs))
 	hostinfo.setHandshakeExchange(msg1, response)
 	if !via.IsRelayed {
 		hostinfo.SetRemote(via.UdpAddr)
@@ -819,7 +820,7 @@ func (m *kemHandshakeManager) finishResponder(via ViaSender, hh *kemHandshake, h
 		return false
 	}
 
-	hostinfo.remotes.RefreshFromHandshake(hostinfo.vpnAddrs)
+	hostinfo.GetRemotes().RefreshFromHandshake(hostinfo.vpnAddrs)
 	// Don't wait for UpdateWorker
 	if f.lightHouse.IsAnyLighthouseAddr(hostinfo.vpnAddrs) {
 		f.lightHouse.TriggerUpdate()
@@ -1031,7 +1032,7 @@ func (m *kemHandshakeManager) continueAsInitiator(via ViaSender, hh *kemHandshak
 
 		m.deleteHostInfo(hostinfo)
 		m.startHandshake(hostinfo.vpnAddrs[0], func(newHH *HandshakeHostInfo) {
-			newHH.hostinfo.remotes.BlockRemote(via)
+			newHH.hostinfo.GetRemotes().BlockRemote(via)
 			newHH.packetStore = hh.packetStore
 			hh.packetStore = []*cachedPacket{}
 		})
@@ -1091,7 +1092,7 @@ func (m *kemHandshakeManager) continueAsInitiator(via ViaSender, hh *kemHandshak
 
 	hm.flushPacketStore(hostinfo, hh.packetStore)
 
-	hostinfo.remotes.RefreshFromHandshake(vpnAddrs)
+	hostinfo.GetRemotes().RefreshFromHandshake(vpnAddrs)
 	f.metricHandshakes.Update(duration)
 
 	// Don't wait for UpdateWorker

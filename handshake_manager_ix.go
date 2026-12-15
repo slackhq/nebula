@@ -134,7 +134,7 @@ func (m *ixHandshakeManager) startHandshake(vpnAddr netip.Addr, cacheCb func(*Ha
 	m.Unlock()
 	hm.lightHouse.QueryServer(vpnAddr)
 	// If this host came from a static_map hostname its addresses may have moved, retries will pick up anything new
-	hostinfo.remotes.ResolveHostnames()
+	hostinfo.GetRemotes().ResolveHostnames()
 	return hostinfo
 }
 
@@ -172,7 +172,8 @@ func (m *ixHandshakeManager) handleOutbound(r ixRetry, lighthouseTriggered bool)
 
 	hsFields := mLogFields(uint64(hh.machine.MessageIndex()), hh.machine.Subtype())
 
-	remotes := hostinfo.remotes.CopyAddrs(hm.mainHostMap.GetPreferredRanges())
+	hm.refreshRemotes(hostinfo, vpnIp)
+	remotes := hostinfo.GetRemotes().CopyAddrs(hm.mainHostMap.GetPreferredRanges())
 	remotesHaveChanged := !slices.Equal(remotes, hh.lastRemotes)
 
 	// We only care about a lighthouse trigger if we have new remotes to send to.
@@ -193,7 +194,7 @@ func (m *ixHandshakeManager) handleOutbound(r ixRetry, lighthouseTriggered bool)
 
 	// Send the handshake to all known ips, stage 2 takes care of assigning the hostinfo.remote based on the first to reply
 	var sentTo []netip.AddrPort
-	hostinfo.remotes.ForEach(hm.mainHostMap.GetPreferredRanges(), func(addr netip.AddrPort, _ bool) {
+	hostinfo.GetRemotes().ForEach(hm.mainHostMap.GetPreferredRanges(), func(addr netip.AddrPort, _ bool) {
 		hm.messageMetrics.Tx(header.Handshake, hh.machine.Subtype(), 1)
 		err := hm.outside.WriteTo(hh.stage0, addr)
 		if err != nil {
@@ -243,7 +244,7 @@ func (m *ixHandshakeManager) handleOutbound(r ixRetry, lighthouseTriggered bool)
 func (m *ixHandshakeManager) timeoutHandshake(hh *ixOutbound, vpnIp netip.Addr) {
 	hm := m.hm
 	fields := []any{
-		"udpAddrs", hh.hostinfo.remotes.CopyAddrs(hm.mainHostMap.GetPreferredRanges()),
+		"udpAddrs", hh.hostinfo.GetRemotes().CopyAddrs(hm.mainHostMap.GetPreferredRanges()),
 		"initiatorIndex", hh.hostinfo.localIndexId,
 		"durationNs", time.Since(hh.startTime).Nanoseconds(),
 	}
@@ -397,7 +398,7 @@ func (m *ixHandshakeManager) beginHandshake(via ViaSender, packet []byte) {
 	// packet aliases the listener's incoming buffer, so copy msg1 before storing.
 	hostinfo.setHandshakeExchange(bytes.Clone(packet[header.Len:]), response)
 
-	hostinfo.remotes = f.lightHouse.QueryCache(vpnAddrs)
+	hostinfo.SetRemotes(f.lightHouse.QueryCache(vpnAddrs))
 	if !via.IsRelayed {
 		hostinfo.SetRemote(via.UdpAddr)
 	}
@@ -410,7 +411,7 @@ func (m *ixHandshakeManager) beginHandshake(via ViaSender, packet []byte) {
 	}
 
 	m.sendHandshakeResponse(via, response, hostinfo, false)
-	hostinfo.remotes.RefreshFromHandshake(vpnAddrs)
+	hostinfo.GetRemotes().RefreshFromHandshake(vpnAddrs)
 
 	// Don't wait for UpdateWorker
 	if f.lightHouse.IsAnyLighthouseAddr(vpnAddrs) {
@@ -531,7 +532,7 @@ func (m *ixHandshakeManager) continueHandshake(via ViaSender, hh *ixOutbound, pa
 
 		m.deleteOutbound(hh)
 		m.startHandshake(hostinfo.vpnAddrs[0], func(newHH *HandshakeHostInfo) {
-			newHH.hostinfo.remotes.BlockRemote(via)
+			newHH.hostinfo.GetRemotes().BlockRemote(via)
 			newHH.packetStore = hh.packetStore
 			hh.packetStore = []*cachedPacket{}
 		})
@@ -568,7 +569,7 @@ func (m *ixHandshakeManager) continueHandshake(via ViaSender, hh *ixOutbound, pa
 
 	hm.flushPacketStore(hostinfo, hh.packetStore)
 
-	hostinfo.remotes.RefreshFromHandshake(vpnAddrs)
+	hostinfo.GetRemotes().RefreshFromHandshake(vpnAddrs)
 	f.metricHandshakes.Update(duration)
 
 	// Don't wait for UpdateWorker

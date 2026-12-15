@@ -250,7 +250,7 @@ type HostInfo struct {
 	promoteCounter atomic.Uint32
 	remoteIndexId  uint32
 	localIndexId   uint32
-	remotes        *RemoteList
+	remotes        atomic.Pointer[RemoteList]
 
 	// vpnAddrs is a list of vpn addresses assigned to this host that are within our own vpn networks
 	// The host may have other vpn addresses that are outside our
@@ -748,15 +748,17 @@ func (i *HostInfo) TryPromoteBest(preferredRanges []netip.Prefix, ifce *Interfac
 			}
 		}
 
-		i.remotes.ForEach(preferredRanges, func(addr netip.AddrPort, preferred bool) {
-			if remote.IsValid() && (!addr.IsValid() || !preferred) {
-				return
-			}
+		if r := i.GetRemotes(); r != nil {
+			r.ForEach(preferredRanges, func(addr netip.AddrPort, preferred bool) {
+				if remote.IsValid() && (!addr.IsValid() || !preferred) {
+					return
+				}
 
-			// Try to send a test packet to that host, this should
-			// cause it to detect a roaming event and switch remotes
-			ifce.sendTo(header.Test, header.TestRequest, i.ConnectionState, i, addr, []byte(""), make([]byte, 12, 12), make([]byte, mtu))
-		})
+				// Try to send a test packet to that host, this should
+				// cause it to detect a roaming event and switch remotes
+				ifce.sendTo(header.Test, header.TestRequest, i.ConnectionState, i, addr, []byte(""), make([]byte, 12, 12), make([]byte, mtu))
+			})
+		}
 	}
 
 	// Re query our lighthouses for new remotes occasionally
@@ -843,12 +845,24 @@ func (i *HostInfo) GetRemote() netip.AddrPort {
 	return netip.AddrPort{}
 }
 
+// GetRemotes returns the current RemoteList for this hostinfo.
+func (i *HostInfo) GetRemotes() *RemoteList {
+	return i.remotes.Load()
+}
+
+// SetRemotes atomically replaces the RemoteList for this hostinfo.
+func (i *HostInfo) SetRemotes(r *RemoteList) {
+	i.remotes.Store(r)
+}
+
 // TODO: Maybe use ViaSender here?
 func (i *HostInfo) SetRemote(remote netip.AddrPort) {
 	// We copy here because we likely got this remote from a source that reuses the object
 	if i.GetRemote() != remote {
 		i.remote.Store(&remote)
-		i.remotes.LearnRemote(i.vpnAddrs[0], remote)
+		if r := i.GetRemotes(); r != nil {
+			r.LearnRemote(i.vpnAddrs[0], remote)
+		}
 	}
 }
 

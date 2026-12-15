@@ -3,6 +3,7 @@ package nebula
 import (
 	"log/slog"
 	"net/netip"
+	"sync"
 	"testing"
 	"time"
 
@@ -347,17 +348,17 @@ func Test_PendingHandshakeHasRemotes(t *testing.T) {
 	remote := netip.MustParseAddrPort("192.168.1.9:4242")
 
 	hi := hm.StartHandshake(vpnIp, func(hh *HandshakeHostInfo) {
-		require.NotNil(t, hh.hostinfo.remotes, "a pending handshake must never be without its RemoteList")
+		require.NotNil(t, hh.hostinfo.GetRemotes(), "a pending handshake must never be without its RemoteList")
 		hh.hostinfo.SetRemote(remote)
 	})
-	assert.Contains(t, hi.remotes.CopyAddrs(preferredRanges), remote, "the handshake must be sent to the supplied remote")
+	assert.Contains(t, hi.GetRemotes().CopyAddrs(preferredRanges), remote, "the handshake must be sent to the supplied remote")
 	assert.Equal(t, remote, hi.GetRemote())
 
 	// A RemoteList keeps one learned address per host, so a second remote replaces the
 	// first — the same behaviour change-remote has on an established tunnel.
 	other := netip.MustParseAddrPort("192.168.1.10:4242")
 	hi.SetRemote(other)
-	assert.Equal(t, []netip.AddrPort{other}, hi.remotes.CopyAddrs(preferredRanges))
+	assert.Equal(t, []netip.AddrPort{other}, hi.GetRemotes().CopyAddrs(preferredRanges))
 	assert.Equal(t, other, hi.GetRemote())
 }
 
@@ -379,8 +380,8 @@ func newRemotesRaceFixture(t *testing.T, vpnAddr netip.Addr) (*HandshakeManager,
 		vpnAddrs:      []netip.Addr{vpnAddr},
 		localIndexId:  1,
 		remoteIndexId: 101,
-		remotes:       lh.QueryCache([]netip.Addr{vpnAddr}),
 	}
+	established.SetRemotes(lh.QueryCache([]netip.Addr{vpnAddr}))
 	mainHM.Lock()
 	mainHM.unlockedAddHostInfo(established, f)
 	mainHM.Unlock()
@@ -396,6 +397,62 @@ func Test_CloseTunnelEvictsWithoutPendingHandshake(t *testing.T) {
 	f.closeTunnel(established)
 	assert.NotContains(t, f.hostMap.Hosts, vpnAddr)
 	assert.NotContains(t, f.lightHouse.addrMap, vpnAddr)
+}
+
+func TestHandshakeManagerRefreshRemotes(t *testing.T) {
+	l := test.NewLogger()
+	ip := netip.MustParseAddr("172.1.1.2")
+	addr := netip.MustParseAddrPort("192.0.2.7:4242")
+
+	lh := newTestLighthouse()
+	lh.addrMap[ip] = NewRemoteList([]netip.Addr{ip}, nil)
+	hm := NewHandshakeManager(l, newHostMap(l), lh, &udp.NoopConn{}, defaultHandshakeConfig)
+	hostinfo := &HostInfo{vpnAddrs: []netip.Addr{ip}}
+
+	hm.refreshRemotes(hostinfo, ip)
+	first := hostinfo.GetRemotes()
+	require.NotNil(t, first)
+	hm.refreshRemotes(hostinfo, ip)
+	assert.Same(t, first, hostinfo.GetRemotes())
+
+	// Evict the cached list as closeTunnel does, then learn a new address on a
+	// fresh list; refreshRemotes must switch the pending handshake to it.
+	lh.DeleteVpnAddrs([]netip.Addr{ip})
+	lh.QueryCache([]netip.Addr{ip}).LearnRemote(ip, addr)
+
+	hm.refreshRemotes(hostinfo, ip)
+	assert.NotSame(t, first, hostinfo.GetRemotes())
+	assert.Contains(t, hostinfo.GetRemotes().CopyAddrs(nil), addr)
+
+	// Drain any earlier query, then evict again so the replacement list is empty.
+	for len(lh.queryChan) > 0 {
+		<-lh.queryChan
+	}
+	lh.DeleteVpnAddrs([]netip.Addr{ip})
+	hm.refreshRemotes(hostinfo, ip)
+
+	select {
+	case queried := <-lh.queryChan:
+		assert.Equal(t, ip, queried)
+	default:
+		t.Fatal("expected refreshRemotes to trigger QueryServer when replacement RemoteList is empty")
+	}
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for range 200 {
+			hostinfo.SetRemotes(NewRemoteList([]netip.Addr{ip}, nil))
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for range 200 {
+			_ = hostinfo.GetRemotes().CopyAddrs(nil)
+		}
+	}()
+	wg.Wait()
 }
 
 func TestECMPGateways(t *testing.T) {
@@ -434,7 +491,7 @@ func TestEndedAttemptRetryIgnored(t *testing.T) {
 			var hh *HandshakeHostInfo
 			hm.StartHandshake(vpnAddr, func(h *HandshakeHostInfo) {
 				hh = h
-				h.hostinfo.remotes.LearnRemote(vpnAddr, remote)
+				h.hostinfo.GetRemotes().LearnRemote(vpnAddr, remote)
 			})
 			return hh
 		}
@@ -603,8 +660,8 @@ func TestContinueAsResponderRemoteAllowList(t *testing.T) {
 		localIndexId:  22,
 		remoteIndexId: 11,
 		vpnAddrs:      []netip.Addr{peer},
-		remotes:       hm.lightHouse.QueryCache([]netip.Addr{peer}),
 	}
+	hostinfo.SetRemotes(hm.lightHouse.QueryCache([]netip.Addr{peer}))
 	hostinfo.setHandshakeExchange(msg1[header.Len:], nil)
 	hostinfo.SetRemote(initialRemote)
 

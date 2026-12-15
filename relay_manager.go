@@ -62,7 +62,7 @@ func (rm *relayManager) GetUseRelays() bool {
 func (rm *relayManager) StartRelays(f *Interface, vpnIp netip.Addr, hostinfo *HostInfo, lastRelays *[]netip.Addr, send func(func([]byte) error) error) {
 	var relays []netip.Addr
 	if rm.GetUseRelays() {
-		relays = hostinfo.remotes.CopyRelays()
+		relays = hostinfo.GetRemotes().CopyRelays()
 	}
 	if len(relays) == 0 {
 		*lastRelays = nil
