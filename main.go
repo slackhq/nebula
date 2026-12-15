@@ -277,6 +277,7 @@ func Main(c *config.C, configTest bool, buildVersion string, l *slog.Logger, dev
 		tryInterval:    tryInterval,
 		retries:        int64(c.GetInt("handshakes.retries", DefaultHandshakeRetries)),
 		triggerBuffer:  c.GetInt("handshakes.trigger_buffer", DefaultHandshakeTriggerBuffer),
+		cachedPackets:  c.GetInt("handshakes.cached_packets", DefaultHandshakeCachedPackets),
 		fragment:       fragmentCfg,
 		messageMetrics: messageMetrics,
 	}
@@ -367,7 +368,7 @@ func Main(c *config.C, configTest bool, buildVersion string, l *slog.Logger, dev
 			r.RestartRequiredIfChanged(
 				"routines", "tun.routines", "listen.routines", "firewall.conntrack.routine_cache_timeout",
 				"listen.port", "listen.host", "stats.message_metrics",
-				"handshakes.try_interval", "handshakes.retries", "handshakes.trigger_buffer",
+				"handshakes.try_interval", "handshakes.retries", "handshakes.trigger_buffer", "handshakes.cached_packets",
 				"tun.drop_local_broadcast", "tun.drop_multicast",
 			)
 			r.RestartRequiredIfChanged(osStartupOnlyKeys...)
