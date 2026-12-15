@@ -199,10 +199,12 @@ func (p *Punchy) SendPunchToAll(hostinfo *HostInfo) {
 }
 
 func (p *Punchy) sendPunchToAllRemotes(hostinfo *HostInfo) {
-	hostinfo.remotes.ForEach(p.hm.GetPreferredRanges(), func(addr netip.AddrPort, preferred bool) {
-		p.metricPunchyTx.Inc(1)
-		p.punchConn.WriteTo([]byte{1}, addr)
-	})
+	if r := hostinfo.GetRemotes(); r != nil {
+		r.ForEach(p.hm.GetPreferredRanges(), func(addr netip.AddrPort, preferred bool) {
+			p.metricPunchyTx.Inc(1)
+			p.punchConn.WriteTo([]byte{1}, addr)
+		})
+	}
 }
 
 // Start wires the runtime dependencies and spawns the scheduler worker.

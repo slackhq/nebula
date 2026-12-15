@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Pending handshakes now refresh their cached `RemoteList` from the lighthouse on each broadcast retry so a concurrent tunnel close (`DeleteVpnAddrs`) no longer leaves an in-flight handshake retrying against an orphaned empty remote list.
+
 ### Removed
 
 - Removed the deprecated boringcrypto builds (`make bin-boringcrypto`, `make release-boringcrypto`). Use the native

@@ -46,7 +46,6 @@ func TestControl_GetHostInfoByVpnIp(t *testing.T) {
 
 	crt := &dummyCert{}
 	hi := &HostInfo{
-		remotes: remotes,
 		ConnectionState: &ConnectionState{
 			peerCert: &cert.CachedCertificate{Certificate: crt},
 		},
@@ -59,6 +58,7 @@ func TestControl_GetHostInfoByVpnIp(t *testing.T) {
 			relayForByIdx:  map[uint32]*Relay{},
 		},
 	}
+	hi.SetRemotes(remotes)
 	hi.remote.Store(&remote1)
 	hm.unlockedAddHostInfo(hi, &Interface{})
 
@@ -66,7 +66,6 @@ func TestControl_GetHostInfoByVpnIp(t *testing.T) {
 	assert.True(t, ok)
 
 	hi2 := &HostInfo{
-		remotes: remotes,
 		ConnectionState: &ConnectionState{
 			peerCert: nil,
 		},
@@ -79,6 +78,7 @@ func TestControl_GetHostInfoByVpnIp(t *testing.T) {
 			relayForByIdx:  map[uint32]*Relay{},
 		},
 	}
+	hi2.SetRemotes(remotes)
 	hi2.remote.Store(&remote1)
 	hm.unlockedAddHostInfo(hi2, &Interface{})
 
