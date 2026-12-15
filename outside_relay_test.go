@@ -227,9 +227,9 @@ func TestRelayBatchRemovedTarget(t *testing.T) {
 				case "host":
 					delete(p.f.hostMap.Hosts, p.target.vpnAddrs[0])
 				case "relay":
-					delete(p.target.relayState.relayForByAddr, p.source.vpnAddrs[0])
+					delete(p.target.relayState.forwardingByAddr, p.source.vpnAddrs[0])
 				case "disestablished":
-					p.target.relayState.UpdateRelayForByIpState(p.source.vpnAddrs[0], Disestablished)
+					p.target.relayState.UpdateForwardingByIpState(p.source.vpnAddrs[0], Disestablished)
 				}
 				r(p.source.GetRemote(), removed)
 				flush()

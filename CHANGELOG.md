@@ -11,6 +11,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Hosts with `relay.am_relay: true` may now also use and advertise `relay.relays` when `relay.use_relays` is enabled. Relay chains remain prevented because `CreateRelayRequest` only forwards to peers with a direct tunnel.
 
+### Fixed
+
+- Separate terminal and forwarding relay address maps in `RelayState` so mutual relay hosts do not collide or drop forwarded traffic when a peer appears in both roles on the same `HostInfo`.
+
 ### Removed
 
 - Removed the deprecated boringcrypto builds (`make bin-boringcrypto`, `make release-boringcrypto`). Use the native

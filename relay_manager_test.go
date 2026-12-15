@@ -4,12 +4,15 @@ import (
 	"bytes"
 	"log/slog"
 	"net/netip"
+	"sync"
 	"testing"
 
+	"github.com/flynn/noise"
 	"github.com/gaissmai/bart"
 	"github.com/slackhq/nebula/cert"
 	"github.com/slackhq/nebula/config"
 	"github.com/slackhq/nebula/test"
+	"github.com/slackhq/nebula/udp"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -147,7 +150,7 @@ func TestHandleCreateRelayRequestRejectsSpoofedFrom(t *testing.T) {
 		}
 	}
 
-	r, ok := target.relayState.QueryRelayForByIp(victimAddr)
+	r, ok := target.relayState.QueryForwardingByIp(victimAddr)
 	require.True(t, ok)
 	assert.Equal(t, Established, r.State, "victim's relay must not be reset by a request from another peer")
 	assert.Len(t, hm.Relays, relaysBefore, "spoofed requests must not allocate relay entries")
@@ -167,4 +170,102 @@ func TestRelayManager_amRelayKeepsUseRelays(t *testing.T) {
 	require.NoError(t, c.ReloadConfigString("relay:\n  am_relay: true\n  use_relays: false\n").Err)
 	assert.True(t, rm.GetAmRelay())
 	assert.False(t, rm.GetUseRelays())
+}
+
+// TestTerminalAndForwardingCoexistSamePeer verifies that a host acting both as
+// a relay and as a relay client can hold a Terminal relay and a Forwarding half
+// for the same PeerAddr on the same HostInfo without overwriting each other.
+func TestTerminalAndForwardingCoexistSamePeer(t *testing.T) {
+	l := test.NewLogger()
+	hm := newHostMap(l)
+	rm := &relayManager{l: l, hostmap: hm}
+	rm.amRelay.Store(true)
+	rm.useRelays.Store(true)
+
+	self := netip.MustParseAddr("10.128.0.10")
+	addrA := netip.MustParseAddr("10.128.0.11")
+	addrB := netip.MustParseAddr("10.128.0.12")
+
+	newPeer := func(addr netip.Addr, localIdx uint32, remote string, keyID byte) *HostInfo {
+		h := &HostInfo{
+			vpnAddrs:     []netip.Addr{addr},
+			localIndexId: localIdx,
+			remotes:      NewRemoteList([]netip.Addr{addr}, nil),
+			ConnectionState: &ConnectionState{
+				eKey:   relayBatchKey(noise.CipherChaChaPoly, keyID),
+				dKey:   relayBatchKey(noise.CipherChaChaPoly, keyID),
+				window: NewBits(ReplayWindow),
+			},
+			relayState: RelayState{
+				relayForByAddr: map[netip.Addr]*Relay{},
+				relayForByIdx:  map[uint32]*Relay{},
+			},
+		}
+		h.SetRemote(netip.MustParseAddrPort(remote))
+		hm.Hosts[addr] = h
+		hm.Indexes[localIdx] = h
+		return h
+	}
+
+	a := newPeer(addrA, 101, "192.0.2.11:4242", 1)
+	b := newPeer(addrB, 102, "192.0.2.12:4242", 2)
+
+	tbl := new(bart.Lite)
+	tbl.Insert(netip.PrefixFrom(self, self.BitLen()))
+	f := &Interface{
+		l:               l,
+		hostMap:         hm,
+		myVpnAddrsTable: tbl,
+		myVpnAddrs:      []netip.Addr{self},
+		relayManager:    rm,
+		writers:         []udp.Conn{&relayBatchConn{}},
+		messageMetrics:  newMessageMetrics(),
+	}
+	f.connectionManager = &connectionManager{intf: f, relayUsed: map[uint32]struct{}{}, relayUsedLock: &sync.RWMutex{}}
+
+	// 1. Self holds an Established Terminal relay to B via A (peerAddr=B on HostInfo A).
+	termIdx, err := AddRelay(l, a, hm, addrB, new(uint32), TerminalType, Established)
+	require.NoError(t, err)
+
+	// 2. A asks Self to forward traffic A -> B (Forwarding halves on A under B and on B under A).
+	reqFwd := &NebulaControl{
+		Type:                NebulaControl_CreateRelayRequest,
+		InitiatorRelayIndex: 7001,
+		RelayFromAddr:       netAddrToProtoAddr(addrA),
+		RelayToAddr:         netAddrToProtoAddr(addrB),
+	}
+	rm.handleCreateRelayRequest(cert.Version2, a, f, reqFwd)
+
+	term, ok := a.relayState.QueryRelayForByIp(addrB)
+	require.True(t, ok, "terminal relay to B via A must survive forwarding request A -> B")
+	assert.Equal(t, termIdx, term.LocalIndex)
+	assert.Equal(t, TerminalType, term.Type)
+
+	fwdA, ok := a.relayState.QueryForwardingByIp(addrB)
+	require.True(t, ok, "forwarding half on A for B must be installed")
+	assert.Equal(t, ForwardingType, fwdA.Type)
+	assert.NotEqual(t, termIdx, fwdA.LocalIndex)
+
+	fwdB, ok := b.relayState.QueryForwardingByIp(addrA)
+	require.True(t, ok, "forwarding half on B for A must be installed")
+	assert.Equal(t, ForwardingType, fwdB.Type)
+
+	// 3. B forwards a Terminal request for A -> Self (target == self, arrived via B):
+	//    Terminal entry on B under A must not overwrite the Forwarding half on B under A.
+	reqTerm := &NebulaControl{
+		Type:                NebulaControl_CreateRelayRequest,
+		InitiatorRelayIndex: 8002,
+		RelayFromAddr:       netAddrToProtoAddr(addrA),
+		RelayToAddr:         netAddrToProtoAddr(self),
+	}
+	rm.handleCreateRelayRequest(cert.Version2, b, f, reqTerm)
+
+	termB, ok := b.relayState.QueryRelayForByIp(addrA)
+	require.True(t, ok, "terminal relay from A via B must be installed")
+	assert.Equal(t, TerminalType, termB.Type)
+	assert.Equal(t, Established, termB.State)
+
+	fwdBAfter, ok := b.relayState.QueryForwardingByIp(addrA)
+	require.True(t, ok, "forwarding half on B for A must survive terminal request A -> Self via B")
+	assert.Equal(t, fwdB.LocalIndex, fwdBAfter.LocalIndex)
 }
