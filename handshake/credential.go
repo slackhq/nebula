@@ -66,6 +66,9 @@ func curveToKEM(curve cert.Curve) (noise.KEM, error) {
 func curveToDHFunc(curve cert.Curve, pkcs11 bool) (noise.DHFunc, error) {
 	switch curve {
 	case cert.Curve_CURVE25519:
+		if pkcs11 {
+			return nil, fmt.Errorf("curve %s is not supported with PKCS#11 keys", curve)
+		}
 		return noise.DH25519, nil
 	case cert.Curve_P256:
 		if pkcs11 {
@@ -95,7 +98,7 @@ func newCredential(c cert.Certificate, privateKey []byte, cipher noise.CipherFun
 	}
 	if curve.KEM() {
 		if pkcs11 {
-			return nil, fmt.Errorf("%s is not supported with PKCS#11 keys", curve)
+			return nil, fmt.Errorf("curve %s is not supported with PKCS#11 keys", curve)
 		}
 		kem, err := curveToKEM(curve)
 		if err != nil {
