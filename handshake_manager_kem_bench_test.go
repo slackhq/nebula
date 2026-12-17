@@ -62,7 +62,7 @@ func newBenchHybridManager(b *testing.B, ca cert.Certificate, cs *CertState, blo
 
 func makeBenchCertState(b *testing.B, curve cert.Curve, ca cert.Certificate, caKey []byte, name, cidr string) (*CertState, cert.Certificate) {
 	b.Helper()
-	c, _, keyPEM, _ := cert_test.NewTestCert(cert.Version2, curve, ca, caKey, name, time.Time{}, time.Time{}, []netip.Prefix{netip.MustParsePrefix(cidr)}, nil, nil)
+	c, _, keyPEM, _ := cert_test.NewTestCert(cert.Version2, curve, ca, caKey, name, ca.NotBefore(), ca.NotAfter(), []netip.Prefix{netip.MustParsePrefix(cidr)}, nil, nil)
 	key, _, parsedCurve, err := cert.UnmarshalPrivateKeyFromPEM(keyPEM)
 	require.NoError(b, err)
 	cs, err := newCertState(cert.Version2, nil, c, false, parsedCurve, key, "aes")
@@ -113,7 +113,8 @@ func BenchmarkKEMMsg1Reject(b *testing.B) {
 
 	for _, tc := range curves {
 		b.Run(tc.name, func(b *testing.B) {
-			ca, _, caKey, _ := cert_test.NewTestCaCert(cert.Version2, tc.curve, time.Time{}, time.Time{}, nil, nil, nil)
+			now := time.Now()
+			ca, _, caKey, _ := cert_test.NewTestCaCert(cert.Version2, tc.curve, now.Add(-time.Minute), now.Add(time.Hour), nil, nil, nil)
 			respCS, _ := makeBenchCertState(b, tc.curve, ca, caKey, "responder", "10.0.0.1/24")
 			initCS, initCert := makeBenchCertState(b, tc.curve, ca, caKey, "initiator", "10.0.0.2/24")
 

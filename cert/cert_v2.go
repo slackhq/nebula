@@ -344,14 +344,20 @@ func (c *certificateV2) fromTBSCertificate(t *TBSCertificate) error {
 	}
 	c.curve = t.Curve
 	c.publicKey = t.PublicKey
-	return c.validate()
+	return c.validate(true)
 }
 
-func (c *certificateV2) validate() error {
+func (c *certificateV2) validate(checkPublicKeyValid bool) error {
 	// Only check the public key if we know the curve. A certificate with an unknown curve must still parse, callers
 	// reject it later with CheckKnownCurve.
-	if ci := curves[c.curve]; ci != nil && !ci.checkPublicKey(c.details.isCA, c.publicKey) {
-		return ErrInvalidPublicKey
+	if ci := curves[c.curve]; ci != nil {
+		if checkPublicKeyValid || c.details.isCA {
+			if !ci.checkPublicKey(c.details.isCA, c.publicKey) {
+				return ErrInvalidPublicKey
+			}
+		} else if len(c.publicKey) != ci.publicKeySize {
+			return ErrInvalidPublicKey
+		}
 	}
 
 	// Mirror the name and group rules in unmarshalDetails so signing fails instead of producing an unparseable certificate
@@ -541,7 +547,17 @@ func (d *detailsV2) Marshal() ([]byte, error) {
 	return b.Bytes()
 }
 
-func unmarshalCertificateV2(b []byte, publicKey []byte, curve Curve) (*certificateV2, error) {
+type HandshakeData struct {
+	publicKey     []byte
+	expectedCurve Curve
+	validated     bool // caller already validated publicKey as a host key for expectedCurve
+}
+
+func unmarshalCertificateV2(b []byte, hs *HandshakeData) (*certificateV2, error) {
+	if hs != nil && len(hs.publicKey) == 0 {
+		return nil, ErrNoPeerStaticKey
+	}
+
 	l := len(b)
 	if l == 0 || l > MaxCertificateSize {
 		return nil, ErrBadFormat
@@ -559,23 +575,30 @@ func unmarshalCertificateV2(b []byte, publicKey []byte, curve Curve) (*certifica
 		return nil, ErrBadFormat
 	}
 
-	//Maybe grab the curve
+	// Maybe grab the curve. Standalone certs default to curve25519 per cert_v2.asn1;
+	// handshake certs default to the handshake's curve.
+	defaultCurve := Curve_CURVE25519
+	if hs != nil {
+		defaultCurve = hs.expectedCurve
+	}
 	var rawCurve byte
-	if !readOptionalASN1Byte(&input, &rawCurve, TagCertCurve, byte(curve)) {
+	if !readOptionalASN1Byte(&input, &rawCurve, TagCertCurve, byte(defaultCurve)) {
 		return nil, ErrBadFormat
 	}
-	curve = Curve(rawCurve)
+	curve := Curve(rawCurve)
 
 	// Maybe grab the public key
 	var rawPublicKey cryptobyte.String
-	if len(publicKey) > 0 {
-		// If a public key is passed in, then the handshake certificate must
-		// not have a public key present
+	if hs != nil {
+		// Handshake certificates must not have a public key present
 		if input.PeekASN1Tag(TagCertPublicKey) {
 			return nil, ErrCertPubkeyPresent
 		}
-		rawPublicKey = make(cryptobyte.String, len(publicKey))
-		copy(rawPublicKey, publicKey)
+		if curve != hs.expectedCurve {
+			return nil, ErrUnexpectedCurve
+		}
+		rawPublicKey = make(cryptobyte.String, len(hs.publicKey))
+		copy(rawPublicKey, hs.publicKey)
 	} else if !input.ReadOptionalASN1(&rawPublicKey, nil, TagCertPublicKey) {
 		return nil, ErrBadFormat
 	}
@@ -604,7 +627,7 @@ func unmarshalCertificateV2(b []byte, publicKey []byte, curve Curve) (*certifica
 		signature:  rawSignature,
 	}
 
-	err = c.validate()
+	err = c.validate(hs == nil || !hs.validated)
 	if err != nil {
 		return nil, err
 	}

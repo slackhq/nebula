@@ -162,7 +162,7 @@ func TestCertificateV2_SignRejectsUnparseable(t *testing.T) {
 	require.NoError(t, err)
 	b, err := c.Marshal()
 	require.NoError(t, err)
-	_, err = unmarshalCertificateV2(b, nil, Curve_CURVE25519)
+	_, err = unmarshalCertificateV2(b, nil)
 	require.NoError(t, err)
 
 	tbs = newTBS()

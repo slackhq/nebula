@@ -49,7 +49,7 @@ func TestCertificateV2_Marshal(t *testing.T) {
 	require.NoError(t, err)
 	//t.Log("Cert size:", len(b))
 
-	nc2, err := unmarshalCertificateV2(b, nil, Curve_CURVE25519)
+	nc2, err := unmarshalCertificateV2(b, nil)
 	require.NoError(t, err)
 
 	assert.Equal(t, Version2, nc.Version())
@@ -114,15 +114,15 @@ func TestCertificateV2_Unmarshal(t *testing.T) {
 	require.NoError(t, err)
 
 	// Cert must not have a pubkey if one is passed in as an argument
-	_, err = unmarshalCertificateV2(certWithPubkey, pubKey, Curve_CURVE25519)
+	_, err = unmarshalCertificateV2(certWithPubkey, &HandshakeData{publicKey: pubKey, expectedCurve: Curve_CURVE25519})
 	require.ErrorIs(t, err, ErrCertPubkeyPresent)
 
 	// Certs must have pubkeys
-	_, err = unmarshalCertificateV2(certWithoutPubkey, nil, Curve_CURVE25519)
+	_, err = unmarshalCertificateV2(certWithoutPubkey, nil)
 	require.ErrorIs(t, err, ErrBadFormat)
 
 	// Ensure proper unmarshal if a pubkey is passed in
-	nc2, err := unmarshalCertificateV2(certWithoutPubkey, pubKey, Curve_CURVE25519)
+	nc2, err := unmarshalCertificateV2(certWithoutPubkey, &HandshakeData{publicKey: pubKey, expectedCurve: Curve_CURVE25519})
 	require.NoError(t, err)
 
 	assert.Equal(t, nc.PublicKey(), nc2.PublicKey())
@@ -334,7 +334,7 @@ func TestCertificateV2_Copy(t *testing.T) {
 
 func TestUnmarshalCertificateV2(t *testing.T) {
 	data := []byte("\x98\x00\x00")
-	_, err := unmarshalCertificateV2(data, nil, Curve_CURVE25519)
+	_, err := unmarshalCertificateV2(data, nil)
 	require.EqualError(t, err, "bad wire format")
 }
 
@@ -346,7 +346,7 @@ func TestUnmarshalCertificateV2_UnknownCurve(t *testing.T) {
 	require.NoError(t, err)
 
 	// It still parses so tools can show it, it is refused where it would be used
-	got, err := unmarshalCertificateV2(b, nil, Curve_CURVE25519)
+	got, err := unmarshalCertificateV2(b, nil)
 	require.NoError(t, err)
 	assert.Equal(t, Curve(9), got.Curve())
 
@@ -396,4 +396,70 @@ func TestCertificateV2_marshalForSigningStability(t *testing.T) {
 	b, err := nc.marshalForSigning()
 	require.NoError(t, err)
 	assert.Equal(t, expectedForSigning, b)
+}
+
+func TestRecombineValidatedKey(t *testing.T) {
+	ca, _, caKey, _ := NewTestCaCert(Version2, Curve_MLKEM1024_MLDSA87, time.Time{}, time.Time{}, nil, nil, nil)
+	c, pub, _, _ := NewTestCert(Version2, Curve_MLKEM1024_MLDSA87, ca, caKey, "host", time.Time{}, time.Time{}, []netip.Prefix{mustParsePrefixUnmapped("10.0.0.2/24")}, nil, nil)
+
+	hsBytes, err := c.MarshalForHandshakes()
+	require.NoError(t, err)
+	fullBytes, err := c.Marshal()
+	require.NoError(t, err)
+
+	// Valid host cert matches Recombine identically.
+	want, err := Recombine(Version2, hsBytes, pub, Curve_MLKEM1024_MLDSA87)
+	require.NoError(t, err)
+	got, err := RecombineValidatedKey(Version2, hsBytes, pub, Curve_MLKEM1024_MLDSA87)
+	require.NoError(t, err)
+	assert.Equal(t, want, got)
+
+	// Skips host checkPublicKey when caller vouched for the key on the matching curve.
+	badKey := make([]byte, len(pub))
+	for i := range badKey {
+		badKey[i] = 0xff
+	}
+	_, err = Recombine(Version2, hsBytes, badKey, Curve_MLKEM1024_MLDSA87)
+	require.ErrorIs(t, err, ErrInvalidPublicKey)
+	got, err = RecombineValidatedKey(Version2, hsBytes, badKey, Curve_MLKEM1024_MLDSA87)
+	require.NoError(t, err)
+	assert.Equal(t, badKey, got.PublicKey())
+
+	// Still enforces all other invariants: nil/empty inputs, embedded pubkey, key length / curve mismatch, CA certs.
+	_, err = RecombineValidatedKey(Version2, hsBytes, nil, Curve_MLKEM1024_MLDSA87)
+	require.ErrorIs(t, err, ErrNoPeerStaticKey)
+	_, err = RecombineValidatedKey(Version2, fullBytes, []byte{}, Curve_MLKEM1024_MLDSA87)
+	require.ErrorIs(t, err, ErrNoPeerStaticKey)
+	_, err = RecombineValidatedKey(Version2, nil, pub, Curve_MLKEM1024_MLDSA87)
+	require.ErrorIs(t, err, ErrNoPayload)
+	_, err = RecombineValidatedKey(Version2, fullBytes, pub, Curve_MLKEM1024_MLDSA87)
+	require.ErrorIs(t, err, ErrCertPubkeyPresent)
+	_, err = RecombineValidatedKey(Version2, hsBytes, badKey, Curve_P384_MLKEM1024_MLDSA87)
+	require.ErrorIs(t, err, ErrInvalidPublicKey)
+
+	// Embedded pubkeys always run full validation when unmarshaled without HandshakeData.
+	badEmbedded := c.Copy().(*certificateV2)
+	badEmbedded.publicKey = badKey
+	badEmbeddedBytes, err := badEmbedded.Marshal()
+	require.NoError(t, err)
+	_, err = unmarshalCertificateV2(badEmbeddedBytes, nil)
+	require.ErrorIs(t, err, ErrInvalidPublicKey)
+
+	// Explicit TagCertCurve mismatch returns early with a curve mismatch error before key validation.
+	curveTagged := c.Copy().(*certificateV2)
+	curveTagged.publicKey = nil
+	curveTaggedBytes, err := curveTagged.Marshal()
+	require.NoError(t, err)
+	_, err = RecombineValidatedKey(Version2, curveTaggedBytes, badKey, Curve_P384_MLKEM1024_MLDSA87)
+	require.ErrorIs(t, err, ErrUnexpectedCurve)
+
+	// Explicit TagCertCurve matching the expected curve succeeds.
+	got, err = RecombineValidatedKey(Version2, curveTaggedBytes, pub, Curve_MLKEM1024_MLDSA87)
+	require.NoError(t, err)
+	assert.Equal(t, want, got)
+
+	caHSBytes, err := ca.MarshalForHandshakes()
+	require.NoError(t, err)
+	_, err = RecombineValidatedKey(Version2, caHSBytes, pub, Curve_MLKEM1024_MLDSA87)
+	require.ErrorIs(t, err, ErrInvalidPublicKey, "CA cert must still run full signing public key validation")
 }

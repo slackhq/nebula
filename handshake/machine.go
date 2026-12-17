@@ -446,10 +446,14 @@ func (m *Machine) validateCert(payload Payload) error {
 		m.failed = true
 		return fmt.Errorf("%w: %v", ErrNoCredential, m.myVersion)
 	}
-	// On ML-KEM patterns PeerStatic is the composite key, KEM || DH, laid out
-	// as a hybrid curve's certificate lays it out.
+	// On ML-KEM patterns PeerStatic is the composite key, KEM || DH, laid out as a hybrid curve's certificate lays it out.
+	// ReadMessage already parsed and validated it via KEM.parsePublicKey, so skip redundant key validation.
 	peerStatic := m.hs.PeerStatic()
-	rc, err := cert.Recombine(
+	recombine := cert.Recombine
+	if cred.WithKEM() {
+		recombine = cert.RecombineValidatedKey
+	}
+	rc, err := recombine(
 		cert.Version(payload.CertVersion),
 		payload.Cert,
 		peerStatic,
