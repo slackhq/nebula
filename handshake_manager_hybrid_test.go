@@ -565,11 +565,7 @@ func TestHybridForgedMsg2(t *testing.T) {
 	fakeDK, err := mlkem.GenerateKey768()
 	require.NoError(t, err)
 	forgedPriv := append(fakeDK.Bytes(), respPriv[mlkem.SeedSize:]...)
-	ncs, err := newCipherSuite(cert.Curve_Ed25519_MLKEM768_MLDSA65, false, "aes", false)
-	require.NoError(t, err)
-	respHSBytes, err := respCert.MarshalForHandshakes()
-	require.NoError(t, err)
-	attackerCred, err := handshake.NewCredential(respCert, respHSBytes, forgedPriv, ncs)
+	attackerCred, err := handshake.NewCredential(respCert, forgedPriv, noiseutil.CipherAESGCM)
 	require.NoError(t, err)
 
 	pool := cert.NewCAPool()

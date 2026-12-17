@@ -17,47 +17,44 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestNewCipherSuite(t *testing.T) {
+func TestCipherFunc(t *testing.T) {
 	tests := []struct {
 		name            string
 		curve           cert.Curve
 		cipher          string
 		fips140Enforced bool
 		wantErr         string
-		// wantName is the full expected CipherSuite name (<DH>_<Cipher>_<Hash>),
-		// only checked when wantErr is empty. Asserting the whole name makes both
-		// the curve and cipher selection load-bearing.
-		wantName string
+		wantName        string
 	}{
 		{
-			name:     "curve25519 aesgcm, not enforced",
+			name:     "curve25519 aes, not enforced",
 			curve:    cert.Curve_CURVE25519,
-			cipher:   "aesgcm",
-			wantName: "25519_AESGCM_SHA256",
+			cipher:   "aes",
+			wantName: "AESGCM",
 		},
 		{
 			name:     "curve25519 chachapoly, not enforced",
 			curve:    cert.Curve_CURVE25519,
 			cipher:   "chachapoly",
-			wantName: "25519_ChaChaPoly_SHA256",
+			wantName: "ChaChaPoly",
 		},
 		{
-			name:     "p256 aesgcm, not enforced",
+			name:     "p256 aes, not enforced",
 			curve:    cert.Curve_P256,
-			cipher:   "aesgcm",
-			wantName: "P256_AESGCM_SHA256",
+			cipher:   "aes",
+			wantName: "AESGCM",
 		},
 		{
-			name:            "p256 aesgcm, enforced is allowed",
+			name:            "p256 aes, enforced is allowed",
 			curve:           cert.Curve_P256,
-			cipher:          "aesgcm",
+			cipher:          "aes",
 			fips140Enforced: true,
-			wantName:        "P256_AESGCM_SHA256",
+			wantName:        "AESGCM",
 		},
 		{
 			name:            "curve25519 rejected when enforced",
 			curve:           cert.Curve_CURVE25519,
-			cipher:          "aesgcm",
+			cipher:          "aes",
 			fips140Enforced: true,
 			wantErr:         "pki: use of CURVE25519 is not allowed in FIPS 140-only mode",
 		},
@@ -81,24 +78,17 @@ func TestNewCipherSuite(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			cs, err := newCipherSuite(tt.curve, false, tt.cipher, tt.fips140Enforced)
+			cf, err := cipherFunc(tt.curve, tt.cipher, tt.fips140Enforced)
 			if tt.wantErr != "" {
 				require.EqualError(t, err, tt.wantErr)
-				assert.Nil(t, cs)
+				assert.Nil(t, cf)
 				return
 			}
 			require.NoError(t, err)
-			require.NotNil(t, cs)
-			assert.Equal(t, tt.wantName, string(cs.Name()))
+			require.NotNil(t, cf)
+			assert.Equal(t, tt.wantName, cf.CipherName())
 		})
 	}
-}
-
-func TestNewCipherSuiteUnsupportedCurve(t *testing.T) {
-	cs, err := newCipherSuite(cert.Curve(99), false, "aesgcm", false)
-	require.Error(t, err)
-	assert.True(t, strings.HasPrefix(err.Error(), "unsupported curve:"), "got: %v", err)
-	assert.Nil(t, cs)
 }
 
 func TestPKIReloadRestartRequired(t *testing.T) {

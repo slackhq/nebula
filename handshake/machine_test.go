@@ -536,14 +536,11 @@ func TestMachineExpiredCert(t *testing.T) {
 	)
 	expKey, _, _, err := cert.UnmarshalPrivateKeyFromPEM(expKeyPEM)
 	require.NoError(t, err)
-	expHsBytes, err := expCert.MarshalForHandshakes()
-	require.NoError(t, err)
-	ncs := noise.NewCipherSuite(noise.DH25519, noise.CipherChaChaPoly, noise.HashSHA256)
 
 	expiredCS := &testCertState{
 		version: cert.Version2,
 		creds: map[cert.Version]*Credential{
-			cert.Version2: mustCredential(t, expCert, expHsBytes, expKey, ncs),
+			cert.Version2: mustCredential(t, expCert, expKey, noise.CipherChaChaPoly),
 		},
 	}
 
@@ -566,14 +563,10 @@ func TestMachineNoCertNetworks(t *testing.T) {
 	)
 	caPool := ct.NewTestCAPool(ca)
 
-	caHsBytes, err := ca.MarshalForHandshakes()
-	require.NoError(t, err)
-	ncs := noise.NewCipherSuite(noise.DH25519, noise.CipherChaChaPoly, noise.HashSHA256)
-
 	noNetCS := &testCertState{
 		version: cert.Version2,
 		creds: map[cert.Version]*Credential{
-			cert.Version2: mustCredential(t, ca, caHsBytes, caKey, ncs),
+			cert.Version2: mustCredential(t, ca, caKey, noise.CipherChaChaPoly),
 		},
 	}
 
@@ -633,14 +626,11 @@ func TestMachineVersionNegotiation(t *testing.T) {
 		)
 		respKey, _, _, _ := cert.UnmarshalPrivateKeyFromPEM(respKeyPEM)
 		respCertV2, _ := ct.NewTestCertDifferentVersion(respCertV1, cert.Version2, ca2, caKey2)
-		respHsV1, _ := respCertV1.MarshalForHandshakes()
-		respHsV2, _ := respCertV2.MarshalForHandshakes()
-		ncs := noise.NewCipherSuite(noise.DH25519, noise.CipherChaChaPoly, noise.HashSHA256)
 		return &testCertState{
 			version: cert.Version1,
 			creds: map[cert.Version]*Credential{
-				cert.Version1: mustCredential(t, respCertV1, respHsV1, respKey, ncs),
-				cert.Version2: mustCredential(t, respCertV2, respHsV2, respKey, ncs),
+				cert.Version1: mustCredential(t, respCertV1, respKey, noise.CipherChaChaPoly),
+				cert.Version2: mustCredential(t, respCertV2, respKey, noise.CipherChaChaPoly),
 			},
 		}
 	}
@@ -682,12 +672,10 @@ func TestMachineVersionNegotiation(t *testing.T) {
 			[]netip.Prefix{netip.MustParsePrefix("10.0.0.2/24")}, nil, nil,
 		)
 		respKey, _, _, _ := cert.UnmarshalPrivateKeyFromPEM(respKeyPEM)
-		respHs, _ := respCert.MarshalForHandshakes()
-		ncs := noise.NewCipherSuite(noise.DH25519, noise.CipherChaChaPoly, noise.HashSHA256)
 		respCS := &testCertState{
 			version: cert.Version1,
 			creds: map[cert.Version]*Credential{
-				cert.Version1: mustCredential(t, respCert, respHs, respKey, ncs),
+				cert.Version1: mustCredential(t, respCert, respKey, noise.CipherChaChaPoly),
 			},
 		}
 

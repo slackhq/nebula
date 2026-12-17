@@ -6,7 +6,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/flynn/noise"
 	"github.com/slackhq/nebula/cert"
 	ct "github.com/slackhq/nebula/cert_test"
 	"github.com/slackhq/nebula/header"
@@ -30,14 +29,6 @@ func forEachKEMCurve(t *testing.T, f func(t *testing.T, curve cert.Curve)) {
 	}
 }
 
-// hybridCipherSuite is the Noise suite of curve, as the pki builds it.
-func hybridCipherSuite(t testing.TB, curve cert.Curve) noise.CipherSuite {
-	t.Helper()
-	cs, err := CurveCipherSuite(curve, false, noiseutil.CipherAESGCM)
-	require.NoError(t, err)
-	return cs
-}
-
 // newHybridCertState builds a peer holding a certificate on a curve with a KEM, the way the pki does.
 func newHybridCertState(t *testing.T, curve cert.Curve, ca cert.Certificate, caKey []byte, name string, network string) (*testCertState, []byte) {
 	t.Helper()
@@ -52,9 +43,7 @@ func newHybridCertState(t *testing.T, curve cert.Curve, ca cert.Certificate, caK
 
 func hybridCertStateFor(t *testing.T, c cert.Certificate, priv []byte) *testCertState {
 	t.Helper()
-	hs, err := c.MarshalForHandshakes()
-	require.NoError(t, err)
-	cred, err := NewCredential(c, hs, priv, hybridCipherSuite(t, c.Curve()))
+	cred, err := NewCredential(c, priv, noiseutil.CipherAESGCM)
 	require.NoError(t, err)
 	return &testCertState{
 		version: cert.Version2,

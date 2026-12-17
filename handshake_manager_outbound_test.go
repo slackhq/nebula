@@ -10,6 +10,7 @@ import (
 	"github.com/slackhq/nebula/handshake"
 	"github.com/slackhq/nebula/handshake/fragment"
 	"github.com/slackhq/nebula/header"
+	"github.com/slackhq/nebula/noiseutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -96,16 +97,12 @@ func awaitingMsg4HybridInitiator(t *testing.T) (*handshake.Machine, *handshake.M
 	verify := func(c cert.Certificate) (*cert.CachedCertificate, error) {
 		return pool.VerifyCertificate(time.Now(), c)
 	}
-	ncs, err := newCipherSuite(cert.Curve_Ed25519_MLKEM768_MLDSA65, false, "aesgcm", false)
-	require.NoError(t, err)
 
 	makeCred := func(name, cidr string) *handshake.Credential {
 		c, _, privPEM, _ := cert_test.NewTestCert(cert.Version2, cert.Curve_Ed25519_MLKEM768_MLDSA65, ca, caKey, name, time.Time{}, time.Time{}, []netip.Prefix{netip.MustParsePrefix(cidr)}, nil, nil)
 		privKey, _, _, err := cert.UnmarshalPrivateKeyFromPEM(privPEM)
 		require.NoError(t, err)
-		hsBytes, err := c.MarshalForHandshakes()
-		require.NoError(t, err)
-		cred, err := handshake.NewCredential(c, hsBytes, privKey, ncs)
+		cred, err := handshake.NewCredential(c, privKey, noiseutil.CipherAESGCM)
 		require.NoError(t, err)
 		return cred
 	}
