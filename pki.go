@@ -634,6 +634,19 @@ func loadCAPoolFromConfig(l *slog.Logger, c *config.C) (*cert.CAPool, error) {
 	}
 
 	bl := c.GetStringSlice("pki.blocklist", []string{})
+	if path := c.GetString("pki.blocklist_file", ""); path != "" {
+		data, err := os.ReadFile(path)
+		if err != nil {
+			// Keep the running CA pool when the configured blocklist cannot be read.
+			return nil, fmt.Errorf("unable to read pki.blocklist_file %s: %w", path, err)
+		}
+		for line := range strings.Lines(string(data)) {
+			entry := strings.TrimSpace(line)
+			if entry != "" && !strings.HasPrefix(entry, "#") {
+				bl = append(bl, entry)
+			}
+		}
+	}
 	if len(bl) > 0 {
 		var bad []string
 		for i, raw := range bl {

@@ -5,6 +5,8 @@ import (
 	"encoding/pem"
 	"fmt"
 	"net/netip"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -294,6 +296,41 @@ func TestLoadCAPoolBlocklist(t *testing.T) {
 	assert.True(t, res.Failed)
 	assert.True(t, p.GetCAPool().IsBlocklisted(fp))
 	assert.True(t, p.GetCAPool().IsBlocklisted(otherFp))
+}
+
+func TestBlocklistFileReload(t *testing.T) {
+	ca, _, caKey, caPEM := cert_test.NewTestCaCert(cert.Version2, cert.Curve_CURVE25519, time.Time{}, time.Time{}, nil, nil, nil)
+	_, _, keyPEM, certPEM := cert_test.NewTestCert(cert.Version2, cert.Curve_CURVE25519, ca, caKey, "me", time.Time{}, time.Time{}, []netip.Prefix{netip.MustParsePrefix("10.1.0.1/24")}, nil, nil)
+	path := filepath.Join(t.TempDir(), "blocklist")
+	inline := strings.Repeat("ab", 32)
+	first := strings.Repeat("cd", 32)
+	second := strings.Repeat("ef", 64)
+	settings := fmt.Sprintf("pki:\n  ca: %q\n  cert: %q\n  key: %q\n  blocklist: [%q]\n  blocklist_file: %q\n", caPEM, certPEM, keyPEM, inline, path)
+	c := config.NewC(test.NewLogger())
+	require.NoError(t, c.LoadString(settings))
+	_, err := loadCAPoolFromConfig(test.NewLogger(), c)
+	require.ErrorContains(t, err, "pki.blocklist_file")
+
+	require.NoError(t, os.WriteFile(path, []byte(" # revoked\r\n\r\n "+strings.ToUpper(first)+" \r\n"+second), 0600))
+	p, err := NewPKIFromConfig(test.NewLogger(), c)
+	require.NoError(t, err)
+	assert.True(t, p.GetCAPool().IsBlocklisted(inline))
+	assert.True(t, p.GetCAPool().IsBlocklisted(first))
+	assert.True(t, p.GetCAPool().IsBlocklisted(second))
+
+	require.NoError(t, os.Remove(path))
+	require.True(t, c.ReloadConfigString(settings).Failed)
+	assert.True(t, p.GetCAPool().IsBlocklisted(first))
+
+	require.NoError(t, os.WriteFile(path, []byte(second), 0600))
+	require.False(t, c.ReloadConfigString(settings).Failed)
+	assert.False(t, p.GetCAPool().IsBlocklisted(first))
+	assert.True(t, p.GetCAPool().IsBlocklisted(second))
+	assert.True(t, p.GetCAPool().IsBlocklisted(inline))
+
+	require.NoError(t, os.WriteFile(path, []byte(first+"\ninvalid"), 0600))
+	require.True(t, c.ReloadConfigString(settings).Failed)
+	assert.True(t, p.GetCAPool().IsBlocklisted(first))
 }
 
 // A newer nebula may add certificate versions, a pki.ca bundle shared with it keeps working and the ones we can't use

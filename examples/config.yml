@@ -11,6 +11,10 @@ pki:
   # Entries are the hex fingerprints shown by `nebula-cert print`, an invalid entry fails startup and reload.
   #blocklist:
   #  - c99d4e650533b92061b09918e838a5a0a6aaee21eed1d12fd937682865936c72
+  # blocklist_file adds fingerprints to blocklist and is reread on SIGHUP.
+  # Use one hex fingerprint per line. Blank lines and lines starting with # are ignored.
+  # An unreadable file fails startup or reload. A failed read keeps the current CA pool.
+  #blocklist_file: /etc/nebula/blocked-fingerprints.txt
   # disconnect_invalid is a toggle to force a client to be disconnected if the certificate is expired or invalid.
   #disconnect_invalid: true
 
