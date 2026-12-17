@@ -9,20 +9,22 @@ import (
 // at a given cert version. Version and Curve are read from Cert; the public
 // half of the static keypair likewise comes from Cert.PublicKey().
 type Credential struct {
-	Cert        cert.Certificate  // the certificate
-	Bytes       []byte            // pre-marshaled certificate bytes
-	privateKey  []byte            // static private key
-	publicKey   []byte            // static public key
-	cipherSuite noise.CipherSuite // pre-built cipher suite (DH + cipher + hash)
-	// kemSuite, only on a curve whose handshakes run a KEM pattern, is the ML-KEM cipher suite bound to the static
-	// key, prepared once rather than in every handshake.
-	kemSuite noise.CipherSuite
+	Cert       cert.Certificate // the certificate
+	Bytes      []byte           // pre-marshaled certificate bytes
+	privateKey []byte           // static private key
+	publicKey  []byte           // static public key
+	// cipherSuite is the Noise cipher suite used for handshakes. On a curve whose
+	// handshakes run a KEM pattern (withKEM is true), this is the ML-KEM cipher
+	// suite bound to the static key, prepared once rather than in every handshake.
+	cipherSuite noise.CipherSuite
+	withKEM     bool
 }
 
 // NewCredential creates a Credential with all material needed for handshake
 // participation. The cipherSuite should be pre-built by the caller with the
 // appropriate DH function, cipher, and hash, as CurveCipherSuite does; on a
-// curve with a KEM its cipher and hash also go into the ML-KEM suite.
+// curve with a KEM its cipher and hash are used to build the static-key-bound
+// ML-KEM suite.
 //
 // On a curve with a KEM privateKey is the host key, the KEM seed followed on a
 // hybrid curve by the DH private key, matching Cert.PublicKey(); one that does
@@ -46,14 +48,15 @@ func NewCredential(
 		if err != nil {
 			return nil, err
 		}
-		hc.kemSuite = sk.CipherSuite(cipherSuite, cipherSuite)
+		hc.cipherSuite = sk.CipherSuite(cipherSuite, cipherSuite)
+		hc.withKEM = true
 	}
 	return hc, nil
 }
 
 // WithKEM reports whether the credential's handshakes run a KEM pattern.
 func (hc *Credential) WithKEM() bool {
-	return hc.kemSuite != nil
+	return hc.withKEM
 }
 
 // GetCredentialFunc returns the handshake credential for the given version,
