@@ -89,8 +89,7 @@ const mldsa65Ed25519Label = "COMPSIG-MLDSA65-Ed25519-SHA512"
 
 // mldsa65Ed25519Verify checks a composite signature, mldsaSig || ed25519Sig, of m by a composite public key,
 // mldsaPK || ed25519PK, as RFC 10073 §3.3 does. Both halves must verify. Ed25519 here is pure Ed25519 over M', whose s
-// crypto/ed25519 requires be canonical, so no signature has a twin that would give the certificate a second
-// fingerprint.
+// crypto/ed25519 requires be canonical.
 func mldsa65Ed25519Verify(pk, m, sig []byte) bool {
 	if len(pk) != mldsa65Ed25519SigningPublicKeySize || len(sig) != mldsa65Ed25519SignatureSize {
 		return false

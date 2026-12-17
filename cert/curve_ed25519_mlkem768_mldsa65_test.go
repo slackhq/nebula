@@ -56,8 +56,8 @@ func TestCompositeVerifyNeedsBoth(t *testing.T) {
 	assert.False(t, mldsa65Ed25519Verify(pk, m, append(append([]byte{}, sig...), 0)))
 	assert.False(t, mldsa65Ed25519Verify(pk[:len(pk)-1], m, sig))
 
-	// The Ed25519 half's s plus the group order is the same signature to a lax verifier; it must not be to ours, or the
-	// certificate would have a second fingerprint.
+	// The Ed25519 half's s plus the group order is the same signature to a lax verifier; our verifier requires
+	// canonical s.
 	twin := append([]byte{}, sig...)
 	s := twin[mldsa.MLDSA65SignatureSize+32:]
 	carry := 0

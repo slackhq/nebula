@@ -133,7 +133,10 @@ func (c *certificateV2) Fingerprint() (string, error) {
 	h.Write(c.rawDetails)
 	h.Write([]byte{byte(c.curve)})
 	h.Write(c.publicKey)
-	h.Write(c.signature)
+	// Hybrid curves omit the signature from the fingerprint, hashing only the signed certificate content.
+	if !ci.hybrid {
+		h.Write(c.signature)
+	}
 	return hex.EncodeToString(h.Sum(nil)), nil
 }
 

@@ -172,11 +172,11 @@ func recombine(v Version, rawCertBytes, publicKey []byte, curve Curve, keyValida
 }
 
 // CalculateAlternateFingerprint calculates a 2nd fingerprint representation for certificates on curves whose
-// signatures have a second valid encoding, such as P256.
+// signatures have a second valid encoding and are included in the fingerprint, such as P256.
 // CAPool blocklist testing through `VerifyCertificate` and `VerifyCachedCertificate` automatically performs this step.
 func CalculateAlternateFingerprint(c Certificate) (string, error) {
 	ci := curves[c.Curve()]
-	if ci == nil || ci.alternateSignature == nil {
+	if ci == nil || ci.hybrid || ci.alternateSignature == nil {
 		return "", nil
 	}
 

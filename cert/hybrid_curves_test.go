@@ -1,6 +1,7 @@
 package cert
 
 import (
+	"encoding/hex"
 	"encoding/json"
 	"maps"
 	"net/netip"
@@ -178,4 +179,85 @@ func TestHybridMarshalJSON(t *testing.T) {
 		require.NoError(t, json.Unmarshal(b, &j))
 		assert.Equal(t, hc.String(), j.Curve)
 	})
+}
+
+func TestCertificateV2FingerprintSignatureInclusion(t *testing.T) {
+	expectedHash := func(c *certificateV2, includeSig bool) string {
+		h := c.curve.Hash().New()
+		h.Write(c.rawDetails)
+		h.Write([]byte{byte(c.curve)})
+		h.Write(c.publicKey)
+		if includeSig {
+			h.Write(c.signature)
+		}
+		return hex.EncodeToString(h.Sum(nil))
+	}
+
+	var sawHybrid, sawNonHybrid []Curve
+	for _, curve := range slices.Sorted(maps.Keys(curves)) {
+		ci := curves[curve]
+		if ci.hybrid {
+			sawHybrid = append(sawHybrid, curve)
+		} else {
+			sawNonHybrid = append(sawNonHybrid, curve)
+		}
+
+		t.Run(curve.String(), func(t *testing.T) {
+			ca, _, caKey, caPEM := NewTestCaCert(Version2, curve, time.Time{}, time.Time{}, nil, nil, nil)
+			host, _, _, _ := NewTestCert(Version2, curve, ca, caKey, "host", time.Time{}, time.Time{}, nil, nil, nil)
+
+			for _, tc := range []struct {
+				name string
+				crt  Certificate
+			}{
+				{"ca", ca},
+				{"host", host},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					v2, ok := tc.crt.(*certificateV2)
+					require.True(t, ok)
+
+					fp, err := v2.Fingerprint()
+					require.NoError(t, err)
+					assert.Equal(t, expectedHash(v2, !ci.hybrid), fp)
+
+					mutated := v2.Copy().(*certificateV2)
+					mutated.signature[0] ^= 0xff
+					mutatedFP, err := mutated.Fingerprint()
+					require.NoError(t, err)
+
+					if ci.hybrid {
+						assert.Equal(t, fp, mutatedFP, "hybrid fingerprint must not depend on signature")
+						altFP, err := CalculateAlternateFingerprint(v2)
+						require.NoError(t, err)
+						assert.Empty(t, altFP)
+					} else {
+						assert.NotEqual(t, fp, mutatedFP, "non-hybrid fingerprint must depend on signature")
+						assert.Equal(t, expectedHash(mutated, true), mutatedFP)
+					}
+				})
+			}
+
+			if ci.hybrid {
+				caV2 := ca.(*certificateV2)
+				expectedCAFP := expectedHash(caV2, false)
+				assert.Equal(t, expectedCAFP, host.Issuer())
+
+				pool, err := NewCAPoolFromPEM(caPEM)
+				require.NoError(t, err)
+				cc, err := pool.VerifyCertificate(time.Now(), host)
+				require.NoError(t, err)
+				assert.Equal(t, expectedHash(host.(*certificateV2), false), cc.Fingerprint)
+				require.NoError(t, pool.VerifyCachedCertificate(time.Now(), cc))
+
+				pool.BlocklistFingerprint(cc.Fingerprint)
+				_, err = pool.VerifyCertificate(time.Now(), host)
+				require.ErrorIs(t, err, ErrBlockListed)
+				require.ErrorIs(t, pool.VerifyCachedCertificate(time.Now(), cc), ErrBlockListed)
+			}
+		})
+	}
+
+	assert.Equal(t, []Curve{Curve_Ed25519_MLKEM768_MLDSA65, Curve_P384_MLKEM1024_MLDSA87}, sawHybrid)
+	assert.Equal(t, []Curve{Curve_CURVE25519, Curve_P256, Curve_MLKEM1024_MLDSA87}, sawNonHybrid)
 }
