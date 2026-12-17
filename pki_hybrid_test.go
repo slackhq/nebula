@@ -42,12 +42,33 @@ func TestNewCipherSuite_HybridP384(t *testing.T) {
 	_, err = newCipherSuite(cert.Curve_P384_MLKEM1024_MLDSA87, false, "chachapoly", true)
 	require.EqualError(t, err, "pki: use of ChaChaPoly is not allowed in FIPS 140-only mode")
 	_, err = newCipherSuite(cert.Curve_P384_MLKEM1024_MLDSA87, true, "aesgcm", false)
-	require.Error(t, err, "no PKCS#11 keys on a hybrid curve")
+	require.EqualError(t, err, "pki: P384_MLKEM1024_MLDSA87 is not supported with PKCS#11 keys")
 }
 
-// A hybrid node holds one certificate on the hybrid curve, version 2, and its key, as a classical node holds its own.
+// The curve with ML-KEM-1024 alone has no DH function, so its suite is a KEM suite, with SHA-512. FIPS 140-only mode
+// allows it: every algorithm is approved.
+func TestNewCipherSuite_MLKEM1024(t *testing.T) {
+	for _, enforced := range []bool{false, true} {
+		cs, err := newCipherSuite(cert.Curve_MLKEM1024_MLDSA87, false, "aesgcm", enforced)
+		require.NoError(t, err)
+		assert.Equal(t, "MLKEM1024_AESGCM_SHA512", string(cs.Name()))
+	}
+	cs, err := newCipherSuite(cert.Curve_MLKEM1024_MLDSA87, false, "chachapoly", false)
+	require.NoError(t, err)
+	assert.Equal(t, "MLKEM1024_ChaChaPoly_SHA512", string(cs.Name()))
+	_, err = newCipherSuite(cert.Curve_MLKEM1024_MLDSA87, false, "chachapoly", true)
+	require.EqualError(t, err, "pki: use of ChaChaPoly is not allowed in FIPS 140-only mode")
+	_, err = newCipherSuite(cert.Curve_MLKEM1024_MLDSA87, true, "aesgcm", false)
+	require.EqualError(t, err, "pki: MLKEM1024_MLDSA87 is not supported with PKCS#11 keys")
+}
+
+// A node on a curve with a KEM holds one certificate on it, version 2, and its key, as a classical node holds its own.
 func TestNewCertStateFromConfig_Hybrid(t *testing.T) {
-	for _, curve := range []cert.Curve{cert.Curve_Ed25519_MLKEM768_MLDSA65, cert.Curve_P384_MLKEM1024_MLDSA87} {
+	for _, curve := range []cert.Curve{
+		cert.Curve_Ed25519_MLKEM768_MLDSA65,
+		cert.Curve_P384_MLKEM1024_MLDSA87,
+		cert.Curve_MLKEM1024_MLDSA87,
+	} {
 		t.Run(curve.String(), func(t *testing.T) {
 			ca, _, caKey, _ := cert_test.NewTestCaCert(cert.Version2, curve, time.Time{}, time.Time{}, nil, nil, nil)
 			host, _, keyPEM, certPEM := cert_test.NewTestCert(cert.Version2, curve, ca, caKey, "host", time.Time{}, time.Time{}, []netip.Prefix{netip.MustParsePrefix("10.1.0.1/16")}, nil, nil)

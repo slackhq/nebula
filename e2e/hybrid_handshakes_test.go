@@ -74,7 +74,7 @@ func isRelayed(p *udp.Packet) bool {
 	return outer.Parse(p.Data) == nil && outer.Type == header.Message && outer.Subtype == header.MessageRelay
 }
 
-// hybridCA signs the certificates of hybrid nodes on its curve.
+// hybridCA signs the certificates of nodes on its curve, one with a KEM.
 type hybridCA struct {
 	curve cert.Curve
 	ca    cert.Certificate
@@ -93,7 +93,7 @@ func newHybridCAOn(t *testing.T, curve cert.Curve) hybridCA {
 	return hybridCA{curve: curve, ca: c, key: key}
 }
 
-// server starts a node on the CA's curve, with a v2 hybrid certificate signed by the CA, which it trusts.
+// server starts a node on the CA's curve, with a v2 certificate signed by the CA, which it trusts.
 func (ca hybridCA) server(name, network string, overrides m) (*nebula.Control, []netip.Prefix, netip.AddrPort) {
 	nets := []netip.Prefix{netip.MustParsePrefix(network)}
 	c, _, keyPEM, _ := cert_test.NewTestCert(cert.Version2, ca.curve, ca.ca, ca.key, name, ca.ca.NotBefore(), ca.ca.NotAfter(), nets, nil, []string{})
@@ -174,11 +174,20 @@ func TestHybridHandshake(t *testing.T) {
 	theirControl.Stop()
 }
 
-// TestHybridHandshakeP384 makes a handshake on the CNSA 2.0 hybrid curve, whose messages are the biggest, and carries
-// traffic over it.
+// TestHybridHandshakeP384 makes a handshake on the CNSA 2.0 hybrid curve and carries traffic over it.
 func TestHybridHandshakeP384(t *testing.T) {
 	t.Parallel()
-	const curve = cert.Curve_P384_MLKEM1024_MLDSA87
+	testKEMHandshake(t, cert.Curve_P384_MLKEM1024_MLDSA87)
+}
+
+// TestHandshakeMLKEM1024 makes a handshake on the curve with ML-KEM-1024 alone and carries traffic over it.
+func TestHandshakeMLKEM1024(t *testing.T) {
+	t.Parallel()
+	testKEMHandshake(t, cert.Curve_MLKEM1024_MLDSA87)
+}
+
+func testKEMHandshake(t *testing.T, curve cert.Curve) {
+	t.Helper()
 	ca := newHybridCAOn(t, curve)
 	myControl, myVpn, myUdp := ca.server("me", "10.128.0.1/24", hybridConfig())
 	theirControl, theirVpn, theirUdp := ca.server("them", "10.128.0.2/24", hybridConfig())
@@ -200,7 +209,7 @@ func TestHybridHandshakeP384(t *testing.T) {
 	}), "tunnel never came up")
 
 	assertUdpPacket(t, []byte("Hi from me"), theirControl.GetFromTun(true), myVpn[0].Addr(), theirVpn[0].Addr(), 80, 80)
-	assert.Zero(t, tally.classical, "a hybrid node makes hybrid handshakes only")
+	assert.Zero(t, tally.classical, "a node on a curve with a KEM makes KEM handshakes only")
 	assert.GreaterOrEqual(t, tally.hybrid, 7+9+2, "all three messages travel as several fragments")
 	assert.Positive(t, tally.msg3)
 	assert.LessOrEqual(t, tally.maxLen, fragment.MaxPacketLen)
@@ -218,49 +227,58 @@ func TestHybridHandshakeP384(t *testing.T) {
 	theirControl.Stop()
 }
 
-// TestHybridCurvesNeverMeet has nodes on the two hybrid curves try to reach each other, each way, trusting both CAs.
+// TestKEMCurvesNeverMeet has nodes on distinct curves with KEMs try to reach each other, each way, trusting both CAs.
 // They share the handshake pattern but not its keys, so neither handshake completes and neither node ends up with a
 // tunnel.
-func TestHybridCurvesNeverMeet(t *testing.T) {
+func TestKEMCurvesNeverMeet(t *testing.T) {
 	t.Parallel()
-	a := newHybridCAOn(t, cert.Curve_Ed25519_MLKEM768_MLDSA65)
-	b := newHybridCAOn(t, cert.Curve_P384_MLKEM1024_MLDSA87)
-	trustBoth := func() m {
-		cfg := hybridConfig()
-		b1, _ := a.ca.MarshalPEM()
-		b2, _ := b.ca.MarshalPEM()
-		cfg["pki"] = m{"ca": string(b1) + string(b2)}
-		return cfg
-	}
-	aControl, aVpn, aUdp := a.server("a", "10.128.0.1/24", trustBoth())
-	bControl, bVpn, bUdp := b.server("b", "10.128.0.2/24", trustBoth())
-	aControl.InjectLightHouseAddr(bVpn[0].Addr(), bUdp)
-	bControl.InjectLightHouseAddr(aVpn[0].Addr(), aUdp)
-	r := router.NewR(t, aControl, bControl)
-	defer r.RenderFlow()
-	aControl.Start()
-	bControl.Start()
-
-	var msg2 int
-	route := func(to *nebula.Control) bool {
-		return routeUntilTunnelData(t, r, to, time.Second, func(p *udp.Packet, _ *nebula.Control) router.ExitType {
-			if h, _ := handshakeOf(p); h != nil && h.MessageCounter >= 2 {
-				msg2++
+	for _, pair := range [][2]cert.Curve{
+		{cert.Curve_Ed25519_MLKEM768_MLDSA65, cert.Curve_P384_MLKEM1024_MLDSA87},
+		{cert.Curve_Ed25519_MLKEM768_MLDSA65, cert.Curve_MLKEM1024_MLDSA87},
+		{cert.Curve_P384_MLKEM1024_MLDSA87, cert.Curve_MLKEM1024_MLDSA87},
+	} {
+		t.Run(pair[0].String()+"_vs_"+pair[1].String(), func(t *testing.T) {
+			t.Parallel()
+			a := newHybridCAOn(t, pair[0])
+			b := newHybridCAOn(t, pair[1])
+			trustBoth := func() m {
+				cfg := hybridConfig()
+				b1, _ := a.ca.MarshalPEM()
+				b2, _ := b.ca.MarshalPEM()
+				cfg["pki"] = m{"ca": string(b1) + string(b2)}
+				return cfg
 			}
-			return router.KeepRouting
+			aControl, aVpn, aUdp := a.server("a", "10.128.0.1/24", trustBoth())
+			bControl, bVpn, bUdp := b.server("b", "10.128.0.2/24", trustBoth())
+			aControl.InjectLightHouseAddr(bVpn[0].Addr(), bUdp)
+			bControl.InjectLightHouseAddr(aVpn[0].Addr(), aUdp)
+			r := router.NewR(t, aControl, bControl)
+			defer r.RenderFlow()
+			aControl.Start()
+			bControl.Start()
+
+			var msg2 int
+			route := func(to *nebula.Control) bool {
+				return routeUntilTunnelData(t, r, to, time.Second, func(p *udp.Packet, _ *nebula.Control) router.ExitType {
+					if h, _ := handshakeOf(p); h != nil && h.MessageCounter >= 2 {
+						msg2++
+					}
+					return router.KeepRouting
+				})
+			}
+			aControl.InjectTunPacket(BuildTunUDPPacket(bVpn[0].Addr(), 80, aVpn[0].Addr(), 80, []byte("Hi from a")))
+			assert.False(t, route(bControl), "a node on one curve can not reach one on the other")
+			bControl.InjectTunPacket(BuildTunUDPPacket(aVpn[0].Addr(), 80, bVpn[0].Addr(), 80, []byte("Hi from b")))
+			assert.False(t, route(aControl), "nor the other way around")
+
+			assert.Zero(t, msg2, "neither msg1 was answered")
+			assert.Nil(t, aControl.GetHostInfoByVpnAddr(bVpn[0].Addr(), false))
+			assert.Nil(t, bControl.GetHostInfoByVpnAddr(aVpn[0].Addr(), false))
+
+			aControl.Stop()
+			bControl.Stop()
 		})
 	}
-	aControl.InjectTunPacket(BuildTunUDPPacket(bVpn[0].Addr(), 80, aVpn[0].Addr(), 80, []byte("Hi from a")))
-	assert.False(t, route(bControl), "a node on one hybrid curve can not reach one on the other")
-	bControl.InjectTunPacket(BuildTunUDPPacket(aVpn[0].Addr(), 80, bVpn[0].Addr(), 80, []byte("Hi from b")))
-	assert.False(t, route(aControl), "nor the other way around")
-
-	assert.Zero(t, msg2, "neither msg1 was answered")
-	assert.Nil(t, aControl.GetHostInfoByVpnAddr(bVpn[0].Addr(), false))
-	assert.Nil(t, bControl.GetHostInfoByVpnAddr(aVpn[0].Addr(), false))
-
-	aControl.Stop()
-	bControl.Stop()
 }
 
 // TestHybridAndClassicalNeverMeet has a classical node and a hybrid node try to reach each other, each way. Curves

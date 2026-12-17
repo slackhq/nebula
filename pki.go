@@ -282,24 +282,15 @@ func newCipherSuite(curve cert.Curve, pkcs11backed bool, cipher string, fips140E
 	if fips140Enforced && curve.Known() && !curve.FIPSApproved() {
 		return nil, fmt.Errorf("pki: use of %s is not allowed in FIPS 140-only mode", curve)
 	}
-	// A hybrid curve's DH function is its classical half; its KEM comes in through the hybrid pattern.
-	dhFunc, err := handshake.CurveDH(curve, pkcs11backed)
-	if err != nil {
-		return nil, err
-	}
-
-	hash, err := handshake.CurveHash(curve)
-	if err != nil {
-		return nil, err
-	}
-
+	var c noise.CipherFunc = noiseutil.CipherAESGCM
 	if cipher == "chachapoly" {
 		if fips140Enforced {
 			return nil, errors.New("pki: use of ChaChaPoly is not allowed in FIPS 140-only mode")
 		}
-		return noise.NewCipherSuite(dhFunc, noise.CipherChaChaPoly, hash), nil
+		c = noise.CipherChaChaPoly
 	}
-	return noise.NewCipherSuite(dhFunc, noiseutil.CipherAESGCM, hash), nil
+	// A hybrid curve's DH function is its classical half; its KEM comes in through the KEM pattern.
+	return handshake.CurveCipherSuite(curve, pkcs11backed, c)
 }
 
 func (cs *CertState) String() string {

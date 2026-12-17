@@ -18,9 +18,14 @@ import (
 // hybridCurve is the hybrid curve of the tests that run on one.
 const hybridCurve = cert.Curve_Ed25519_MLKEM768_MLDSA65
 
-// forEachHybridCurve runs f for every hybrid curve, as a subtest named after it.
-func forEachHybridCurve(t *testing.T, f func(t *testing.T, curve cert.Curve)) {
-	for _, c := range []cert.Curve{cert.Curve_Ed25519_MLKEM768_MLDSA65, cert.Curve_P384_MLKEM1024_MLDSA87} {
+// forEachKEMCurve runs f for every curve whose handshakes run a KEM pattern, hybrid or not, as a subtest named after
+// it.
+func forEachKEMCurve(t *testing.T, f func(t *testing.T, curve cert.Curve)) {
+	for _, c := range []cert.Curve{
+		cert.Curve_Ed25519_MLKEM768_MLDSA65,
+		cert.Curve_P384_MLKEM1024_MLDSA87,
+		cert.Curve_MLKEM1024_MLDSA87,
+	} {
 		t.Run(c.String(), func(t *testing.T) { f(t, c) })
 	}
 }
@@ -28,14 +33,12 @@ func forEachHybridCurve(t *testing.T, f func(t *testing.T, curve cert.Curve)) {
 // hybridCipherSuite is the Noise suite of curve, as the pki builds it.
 func hybridCipherSuite(t testing.TB, curve cert.Curve) noise.CipherSuite {
 	t.Helper()
-	dh, err := CurveDH(curve, false)
+	cs, err := CurveCipherSuite(curve, false, noiseutil.CipherAESGCM)
 	require.NoError(t, err)
-	hash, err := CurveHash(curve)
-	require.NoError(t, err)
-	return noise.NewCipherSuite(dh, noiseutil.CipherAESGCM, hash)
+	return cs
 }
 
-// newHybridCertState builds a peer holding a certificate on a hybrid curve, the way the pki does.
+// newHybridCertState builds a peer holding a certificate on a curve with a KEM, the way the pki does.
 func newHybridCertState(t *testing.T, curve cert.Curve, ca cert.Certificate, caKey []byte, name string, network string) (*testCertState, []byte) {
 	t.Helper()
 	c, _, rawPrivKey, _ := ct.NewTestCert(
@@ -89,7 +92,7 @@ func newHybridPeers(t *testing.T, curve cert.Curve) hybridPeers {
 }
 
 func TestHybridIX(t *testing.T) {
-	forEachHybridCurve(t, func(t *testing.T, curve cert.Curve) {
+	forEachKEMCurve(t, func(t *testing.T, curve cert.Curve) {
 		p := newHybridPeers(t, curve)
 		v := testVerifier(p.pool)
 		initM := newHybridMachine(t, p.initCS, v, true, 1000)
@@ -150,9 +153,9 @@ func TestHybridIX(t *testing.T) {
 	})
 }
 
-// A hybrid handshake needs a certificate on a hybrid curve, and such a certificate needs a hybrid handshake.
+// A KEM handshake needs a certificate on a curve with a KEM, and such a certificate needs a KEM handshake.
 func TestHybridIX_Curves(t *testing.T) {
-	forEachHybridCurve(t, func(t *testing.T, curve cert.Curve) {
+	forEachKEMCurve(t, func(t *testing.T, curve cert.Curve) {
 		p := newHybridPeers(t, curve)
 		v := testVerifier(p.pool)
 
@@ -168,7 +171,7 @@ func TestHybridIX_Curves(t *testing.T) {
 
 // A responder that does not trust the hybrid CA can not verify the initiator.
 func TestHybridIX_UntrustedCA(t *testing.T) {
-	forEachHybridCurve(t, func(t *testing.T, curve cert.Curve) {
+	forEachKEMCurve(t, func(t *testing.T, curve cert.Curve) {
 		p := newHybridPeers(t, curve)
 		other, _, _, _ := ct.NewTestCaCert(cert.Version2, curve, time.Now().Add(-time.Hour), time.Now().Add(time.Hour), nil, nil, nil)
 		pool := cert.NewCAPool()
@@ -186,7 +189,7 @@ func TestHybridIX_UntrustedCA(t *testing.T) {
 // A corrupted msg3 fails the responder (flynn/noise makes decryption errors terminal),
 // while a corrupted msg4 is dropped without killing the initiator so the real msg4 still completes.
 func TestHybridIX_CorruptMsg3(t *testing.T) {
-	forEachHybridCurve(t, func(t *testing.T, curve cert.Curve) {
+	forEachKEMCurve(t, func(t *testing.T, curve cert.Curve) {
 		p := newHybridPeers(t, curve)
 		v := testVerifier(p.pool)
 		initM := newHybridMachine(t, p.initCS, v, true, 1000)
@@ -226,21 +229,22 @@ func TestHybridIX_CorruptMsg3(t *testing.T) {
 	})
 }
 
-// withKEMKey returns a peer holding c and its DH private key, but some other ML-KEM key: someone who broke the DH key,
-// say with a quantum computer, and wants to be that peer.
+// withKEMKey returns a peer holding c but some other ML-KEM key, who wants to be c's peer. On a hybrid curve it holds
+// c's DH private key too: someone who broke the DH key, say with a quantum computer.
 func withKEMKey(t *testing.T, c cert.Certificate, priv []byte) *testCertState {
 	t.Helper()
 	_, other, err := cert.GenerateKeypair(c.Curve())
 	require.NoError(t, err)
-	// The host private key is the ML-KEM seed followed by the DH private key.
+	// The host private key is the ML-KEM seed, followed on a hybrid curve by the DH private key.
 	forged := append(other[:mlkem.SeedSize:mlkem.SeedSize], priv[mlkem.SeedSize:]...)
 	return hybridCertStateFor(t, c, forged)
 }
 
-// The DH private key alone does not get anyone through as the initiator. noise sends the static public key of the
-// private key it holds, so a forged ML-KEM key changes the key in s and the certificate no longer verifies against it.
+// Without the ML-KEM key no one gets through as the initiator, whether or not they hold the DH private key. noise
+// sends the static public key of the private key it holds, so a forged ML-KEM key changes the key in s and the
+// certificate no longer verifies against it.
 func TestHybridIX_ImpersonateInitiator(t *testing.T) {
-	forEachHybridCurve(t, func(t *testing.T, curve cert.Curve) {
+	forEachKEMCurve(t, func(t *testing.T, curve cert.Curve) {
 		p := newHybridPeers(t, curve)
 		v := testVerifier(p.pool)
 		attacker := withKEMKey(t, p.initCS.creds[cert.Version2].Cert, p.initPriv)
@@ -257,10 +261,10 @@ func TestHybridIX_ImpersonateInitiator(t *testing.T) {
 	})
 }
 
-// The DH private key alone does not get anyone through as the responder either, for the same reason: the
-// initiator refuses the certificate in msg2.
+// Nor does it get anyone through as the responder, for the same reason: the initiator refuses the certificate in
+// msg2.
 func TestHybridIX_ImpersonateResponder(t *testing.T) {
-	forEachHybridCurve(t, func(t *testing.T, curve cert.Curve) {
+	forEachKEMCurve(t, func(t *testing.T, curve cert.Curve) {
 		p := newHybridPeers(t, curve)
 		v := testVerifier(p.pool)
 		attacker := withKEMKey(t, p.respCS.creds[cert.Version2].Cert, p.respPriv)
@@ -280,24 +284,33 @@ func TestHybridIX_ImpersonateResponder(t *testing.T) {
 	})
 }
 
-// Two hybrid curves share the pattern but not its keys: a node on one never completes a handshake with a node on the
+// Two curves with KEMs share the pattern but not its keys: a node on one never completes a handshake with a node on the
 // other, even trusting its CA.
 func TestHybridIX_CrossCurve(t *testing.T) {
-	a := newHybridPeers(t, cert.Curve_Ed25519_MLKEM768_MLDSA65)
-	b := newHybridPeers(t, cert.Curve_P384_MLKEM1024_MLDSA87)
+	peers := []hybridPeers{
+		newHybridPeers(t, cert.Curve_Ed25519_MLKEM768_MLDSA65),
+		newHybridPeers(t, cert.Curve_P384_MLKEM1024_MLDSA87),
+		newHybridPeers(t, cert.Curve_MLKEM1024_MLDSA87),
+	}
 	pool := cert.NewCAPool()
-	require.NoError(t, pool.AddCA(a.ca))
-	require.NoError(t, pool.AddCA(b.ca))
+	for _, p := range peers {
+		require.NoError(t, pool.AddCA(p.ca))
+	}
 	v := testVerifier(pool)
 
-	for _, pair := range [][2]hybridPeers{{a, b}, {b, a}} {
-		initM := newHybridMachine(t, pair[0].initCS, v, true, 1000)
-		respM := newHybridMachine(t, pair[1].respCS, v, false, 2000)
-		msg1, err := initM.Initiate(nil)
-		require.NoError(t, err)
-		msg2, res, err := respM.ProcessPacket(nil, msg1)
-		require.Error(t, err, "%s msg1 to a %s responder", pair[0].curve, pair[1].curve)
-		assert.Nil(t, res)
-		assert.Nil(t, msg2)
+	for i, initP := range peers {
+		for j, respP := range peers {
+			if i == j {
+				continue
+			}
+			initM := newHybridMachine(t, initP.initCS, v, true, 1000)
+			respM := newHybridMachine(t, respP.respCS, v, false, 2000)
+			msg1, err := initM.Initiate(nil)
+			require.NoError(t, err)
+			msg2, res, err := respM.ProcessPacket(nil, msg1)
+			require.Error(t, err, "%s msg1 to a %s responder", initP.curve, respP.curve)
+			assert.Nil(t, res)
+			assert.Nil(t, msg2)
+		}
 	}
 }
