@@ -41,7 +41,7 @@ type kemHandshakeManager struct {
 	// Lock order: kemInitiator or kemResponder -> mainHostMap -> mu -> lightHouse -> RemoteList.
 	mu         sync.RWMutex
 	initiators map[netip.Addr]*kemInitiator
-	responders kemResponderTable
+	responders *kemResponderTable
 	// indexed counts the initiators holding a local index, for the stats.
 	indexed atomic.Int32
 
@@ -63,7 +63,7 @@ func newKEMHandshakeManager(hm *HandshakeManager) *kemHandshakeManager {
 	m := &kemHandshakeManager{
 		hm:         hm,
 		initiators: map[netip.Addr]*kemInitiator{},
-		responders: kemResponderTable{byInitiator: map[uint32][]*kemResponder{}},
+		responders: newKEMResponderTable(hm.config.maxPendingResponders, hm.config.maxRespondersPerPeer),
 		retryTimer: NewLockingTimerWheel[kemRetry](hm.config.tryInterval, hsTimeout(hm.config.retries, hm.config.tryInterval)),
 		fragTable:  fragment.NewTable[fragKey, fragSource](fragTableConfig),
 		cookies:    newFragCookies(time.Now()),
@@ -138,7 +138,7 @@ func (m *kemHandshakeManager) reserveIndex(owner any) (uint32, error) {
 // or the pending responders are at least half of what they may be.
 func (m *kemHandshakeManager) underLoad() bool {
 	return m.fragTable.Load() >= fragCookieLoad ||
-		float64(m.responders.n.Load()) >= fragCookieLoad*kemMaxPendingResponders
+		float64(m.responders.n.Load()) >= fragCookieLoad*float64(m.responders.maxPending)
 }
 
 // handleIncoming dispatches a header.HandshakeIX1MLKEM packet: counter 0 is a cookie reply, counter 4 is the

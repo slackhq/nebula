@@ -186,10 +186,12 @@ func TestMain_configTestRejectsZeroTimers(t *testing.T) {
 	caPath, certPath, keyPath := writeTestPKI(t, t.TempDir())
 
 	for stanza, want := range map[string]string{
-		"handshakes:\n  try_interval: 0s":          "handshakes.try_interval must be greater than 0",
-		"handshakes:\n  try_interval: -100ms":      "handshakes.try_interval must be greater than 0",
-		"timers:\n  connection_alive_interval: 0":  "timers.connection_alive_interval must be greater than 0",
-		"timers:\n  pending_deletion_interval: -1": "timers.pending_deletion_interval must be greater than 0",
+		"handshakes:\n  try_interval: 0s":            "handshakes.try_interval must be greater than 0",
+		"handshakes:\n  try_interval: -100ms":        "handshakes.try_interval must be greater than 0",
+		"handshakes:\n  max_pending_responders: 0":   "handshakes.max_pending_responders must be between 1 and",
+		"handshakes:\n  max_responders_per_peer: -1": "handshakes.max_responders_per_peer must be between 1 and",
+		"timers:\n  connection_alive_interval: 0":    "timers.connection_alive_interval must be greater than 0",
+		"timers:\n  pending_deletion_interval: -1":   "timers.pending_deletion_interval must be greater than 0",
 	} {
 		c := config.NewC(l)
 		require.NoError(t, c.LoadString(fmt.Sprintf("pki:\n  ca: %s\n  cert: %s\n  key: %s\n%s\n", caPath, certPath, keyPath, stanza)))
