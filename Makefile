@@ -260,8 +260,8 @@ nebula.pb.go: nebula.proto .FORCE
 	PATH="$(CURDIR):$(PATH)" protoc --gogofaster_out=paths=source_relative:. $<
 	rm protoc-gen-gogofaster
 
-cert/cert.pb.go: cert/cert.proto .FORCE
-	$(MAKE) -C cert cert.pb.go
+cert/cert_v1.pb.go: cert/cert_v1.proto .FORCE
+	$(MAKE) -C cert cert_v1.pb.go
 
 service:
 	@echo > $(NULL_FILE)
