@@ -109,7 +109,7 @@ func decodeWith(t *testing.T, enc *Encoder, msgLen, maxSym int, indexes []int) [
 	out, err := dec.Decode(dst)
 	require.NoError(t, err)
 	require.Equal(t, []byte{0xa5, 0xa5, 0xa5}, out[:3])
-	require.Equal(t, &dst[:1][0], &out[:1][0], "decoded in place")
+	require.Same(t, &dst[:1][0], &out[:1][0], "decoded in place")
 	return out[3:]
 }
 
@@ -393,7 +393,7 @@ func TestEncoderSymbolAllocs(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, []byte{0xa5, 0xa5, 0xa5, 0xa5}, got[:4])
 		require.Equal(t, want, got[4:])
-		require.Equal(t, &buf[0], &got[0])
+		require.Same(t, &buf[0], &got[0])
 
 		allocs := testing.AllocsPerRun(100, func() {
 			var err error
@@ -439,7 +439,7 @@ func TestDecoderDecodeAllocs(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, []byte{0xa5, 0xa5, 0xa5, 0xa5}, got[:4])
 		require.Equal(t, msg, got[4:])
-		require.Equal(t, &buf[0], &got[0])
+		require.Same(t, &buf[0], &got[0])
 
 		allocs := testing.AllocsPerRun(100, func() {
 			var err error
