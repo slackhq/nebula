@@ -57,23 +57,6 @@ func NewCredential(
 	return hc, nil
 }
 
-// buildHandshakeState creates a noise.HandshakeState from this credential,
-// an ML-KEM one for a KEM pattern.
-func (hc *Credential) buildHandshakeState(initiator bool, info subtypeInfo) (*noise.HandshakeState, error) {
-	if info.withKEM {
-		return noise.NewKEMHandshakeState(info.kemPattern, noise.Config{
-			CipherSuite: hc.kemSuite,
-			Initiator:   initiator,
-		})
-	}
-	return noise.NewHandshakeState(noise.Config{
-		CipherSuite:   hc.cipherSuite,
-		Pattern:       info.pattern,
-		Initiator:     initiator,
-		StaticKeypair: noise.DHKey{Private: hc.privateKey, Public: hc.publicKey},
-	})
-}
-
 // GetCredentialFunc returns the handshake credential for the given version,
 // or nil if that version is not available.
 //

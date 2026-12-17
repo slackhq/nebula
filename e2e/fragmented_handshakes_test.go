@@ -39,7 +39,7 @@ func handshakeOf(p *udp.Packet) (*header.H, *fragment.Header) {
 	if h.Type != header.Handshake {
 		return nil, nil
 	}
-	if _, fragmented := header.FragmentedPattern(h.Subtype); !fragmented || h.MessageCounter == 0 {
+	if h.Subtype != header.HandshakeIX1MLKEM || h.MessageCounter == 0 || h.MessageCounter == 4 {
 		return h, nil
 	}
 	// A relayed packet still has the relay's AEAD tag on the end.
@@ -69,7 +69,7 @@ func (ft *fragmentTally) observe(p *udp.Packet) {
 	ft.Lock()
 	defer ft.Unlock()
 	switch {
-	case h.MessageCounter == 0 && h.Subtype == header.HandshakeIX1MLKEMFragmented:
+	case h.MessageCounter == 0 && h.Subtype == header.HandshakeIX1MLKEM:
 		ft.cookies++
 	case fh != nil:
 		ft.fragments++
@@ -160,7 +160,7 @@ func TestFragmentedHandshake_BigCerts(t *testing.T) {
 	theirControl.Stop()
 }
 
-// Default hybrid certificates also travel as fragments.
+// Default hybrid certificates also travel as fragments (except fixed-size msg4 confirm).
 func TestFragmentedHandshake_DefaultCerts(t *testing.T) {
 	t.Parallel()
 	myControl, theirControl, myVpn, theirVpn, r := newFragmentPair(t, nil, nil, nil, nil)

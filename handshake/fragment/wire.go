@@ -44,7 +44,6 @@ var (
 	ErrMsgLen        = errors.New("fragment has a zero MsgLen")
 	ErrNoCookie      = errors.New("fragment is too short for its cookie")
 	ErrSymbolSize    = errors.New("fragment symbol size does not match its MsgLen")
-	ErrSubtype       = errors.New("handshake subtype has no fragmented form")
 )
 
 // Cookie proves a sender received a responder's reply at its address.
