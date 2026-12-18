@@ -555,40 +555,37 @@ func runPrintRelays(ifce *Interface) any {
 			ro.RelayForAddrs = append(ro.RelayForAddrs, relayFor{Error: "could not find hostinfo"})
 			continue
 		}
-		for _, vpnAddr := range relayHI.relayState.CopyRelayForIps() {
+		for _, r := range relayHI.relayState.CopyAllRelayFor() {
 			rf := relayFor{}
-			r, ok := relayHI.relayState.GetRelayForByAddr(vpnAddr)
-			if ok {
-				t := ""
-				switch r.Type {
-				case ForwardingType:
-					t = "forwarding"
-				case TerminalType:
-					t = "terminal"
-				default:
-					t = "unknown"
-				}
-
-				st := ""
-				switch r.State {
-				case Requested:
-					st = "requested"
-				case Established:
-					st = "established"
-				default:
-					st = "unknown"
-				}
-
-				rf.LocalIndex = r.LocalIndex
-				rf.RemoteIndex = r.RemoteIndex
-				rf.PeerAddr = r.PeerAddr
-				rf.Type = t
-				rf.State = st
-				if rf.LocalIndex != k {
-					rf.Error = fmt.Sprintf("hostmap LocalIndex '%v' does not match RelayState LocalIndex", k)
-				}
+			t := ""
+			switch r.Type {
+			case ForwardingType:
+				t = "forwarding"
+			case TerminalType:
+				t = "terminal"
+			default:
+				t = "unknown"
 			}
-			relayedHI := ifce.hostMap.QueryVpnAddr(vpnAddr)
+
+			st := ""
+			switch r.State {
+			case Requested:
+				st = "requested"
+			case Established:
+				st = "established"
+			default:
+				st = "unknown"
+			}
+
+			rf.LocalIndex = r.LocalIndex
+			rf.RemoteIndex = r.RemoteIndex
+			rf.PeerAddr = r.PeerAddr
+			rf.Type = t
+			rf.State = st
+			if rf.LocalIndex != k {
+				rf.Error = fmt.Sprintf("hostmap LocalIndex '%v' does not match RelayState LocalIndex", k)
+			}
+			relayedHI := ifce.hostMap.QueryVpnAddr(r.PeerAddr)
 			if relayedHI != nil {
 				rf.RelayedThrough = append(rf.RelayedThrough, relayedHI.relayState.CopyRelayIps()...)
 			}

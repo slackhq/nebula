@@ -73,17 +73,38 @@ type HostMap struct {
 }
 
 // For synchronization, treat the pointed-to Relay struct as immutable. To edit the Relay
-// struct, make a copy of an existing value, edit the fileds in the copy, and
-// then store a pointer to the new copy in both realyForBy* maps.
+// struct, make a copy of an existing value, edit the fields in the copy, and
+// then store a pointer to the new copy in both relay maps via store().
 type RelayState struct {
 	sync.RWMutex
 
 	relays []netip.Addr // Ordered set of VpnAddrs of Hosts to use as relays to access this peer
 	// For data race avoidance, the contents of a *Relay are treated immutably. To update a *Relay, copy the existing data,
-	// modify what needs to be updated, and store the new modified copy in the relayForByIp and relayForByIdx maps (with
-	// the RelayState Lock held)
-	relayForByAddr map[netip.Addr]*Relay // Maps vpnAddr of peers for which this HostInfo is a relay to some Relay info
-	relayForByIdx  map[uint32]*Relay     // Maps a local index to some Relay info
+	// modify what needs to be updated, and store the new modified copy via store() (with the RelayState Lock held).
+	// Terminal relays ("I reach PeerAddr through this HostInfo") and forwarding halves
+	// ("I forward between this HostInfo and PeerAddr") are stored in separate maps so that
+	// mutual relay peers never overwrite each other's entries for the same PeerAddr.
+	relayForByAddr   map[netip.Addr]*Relay // Terminal relays keyed by PeerAddr
+	forwardingByAddr map[netip.Addr]*Relay // Forwarding halves keyed by PeerAddr (lazy)
+	relayForByIdx    map[uint32]*Relay     // Every relay (terminal and forwarding) keyed by LocalIndex
+}
+
+func (rs *RelayState) store(r *Relay) {
+	if r.Type == ForwardingType {
+		if rs.forwardingByAddr == nil {
+			rs.forwardingByAddr = make(map[netip.Addr]*Relay)
+		}
+		rs.forwardingByAddr[r.PeerAddr] = r
+	} else {
+		if rs.relayForByAddr == nil {
+			rs.relayForByAddr = make(map[netip.Addr]*Relay)
+		}
+		rs.relayForByAddr[r.PeerAddr] = r
+	}
+	if rs.relayForByIdx == nil {
+		rs.relayForByIdx = make(map[uint32]*Relay)
+	}
+	rs.relayForByIdx[r.LocalIndex] = r
 }
 
 func (rs *RelayState) DeleteRelay(ip netip.Addr) {
@@ -103,8 +124,17 @@ func (rs *RelayState) UpdateRelayForByIpState(vpnIp netip.Addr, state int) {
 	if r, ok := rs.relayForByAddr[vpnIp]; ok {
 		newRelay := *r
 		newRelay.State = state
-		rs.relayForByAddr[newRelay.PeerAddr] = &newRelay
-		rs.relayForByIdx[newRelay.LocalIndex] = &newRelay
+		rs.store(&newRelay)
+	}
+}
+
+func (rs *RelayState) UpdateForwardingByIpState(vpnIp netip.Addr, state int) {
+	rs.Lock()
+	defer rs.Unlock()
+	if r, ok := rs.forwardingByAddr[vpnIp]; ok {
+		newRelay := *r
+		newRelay.State = state
+		rs.store(&newRelay)
 	}
 }
 
@@ -114,8 +144,7 @@ func (rs *RelayState) UpdateRelayForByIdxState(idx uint32, state int) {
 	if r, ok := rs.relayForByIdx[idx]; ok {
 		newRelay := *r
 		newRelay.State = state
-		rs.relayForByAddr[newRelay.PeerAddr] = &newRelay
-		rs.relayForByIdx[newRelay.LocalIndex] = &newRelay
+		rs.store(&newRelay)
 	}
 }
 
@@ -155,9 +184,14 @@ func (rs *RelayState) CopyRelayIps() []netip.Addr {
 func (rs *RelayState) CopyRelayForIps() []netip.Addr {
 	rs.RLock()
 	defer rs.RUnlock()
-	currentRelays := make([]netip.Addr, 0, len(rs.relayForByAddr))
+	currentRelays := make([]netip.Addr, 0, len(rs.relayForByAddr)+len(rs.forwardingByAddr))
 	for relayIp := range rs.relayForByAddr {
 		currentRelays = append(currentRelays, relayIp)
+	}
+	for relayIp := range rs.forwardingByAddr {
+		if _, dup := rs.relayForByAddr[relayIp]; !dup {
+			currentRelays = append(currentRelays, relayIp)
+		}
 	}
 	return currentRelays
 }
@@ -182,8 +216,7 @@ func (rs *RelayState) CompleteRelayByIP(vpnIp netip.Addr, remoteIdx uint32) bool
 	newRelay := *r
 	newRelay.State = Established
 	newRelay.RemoteIndex = remoteIdx
-	rs.relayForByIdx[r.LocalIndex] = &newRelay
-	rs.relayForByAddr[r.PeerAddr] = &newRelay
+	rs.store(&newRelay)
 	return true
 }
 
@@ -199,8 +232,7 @@ func (rs *RelayState) CompleteRelayByIdx(localIdx uint32, remoteIdx uint32) (rel
 	newRelay := *r
 	newRelay.State = Established
 	newRelay.RemoteIndex = remoteIdx
-	rs.relayForByIdx[r.LocalIndex] = &newRelay
-	rs.relayForByAddr[r.PeerAddr] = &newRelay
+	rs.store(&newRelay)
 	return &newRelay, r.State == Requested, true
 }
 
@@ -209,6 +241,20 @@ func (rs *RelayState) QueryRelayForByIp(vpnIp netip.Addr) (*Relay, bool) {
 	defer rs.RUnlock()
 	r, ok := rs.relayForByAddr[vpnIp]
 	return r, ok
+}
+
+func (rs *RelayState) QueryForwardingByIp(vpnIp netip.Addr) (*Relay, bool) {
+	rs.RLock()
+	defer rs.RUnlock()
+	r, ok := rs.forwardingByAddr[vpnIp]
+	return r, ok
+}
+
+func (rs *RelayState) QueryRelayByTypeAndIp(relayType int, vpnIp netip.Addr) (*Relay, bool) {
+	if relayType == ForwardingType {
+		return rs.QueryForwardingByIp(vpnIp)
+	}
+	return rs.QueryRelayForByIp(vpnIp)
 }
 
 func (rs *RelayState) QueryRelayForByIdx(idx uint32) (*Relay, bool) {
@@ -221,7 +267,20 @@ func (rs *RelayState) QueryRelayForByIdx(idx uint32) (*Relay, bool) {
 func (rs *RelayState) InsertRelay(ip netip.Addr, idx uint32, r *Relay) {
 	rs.Lock()
 	defer rs.Unlock()
-	rs.relayForByAddr[ip] = r
+	if r.Type == ForwardingType {
+		if rs.forwardingByAddr == nil {
+			rs.forwardingByAddr = make(map[netip.Addr]*Relay)
+		}
+		rs.forwardingByAddr[ip] = r
+	} else {
+		if rs.relayForByAddr == nil {
+			rs.relayForByAddr = make(map[netip.Addr]*Relay)
+		}
+		rs.relayForByAddr[ip] = r
+	}
+	if rs.relayForByIdx == nil {
+		rs.relayForByIdx = make(map[uint32]*Relay)
+	}
 	rs.relayForByIdx[idx] = r
 }
 
@@ -593,6 +652,14 @@ func (hm *HostMap) QueryVpnAddr(vpnIp netip.Addr) *HostInfo {
 }
 
 func (hm *HostMap) QueryVpnAddrsRelayFor(targetIps []netip.Addr, relayHostIp netip.Addr) (*HostInfo, *Relay, error) {
+	return hm.queryVpnAddrsRelayByType(targetIps, relayHostIp, TerminalType)
+}
+
+func (hm *HostMap) QueryVpnAddrsForwardingFor(targetIps []netip.Addr, peerHostIp netip.Addr) (*HostInfo, *Relay, error) {
+	return hm.queryVpnAddrsRelayByType(targetIps, peerHostIp, ForwardingType)
+}
+
+func (hm *HostMap) queryVpnAddrsRelayByType(targetIps []netip.Addr, relayHostIp netip.Addr, relayType int) (*HostInfo, *Relay, error) {
 	hm.RLock()
 	defer hm.RUnlock()
 
@@ -604,7 +671,7 @@ func (hm *HostMap) QueryVpnAddrsRelayFor(targetIps []netip.Addr, relayHostIp net
 	}
 
 	for _, targetIp := range targetIps {
-		r, ok := h.relayState.QueryRelayForByIp(targetIp)
+		r, ok := h.relayState.QueryRelayByTypeAndIp(relayType, targetIp)
 		if ok && r.State == Established {
 			return h, r, nil
 		}
@@ -614,7 +681,7 @@ func (hm *HostMap) QueryVpnAddrsRelayFor(targetIps []netip.Addr, relayHostIp net
 		// list[0] is the primary we already checked
 		for _, h := range list[1:] {
 			for _, targetIp := range targetIps {
-				r, ok := h.relayState.QueryRelayForByIp(targetIp)
+				r, ok := h.relayState.QueryRelayByTypeAndIp(relayType, targetIp)
 				if ok && r.State == Established {
 					return h, r, nil
 				}
@@ -634,7 +701,7 @@ func (hm *HostMap) unlockedDisestablishVpnAddrRelayFor(hi *HostInfo) {
 	for _, rs := range hi.relayState.CopyAllRelayFor() {
 		if rs.Type == ForwardingType {
 			for _, h := range hm.unlockedGetHostList(rs.PeerAddr) {
-				h.relayState.UpdateRelayForByIpState(hi.vpnAddrs[0], Disestablished)
+				h.relayState.UpdateForwardingByIpState(hi.vpnAddrs[0], Disestablished)
 			}
 		}
 	}

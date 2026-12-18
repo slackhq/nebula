@@ -57,8 +57,8 @@ func TestPrintRelaysReportsErrorsAsText(t *testing.T) {
 	hi := hm.Relays[1]
 	r := &Relay{Type: ForwardingType, State: Established, PeerAddr: peer, LocalIndex: 1, RemoteIndex: 2}
 	hi.relayState = RelayState{
-		relayForByAddr: map[netip.Addr]*Relay{peer: r},
-		relayForByIdx:  map[uint32]*Relay{r.LocalIndex: r},
+		forwardingByAddr: map[netip.Addr]*Relay{peer: r},
+		relayForByIdx:    map[uint32]*Relay{r.LocalIndex: r},
 	}
 	hm.Hosts[relay] = hi
 	assert.JSONEq(t, `{"Relays":[{"NebulaAddr":"10.0.0.1","RelayForAddrs":[{"Type":"forwarding","State":"established","PeerAddr":"10.0.0.2","LocalIndex":1,"RemoteIndex":2,"RelayedThrough":null}]}]}`, marshal())
