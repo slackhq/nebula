@@ -3,7 +3,9 @@ package handshake
 import (
 	"crypto"
 	"crypto/ecdh"
+	"crypto/fips140"
 	"fmt"
+	"io"
 
 	"github.com/flynn/noise"
 	"github.com/slackhq/nebula/cert"
@@ -139,7 +141,11 @@ func (hybridDH25519) PrivateKeyLen() int { return 32 }
 func (hybridDH25519) PublicKeyLen() int  { return 32 }
 
 func (hybridDH25519) PublicKey(private []byte) ([]byte, error) {
-	k, err := ecdh.X25519().NewPrivateKey(private)
+	var k *ecdh.PrivateKey
+	var err error
+	fips140.WithoutEnforcement(func() { // Hybrid of ML-KEM, which is Approved.
+		k, err = ecdh.X25519().NewPrivateKey(private)
+	})
 	if err != nil {
 		return nil, fmt.Errorf("x25519: %w", err)
 	}
@@ -147,8 +153,26 @@ func (hybridDH25519) PublicKey(private []byte) ([]byte, error) {
 }
 
 func (hybridDH25519) ValidatePublicKey(public []byte) error {
-	if _, err := ecdh.X25519().NewPublicKey(public); err != nil {
+	var err error
+	fips140.WithoutEnforcement(func() { // Hybrid of ML-KEM, which is Approved.
+		_, err = ecdh.X25519().NewPublicKey(public)
+	})
+	if err != nil {
 		return fmt.Errorf("x25519: %w", err)
 	}
 	return nil
+}
+
+func (s hybridDH25519) GenerateKeypair(rng io.Reader) (dhKey noise.DHKey, err error) {
+	fips140.WithoutEnforcement(func() { // Hybrid of ML-KEM, which is Approved.
+		dhKey, err = s.DHFunc.GenerateKeypair(rng)
+	})
+	return dhKey, err
+}
+
+func (s hybridDH25519) DH(privkey, pubkey []byte) (res []byte, err error) {
+	fips140.WithoutEnforcement(func() { // Hybrid of ML-KEM, which is Approved.
+		res, err = s.DHFunc.DH(privkey, pubkey)
+	})
+	return res, err
 }

@@ -14,21 +14,11 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// FIPS 140-only mode refuses Ed25519_MLKEM768_MLDSA65 (for its X25519) and allows
-// P384_MLKEM1024_MLDSA87 and MLKEM1024_MLDSA87 with AESGCM (refusing ChaChaPoly).
+// FIPS 140-only mode allows every curve with a KEM, Ed25519_MLKEM768_MLDSA65 included as a hybrid of ML-KEM, with
+// AESGCM (refusing ChaChaPoly).
 func TestCipherFunc_KEMCurves(t *testing.T) {
-	for _, cipher := range []string{"aes", "chachapoly"} {
-		cf, err := cipherFunc(cert.Curve_Ed25519_MLKEM768_MLDSA65, cipher, false)
-		require.NoError(t, err)
-		want := map[string]string{"aes": "AESGCM", "chachapoly": "ChaChaPoly"}[cipher]
-		assert.Equal(t, want, cf.CipherName())
-	}
-
-	cf, err := cipherFunc(cert.Curve_Ed25519_MLKEM768_MLDSA65, "aes", true)
-	require.EqualError(t, err, "pki: use of Ed25519_MLKEM768_MLDSA65 is not allowed in FIPS 140-only mode")
-	assert.Nil(t, cf)
-
 	for _, curve := range []cert.Curve{
+		cert.Curve_Ed25519_MLKEM768_MLDSA65,
 		cert.Curve_P384_MLKEM1024_MLDSA87,
 		cert.Curve_MLKEM1024_MLDSA87,
 	} {

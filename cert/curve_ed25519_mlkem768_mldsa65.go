@@ -4,6 +4,7 @@ import (
 	"crypto"
 	"crypto/ecdh"
 	"crypto/ed25519"
+	"crypto/fips140"
 	"crypto/mldsa"
 	"crypto/mlkem"
 	"crypto/rand"
@@ -37,8 +38,9 @@ func init() {
 		flags:  []string{"Ed25519-MLKEM768-MLDSA65"},
 		hybrid: true,
 		kem:    true,
-		// crypto/ecdh refuses X25519 in FIPS 140-only mode.
-		fipsApproved: false,
+		// X25519 is the traditional half of an ML-KEM hybrid. NIST SP 800-227 §4.6.2 approves combining it
+		// with an approved KEM's shared secret via an SP 800-56C KDF (noise's MixKey: HKDF over ss_mlkem||ss_x25519).
+		fipsApproved: true,
 		// SHA-512 throughout, as the composite signature's pre-hash: a fingerprint's collision resistance is then 256
 		// bits (NIST SP 800-57 Part 1 Rev. 5, Table 3), where SHA-256's 128 would sit below ML-DSA-65's category 3.
 		hash: crypto.SHA512,
@@ -150,7 +152,10 @@ func x25519MLKEM768PublicKey(sk []byte) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	xSK, err := ecdh.X25519().NewPrivateKey(sk[mlkem.SeedSize:])
+	var xSK *ecdh.PrivateKey
+	fips140.WithoutEnforcement(func() { // Hybrid of ML-KEM, which is Approved.
+		xSK, err = ecdh.X25519().NewPrivateKey(sk[mlkem.SeedSize:])
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -179,7 +184,10 @@ func x25519MLKEM768GenerateKeypair() (pub, priv []byte, err error) {
 	if err != nil {
 		return nil, nil, err
 	}
-	xSK, err := ecdh.X25519().GenerateKey(rand.Reader)
+	var xSK *ecdh.PrivateKey
+	fips140.WithoutEnforcement(func() { // Hybrid of ML-KEM, which is Approved.
+		xSK, err = ecdh.X25519().GenerateKey(rand.Reader)
+	})
 	if err != nil {
 		return nil, nil, err
 	}
