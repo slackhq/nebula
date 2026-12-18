@@ -397,9 +397,9 @@ func (m *ixHandshakeManager) beginHandshake(via ViaSender, packet []byte) {
 	// packet aliases the listener's incoming buffer, so copy msg1 before storing.
 	hostinfo.setHandshakeExchange(bytes.Clone(packet[header.Len:]), response)
 
-	hostinfo.remotes = f.lightHouse.QueryCache(vpnAddrs)
 	if !via.IsRelayed {
-		hostinfo.SetRemote(via.UdpAddr)
+		addr := via.UdpAddr
+		hostinfo.remote.Store(&addr)
 	}
 	hostinfo.buildNetworks(f.myVpnNetworksTable, remoteCert.Certificate)
 
@@ -409,6 +409,9 @@ func (m *ixHandshakeManager) beginHandshake(via ViaSender, packet []byte) {
 		return
 	}
 
+	if !via.IsRelayed {
+		hostinfo.remotes.LearnRemote(hostinfo.vpnAddrs[0], via.UdpAddr)
+	}
 	m.sendHandshakeResponse(via, response, hostinfo, false)
 	hostinfo.remotes.RefreshFromHandshake(vpnAddrs)
 

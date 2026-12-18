@@ -3,6 +3,7 @@ package nebula
 import (
 	"log/slog"
 	"net/netip"
+	"sync"
 	"testing"
 	"time"
 
@@ -393,6 +394,145 @@ func Test_CloseTunnelEvictsWithoutPendingHandshake(t *testing.T) {
 	f.closeTunnel(established)
 	assert.NotContains(t, f.hostMap.Hosts, vpnAddr)
 	assert.NotContains(t, f.lightHouse.addrMap, vpnAddr)
+}
+
+// Tearing down the last established tunnel while an outbound handshake is pending
+// must leave the peer's RemoteList in the lighthouse cache so the pending handshake
+// keeps seeing new addresses (and preserves any explicit remote set on it).
+func Test_CloseTunnelPreservesRemotesWithPendingHandshake(t *testing.T) {
+	vpnAddr := netip.MustParseAddr("172.1.1.2")
+	explicit := netip.MustParseAddrPort("192.0.2.1:4242")
+	learned := netip.MustParseAddrPort("198.51.100.7:4242")
+
+	for _, tc := range []struct {
+		name  string
+		start func(*HandshakeManager, netip.Addr, func(*HandshakeHostInfo)) *HostInfo
+	}{
+		{"ix", func(hm *HandshakeManager, ip netip.Addr, cb func(*HandshakeHostInfo)) *HostInfo {
+			return hm.ix.startHandshake(ip, cb)
+		}},
+		{"kem", func(hm *HandshakeManager, ip netip.Addr, cb func(*HandshakeHostInfo)) *HostInfo {
+			return hm.kem.startHandshake(ip, cb)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			hm, f, established := newRemotesRaceFixture(t, vpnAddr)
+			pending := tc.start(hm, vpnAddr, func(hh *HandshakeHostInfo) {
+				hh.hostinfo.SetRemote(explicit)
+			})
+			require.Same(t, established.remotes, pending.remotes)
+
+			f.closeTunnel(established)
+			assert.NotContains(t, f.hostMap.Hosts, vpnAddr)
+			assert.Same(t, pending.remotes, f.lightHouse.addrMap[vpnAddr], "pending handshake's RemoteList must stay cached")
+			assert.Contains(t, pending.remotes.CopyAddrs(nil), explicit, "explicit remote must survive tunnel close")
+
+			// A later lighthouse update populates the same list.
+			f.lightHouse.QueryCache([]netip.Addr{vpnAddr}).LearnRemote(netip.MustParseAddr("172.1.1.1"), learned)
+			addrs := pending.remotes.CopyAddrs(nil)
+			assert.Contains(t, addrs, explicit)
+			assert.Contains(t, addrs, learned)
+		})
+	}
+
+	t.Run("multi-ip secondary address", func(t *testing.T) {
+		primary := netip.MustParseAddr("172.1.1.2")
+		secondary := netip.MustParseAddr("172.1.1.3")
+		hm, f, established := newRemotesRaceFixture(t, primary)
+
+		// Upgrade the established tunnel and lighthouse cache to two VPN addresses.
+		f.hostMap.Lock()
+		f.hostMap.unlockedDeleteHostInfo(established)
+		established.vpnAddrs = []netip.Addr{primary, secondary}
+		established.remotes = f.lightHouse.QueryCache(established.vpnAddrs)
+		f.lightHouse.Lock()
+		f.lightHouse.addrMap[secondary] = established.remotes
+		f.lightHouse.Unlock()
+		f.hostMap.unlockedAddHostInfo(established, f)
+		f.hostMap.Unlock()
+
+		pending := hm.ix.startHandshake(secondary, nil)
+		require.Same(t, established.remotes, pending.remotes)
+
+		f.closeTunnel(established)
+		assert.Same(t, pending.remotes, f.lightHouse.addrMap[primary])
+		assert.Same(t, pending.remotes, f.lightHouse.addrMap[secondary])
+	})
+}
+
+// A responder completing after closeTunnel evicted the prior list must be attached to
+// the lighthouse's live RemoteList, not an orphaned one.
+func Test_CheckAndCompleteAttachesLiveRemotesAfterCloseTunnel(t *testing.T) {
+	vpnAddr := netip.MustParseAddr("172.1.1.2")
+	hm, f, established := newRemotesRaceFixture(t, vpnAddr)
+	oldList := established.remotes
+
+	// Simulate closeTunnel running before CheckAndComplete takes hostMap.Lock().
+	f.closeTunnel(established)
+	require.NotContains(t, f.lightHouse.addrMap, vpnAddr)
+
+	responder := &HostInfo{
+		vpnAddrs:        []netip.Addr{vpnAddr},
+		localIndexId:    2,
+		remoteIndexId:   202,
+		ConnectionState: &ConnectionState{},
+	}
+	_, err := hm.CheckAndComplete(responder, f)
+	require.NoError(t, err)
+	require.NotNil(t, responder.remotes)
+	assert.NotSame(t, oldList, responder.remotes)
+	assert.Same(t, f.lightHouse.addrMap[vpnAddr], responder.remotes)
+
+	learned := netip.MustParseAddrPort("203.0.113.9:4242")
+	f.lightHouse.QueryCache([]netip.Addr{vpnAddr}).LearnRemote(vpnAddr, learned)
+	assert.Contains(t, responder.remotes.CopyAddrs(nil), learned)
+}
+
+// Concurrent StartHandshake and closeTunnel must never leave a pending handshake
+// holding an evicted RemoteList.
+func Test_CloseTunnelAndStartHandshakeRace(t *testing.T) {
+	vpnAddr := netip.MustParseAddr("172.1.1.2")
+	hm, f, established := newRemotesRaceFixture(t, vpnAddr)
+	f.closeTunnel(established)
+
+	const iters = 500
+	var wg sync.WaitGroup
+	wg.Add(2)
+
+	go func() {
+		defer wg.Done()
+		for i := range uint32(iters) {
+			hi := &HostInfo{
+				vpnAddrs:      []netip.Addr{vpnAddr},
+				localIndexId:  1000 + i,
+				remoteIndexId: 2000 + i,
+				remotes:       f.lightHouse.QueryCache([]netip.Addr{vpnAddr}),
+			}
+			f.hostMap.Lock()
+			f.hostMap.unlockedAddHostInfo(hi, f)
+			f.hostMap.Unlock()
+			f.closeTunnel(hi)
+		}
+	}()
+
+	go func() {
+		defer wg.Done()
+		for i := range iters {
+			var pending *HostInfo
+			if i%2 == 0 {
+				pending = hm.ix.startHandshake(vpnAddr, nil)
+			} else {
+				pending = hm.kem.startHandshake(vpnAddr, nil)
+			}
+			f.lightHouse.RLock()
+			cached := f.lightHouse.addrMap[vpnAddr]
+			f.lightHouse.RUnlock()
+			assert.Same(t, pending.remotes, cached, "pending handshake must stay attached to lighthouse cache")
+			hm.DeleteHostInfo(pending)
+		}
+	}()
+
+	wg.Wait()
 }
 
 func TestECMPGateways(t *testing.T) {
