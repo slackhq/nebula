@@ -1121,6 +1121,9 @@ func TestHybridRestartConcurrentStartHandshake(t *testing.T) {
 	hs := beginHybridHandshake(t, hm, respAddr, nil)
 
 	stop := make(chan struct{})
+	cached := make(chan struct{})
+	var cachedOnce sync.Once
+	var first *cachedPacket
 	var wg sync.WaitGroup
 	wg.Add(1)
 	go func() {
@@ -1134,10 +1137,18 @@ func TestHybridRestartConcurrentStartHandshake(t *testing.T) {
 					if len(hh.packetStore) < maxCachedPackets {
 						hh.packetStore = append(hh.packetStore, &cachedPacket{packet: []byte("pkt")})
 					}
+					cachedOnce.Do(func() {
+						first = hh.packetStore[0]
+						close(cached)
+					})
 				})
 			}
 		}
 	}()
+
+	// Restart only once a packet is cached. The caller keeps refilling packetStore, so the test checks that this first
+	// packet survives every restart, not just that the store is non-empty.
+	<-cached
 
 	for i := 0; i < 10; i++ {
 		hs.Lock()
@@ -1153,7 +1164,8 @@ func TestHybridRestartConcurrentStartHandshake(t *testing.T) {
 
 	require.Same(t, hs, hm.kem.initiator(respAddr))
 	assert.Equal(t, int64(10), hs.counter)
-	assert.NotEmpty(t, hs.packetStore)
+	require.NotEmpty(t, hs.packetStore)
+	assert.Same(t, first, hs.packetStore[0], "a restart dropped a cached packet")
 }
 
 // TestDualStyleCoexistence verifies that ixHandshakeManager and kemHandshakeManager
