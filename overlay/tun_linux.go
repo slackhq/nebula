@@ -815,18 +815,19 @@ func (t *tun) updateRoutes(r netlink.RouteUpdate) {
 	ones, _ := r.Dst.Mask.Size()
 	dst := netip.PrefixFrom(dstAddr, ones)
 
-	newTree := t.routeTree.Load().Clone()
+	old := t.routeTree.Load()
+	var newTree *bart.Table[routing.Gateways]
 
 	t.routesFromSystemLock.Lock()
 	if r.Type == unix.RTM_NEWROUTE {
 		t.l.Info("Adding route", "destination", dst, "via", gateways)
 		t.routesFromSystem[dst] = gateways
-		newTree.Insert(dst, gateways)
+		newTree = old.InsertPersist(dst, gateways)
 
 	} else {
 		t.l.Info("Removing route", "destination", dst, "via", gateways)
 		delete(t.routesFromSystem, dst)
-		newTree.Delete(dst)
+		newTree = old.DeletePersist(dst)
 	}
 	t.routesFromSystemLock.Unlock()
 	t.routeTree.Store(newTree)
