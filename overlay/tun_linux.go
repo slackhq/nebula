@@ -715,20 +715,7 @@ func (t *tun) watchRoutes() {
 				}
 
 				// Take whatever else is already queued so a burst becomes a single new route table
-				batch = append(batch[:0], r)
-			drain:
-				for len(batch) < routeUpdateBatch {
-					select {
-					case r, ok = <-rch:
-						if !ok {
-							break drain
-						}
-						batch = append(batch, r)
-					default:
-						break drain
-					}
-				}
-
+				batch, ok = drainRouteUpdates(rch, append(batch[:0], r))
 				t.updateRoutes(batch)
 				if !ok {
 					return
@@ -739,6 +726,23 @@ func (t *tun) watchRoutes() {
 			}
 		}
 	}()
+}
+
+// drainRouteUpdates appends updates already queued on rch to batch, without blocking, until rch is empty or batch
+// holds routeUpdateBatch updates. It returns false if rch was closed.
+func drainRouteUpdates(rch <-chan netlink.RouteUpdate, batch []netlink.RouteUpdate) ([]netlink.RouteUpdate, bool) {
+	for len(batch) < routeUpdateBatch {
+		select {
+		case r, ok := <-rch:
+			if !ok {
+				return batch, false
+			}
+			batch = append(batch, r)
+		default:
+			return batch, true
+		}
+	}
+	return batch, true
 }
 
 func (t *tun) isGatewayInVpnNetworks(gwAddr netip.Addr) bool {
