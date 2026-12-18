@@ -273,12 +273,12 @@ func (t *tun) reload(c *config.C, initial bool, r *config.Reload) error {
 		return err
 	}
 
-	// Bring along any routes learned from the system route table on reload
+	// Bring along any routes learned from the system route table on reload. Hold the lock until the new tree is
+	// stored so a concurrent system route update can't be lost between the copy and the store.
 	t.routesFromSystemLock.Lock()
 	for dst, gw := range t.routesFromSystem {
 		routeTree.Insert(dst, gw)
 	}
-	t.routesFromSystemLock.Unlock()
 
 	oldDefaultMTU := t.DefaultMTU
 	oldMaxMTU := t.MaxMTU
@@ -300,6 +300,7 @@ func (t *tun) reload(c *config.C, initial bool, r *config.Reload) error {
 	// Teach nebula how to handle the routes before establishing them in the system table
 	oldRoutes := t.Routes.Swap(&routes)
 	t.routeTree.Store(routeTree)
+	t.routesFromSystemLock.Unlock()
 
 	if !initial {
 		if oldMaxMTU != newMaxMTU {
