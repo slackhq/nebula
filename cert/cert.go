@@ -176,7 +176,7 @@ func recombine(v Version, rawCertBytes, publicKey []byte, curve Curve, keyValida
 // CAPool blocklist testing through `VerifyCertificate` and `VerifyCachedCertificate` automatically performs this step.
 func CalculateAlternateFingerprint(c Certificate) (string, error) {
 	ci := curves[c.Curve()]
-	if ci == nil || ci.hybrid || ci.alternateSignature == nil {
+	if ci == nil || !ci.signatureInFingerprint || ci.alternateSignature == nil {
 		return "", nil
 	}
 

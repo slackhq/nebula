@@ -193,13 +193,13 @@ func TestCertificateV2FingerprintSignatureInclusion(t *testing.T) {
 		return hex.EncodeToString(h.Sum(nil))
 	}
 
-	var sawHybrid, sawNonHybrid []Curve
+	var sawExcluded, sawIncluded []Curve
 	for _, curve := range slices.Sorted(maps.Keys(curves)) {
 		ci := curves[curve]
-		if ci.hybrid {
-			sawHybrid = append(sawHybrid, curve)
+		if ci.signatureInFingerprint {
+			sawIncluded = append(sawIncluded, curve)
 		} else {
-			sawNonHybrid = append(sawNonHybrid, curve)
+			sawExcluded = append(sawExcluded, curve)
 		}
 
 		t.Run(curve.String(), func(t *testing.T) {
@@ -219,26 +219,26 @@ func TestCertificateV2FingerprintSignatureInclusion(t *testing.T) {
 
 					fp, err := v2.Fingerprint()
 					require.NoError(t, err)
-					assert.Equal(t, expectedHash(v2, !ci.hybrid), fp)
+					assert.Equal(t, expectedHash(v2, ci.signatureInFingerprint), fp)
 
 					mutated := v2.Copy().(*certificateV2)
 					mutated.signature[0] ^= 0xff
 					mutatedFP, err := mutated.Fingerprint()
 					require.NoError(t, err)
 
-					if ci.hybrid {
-						assert.Equal(t, fp, mutatedFP, "hybrid fingerprint must not depend on signature")
+					if !ci.signatureInFingerprint {
+						assert.Equal(t, fp, mutatedFP, "fingerprint must not depend on signature")
 						altFP, err := CalculateAlternateFingerprint(v2)
 						require.NoError(t, err)
 						assert.Empty(t, altFP)
 					} else {
-						assert.NotEqual(t, fp, mutatedFP, "non-hybrid fingerprint must depend on signature")
+						assert.NotEqual(t, fp, mutatedFP, "legacy fingerprint must depend on signature")
 						assert.Equal(t, expectedHash(mutated, true), mutatedFP)
 					}
 				})
 			}
 
-			if ci.hybrid {
+			if !ci.signatureInFingerprint {
 				caV2 := ca.(*certificateV2)
 				expectedCAFP := expectedHash(caV2, false)
 				assert.Equal(t, expectedCAFP, host.Issuer())
@@ -258,6 +258,7 @@ func TestCertificateV2FingerprintSignatureInclusion(t *testing.T) {
 		})
 	}
 
-	assert.Equal(t, []Curve{Curve_Ed25519_MLKEM768_MLDSA65, Curve_P384_MLKEM1024_MLDSA87}, sawHybrid)
-	assert.Equal(t, []Curve{Curve_CURVE25519, Curve_P256, Curve_MLKEM1024_MLDSA87}, sawNonHybrid)
+	// Only the curves that shipped with the signature in their fingerprint may keep it.
+	assert.Equal(t, []Curve{Curve_CURVE25519, Curve_P256}, sawIncluded)
+	assert.Equal(t, []Curve{Curve_Ed25519_MLKEM768_MLDSA65, Curve_P384_MLKEM1024_MLDSA87, Curve_MLKEM1024_MLDSA87}, sawExcluded)
 }
