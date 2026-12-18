@@ -531,7 +531,9 @@ func (f *Firewall) EmitStats() {
 
 func (f *Firewall) inConns(fp firewall.Packet, h *HostInfo, caPool *cert.CAPool, localCache firewall.ConntrackCache) bool {
 	if localCache != nil {
-		if _, ok := localCache[fp]; ok {
+		// Only trust the cache while the rules are the ones the flow was validated against.
+		// After a reload the entry falls through to conntrack, which re-checks the new rules.
+		if v, ok := localCache[fp]; ok && v == f.rulesVersion {
 			return true
 		}
 	}
@@ -598,7 +600,7 @@ func (f *Firewall) inConns(fp firewall.Packet, h *HostInfo, caPool *cert.CAPool,
 	conntrack.Unlock()
 
 	if localCache != nil {
-		localCache[fp] = struct{}{}
+		localCache[fp] = f.rulesVersion
 	}
 
 	return true

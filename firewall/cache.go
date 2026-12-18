@@ -10,8 +10,10 @@ import (
 )
 
 // ConntrackCache is used as a local routine cache to know if a given flow
-// has been seen in the conntrack table.
-type ConntrackCache map[Packet]struct{}
+// has been seen in the conntrack table. Each entry records the firewall rulesVersion
+// the flow was last validated against, so a cache hit after a firewall reload can be
+// re-checked against the new rules instead of being allowed outright.
+type ConntrackCache map[Packet]uint16
 
 type ConntrackCacheTicker struct {
 	cacheV    uint64
