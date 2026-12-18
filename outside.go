@@ -277,7 +277,13 @@ func (f *Interface) closeTunnel(hostInfo *HostInfo) {
 		return
 	}
 
-	// We no longer have any tunnels with this vpn addr, clear learned lighthouse state to lower memory usage
+	// We no longer have any established tunnels with this vpn addr.
+	// Clear learned lighthouse state to lower memory usage, unless an outbound
+	// handshake is still pending and sharing that RemoteList.
+	if f.handshakeManager != nil {
+		f.handshakeManager.evictRemotesIfNotPending(hostInfo.vpnAddrs, f.lightHouse)
+		return
+	}
 	f.lightHouse.DeleteVpnAddrs(hostInfo.vpnAddrs)
 }
 
