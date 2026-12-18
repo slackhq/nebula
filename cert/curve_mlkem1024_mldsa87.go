@@ -56,8 +56,7 @@ func init() {
 	}
 }
 
-// mldsa87Verify checks an ML-DSA-87 signature of m by a CA's public key. FIPS 204 designs ML-DSA to be
-// strongly unforgeable, so no signature has a twin that would give the certificate a second fingerprint.
+// mldsa87Verify checks an ML-DSA-87 signature of m by a CA's public key.
 func mldsa87Verify(pk, m, sig []byte) bool {
 	if len(sig) != mldsa.MLDSA87SignatureSize {
 		return false

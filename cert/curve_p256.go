@@ -19,6 +19,9 @@ func init() {
 		fipsApproved: true,
 		hash:         crypto.SHA256,
 
+		// Existing blocklists hold these fingerprints, so they keep the signature.
+		signatureInFingerprint: true,
+
 		publicKeyBanner:                  P256PublicKeyBanner,
 		privateKeyBanner:                 P256PrivateKeyBanner,
 		signingPublicKeyBanner:           ECDSAP256PublicKeyBanner,

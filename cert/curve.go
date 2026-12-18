@@ -24,6 +24,11 @@ type curveInfo struct {
 	v1 bool
 	// hybrid marks a hybrid curve.
 	hybrid bool
+	// signatureInFingerprint keeps the signature in the version 2 fingerprint, for the curves that shipped that way.
+	// Leave it unset for new curves: a fingerprint over only the signed content stays one value per certificate even
+	// when signatures are malleable (ECDSA's s and n-s) or can be made again by whoever breaks one half of a hybrid,
+	// either of which would let a re-signed copy of a blocklisted certificate carry a new fingerprint.
+	signatureInFingerprint bool
 	// kem is whether the curve uses KEMs
 	kem bool
 	// fipsApproved is whether FIPS 140-only mode allows the curve's algorithms.
