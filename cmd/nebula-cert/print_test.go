@@ -29,6 +29,8 @@ func Test_printHelp(t *testing.T) {
 			"  Pass \"-\" to any path flag to read from stdin or write to stdout.\n"+
 			"  -json\n"+
 			"    \tOptional: outputs certificates in json format\n"+
+			"  -out-pub string\n"+
+			"    \tOptional: write each certificate public key in PEM format\n"+
 			"  -out-qr string\n"+
 			"    \tOptional: output a qr code image (png) of the certificate\n"+
 			"  -path string\n"+
@@ -302,4 +304,28 @@ func NewTestCert(ca cert.Certificate, signerKey []byte, name string, before, aft
 	}
 
 	return c, rawPriv
+}
+
+func TestPrintPublicKey(t *testing.T) {
+	ca, key := NewTestCaCert("ca", nil, nil, time.Time{}, time.Time{}, nil, nil, nil)
+	host, _ := NewTestCert(ca, key, "host", time.Time{}, time.Time{}, []netip.Prefix{netip.MustParsePrefix("10.0.0.1/24")}, nil, nil)
+	pem, err := host.MarshalPEM()
+	require.NoError(t, err)
+	dir := t.TempDir()
+	path, pub := dir+"/host.crt", dir+"/host.pub"
+	require.NoError(t, os.WriteFile(path, pem, 0600))
+	var out bytes.Buffer
+	require.NoError(t, printCert([]string{"-path", path, "-out-pub", pub}, &out, &out))
+	got, err := os.ReadFile(pub)
+	require.NoError(t, err)
+	assert.Equal(t, cert.MarshalPublicKeyToPEM(host.Curve(), host.PublicKey()), got)
+	assert.Contains(t, out.String(), "host")
+	require.ErrorContains(t, printCert([]string{"-path", path, "-out-pub", pub}, &out, &out), "refusing to overwrite")
+	caPEM, err := ca.MarshalPEM()
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(path, append(pem, caPEM...), 0600))
+	out.Reset()
+	require.NoError(t, printCert([]string{"-path", path, "-json", "-out-pub", "-"}, &out, &out))
+	assert.Equal(t, append(got, ca.MarshalPublicKeyPEM()...), out.Bytes())
+	require.ErrorContains(t, printCert([]string{"-path", path, "-out-pub", "-", "-out-qr", "-"}, &out, &out), "only one output")
 }
