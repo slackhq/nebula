@@ -7,9 +7,13 @@ import (
 	"net/netip"
 	"testing"
 
+	"github.com/gaissmai/bart"
+
 	"github.com/google/gopacket"
 	"github.com/google/gopacket/layers"
+	"github.com/slackhq/nebula/header"
 	"github.com/slackhq/nebula/iputil"
+	"github.com/slackhq/nebula/test"
 
 	"github.com/slackhq/nebula/firewall"
 	"github.com/stretchr/testify/assert"
@@ -840,4 +844,70 @@ func Test_newPacket_parsedFields(t *testing.T) {
 	require.NoError(t, newPacket(f6n, true, p))
 	assert.True(t, p.Fragment)
 	assert.True(t, p.FragAny)
+}
+
+// TestRecvErrorRelayOnlyTunnelIgnoresUnknownSource verifies that a recv_error cannot tear down a tunnel
+// that was established over a relay. Such a tunnel has no stored underlay remote, so there is no source
+// address a legitimate recv_error could come from, and any sender that knows the cleartext remote index
+// must be ignored. Direct tunnels must still be torn down by a recv_error from their stored remote.
+func TestRecvErrorRelayOnlyTunnelIgnoresUnknownSource(t *testing.T) {
+	l := test.NewLogger()
+	hm := newHostMap(l)
+
+	lh := &LightHouse{l: l, addrMap: map[netip.Addr]*RemoteList{}}
+	emptyStatic := map[netip.Addr]struct{}{}
+	lh.staticList.Store(&emptyStatic)
+	f := &Interface{
+		l:                     l,
+		hostMap:               hm,
+		handshakeManager:      NewHandshakeManager(l, hm, nil, nil, defaultHandshakeConfig),
+		acceptRecvErrorConfig: recvErrorAlways,
+		messageMetrics:        newMessageMetrics(),
+		myVpnNetworksTable:    new(bart.Lite),
+		lightHouse:            lh,
+	}
+
+	directRemote := netip.MustParseAddrPort("198.51.100.10:4242")
+	direct := &HostInfo{
+		vpnAddrs:        []netip.Addr{netip.MustParseAddr("10.0.0.10")},
+		localIndexId:    1001,
+		remoteIndexId:   0x11111111,
+		ConnectionState: &ConnectionState{},
+	}
+	direct.remotes = NewRemoteList(direct.vpnAddrs, nil)
+	direct.SetRemote(directRemote)
+	hm.unlockedAddHostInfo(direct, f)
+
+	// A relayed handshake never records an underlay remote for the peer.
+	relayOnly := &HostInfo{
+		vpnAddrs:        []netip.Addr{netip.MustParseAddr("10.0.0.20")},
+		localIndexId:    2002,
+		remoteIndexId:   0x22222222,
+		ConnectionState: &ConnectionState{},
+	}
+	require.False(t, relayOnly.GetRemote().IsValid())
+	hm.unlockedAddHostInfo(relayOnly, f)
+
+	rxc := &rxContext{h: &header.H{}, scratch: make([]byte, mtu)}
+	recvError := func(index uint32) []byte {
+		return header.Encode(make([]byte, header.Len), header.Version, header.RecvError, 0, index, 0)
+	}
+	stranger := netip.MustParseAddrPort("203.0.113.99:55555")
+
+	// Direct tunnel: a recv_error from an unrelated address is ignored, one from the stored remote closes it.
+	f.readOutsidePackets(ViaSender{UdpAddr: stranger}, recvError(direct.remoteIndexId), rxc)
+	assert.NotNil(t, hm.QueryReverseIndex(direct.remoteIndexId))
+
+	// Relay-only tunnel: a recv_error from any underlay address must be ignored.
+	f.readOutsidePackets(ViaSender{UdpAddr: stranger}, recvError(relayOnly.remoteIndexId), rxc)
+	assert.NotNil(t, hm.QueryReverseIndex(relayOnly.remoteIndexId), "relay-only tunnel must survive recv_error from an unknown source")
+	assert.NotNil(t, hm.QueryVpnAddr(relayOnly.vpnAddrs[0]))
+
+	// A recv_error unwrapped from a relay packet must never close a tunnel, even a direct one.
+	f.readOutsidePackets(ViaSender{UdpAddr: directRemote, IsRelayed: true}, recvError(direct.remoteIndexId), rxc)
+	assert.NotNil(t, hm.QueryReverseIndex(direct.remoteIndexId), "relayed recv_error must be ignored")
+
+	// The legitimate case still works.
+	f.readOutsidePackets(ViaSender{UdpAddr: directRemote}, recvError(direct.remoteIndexId), rxc)
+	assert.Nil(t, hm.QueryReverseIndex(direct.remoteIndexId), "recv_error from the stored remote closes a direct tunnel")
 }
