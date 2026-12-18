@@ -273,12 +273,12 @@ func (t *tun) reload(c *config.C, initial bool, r *config.Reload) error {
 		return err
 	}
 
-	// Bring along any routes learned from the system route table on reload
+	// Bring along any routes learned from the system route table on reload. Hold the lock until the new tree is
+	// stored so a concurrent system route update can't be lost between the copy and the store.
 	t.routesFromSystemLock.Lock()
 	for dst, gw := range t.routesFromSystem {
 		routeTree.Insert(dst, gw)
 	}
-	t.routesFromSystemLock.Unlock()
 
 	oldDefaultMTU := t.DefaultMTU
 	oldMaxMTU := t.MaxMTU
@@ -300,6 +300,7 @@ func (t *tun) reload(c *config.C, initial bool, r *config.Reload) error {
 	// Teach nebula how to handle the routes before establishing them in the system table
 	oldRoutes := t.Routes.Swap(&routes)
 	t.routeTree.Store(routeTree)
+	t.routesFromSystemLock.Unlock()
 
 	if !initial {
 		if oldMaxMTU != newMaxMTU {
@@ -681,8 +682,12 @@ func (t *tun) advMSS(r Route) int {
 	return 0
 }
 
+// routeUpdateBatch caps how many system route updates are folded into one new route table
+const routeUpdateBatch = 1024
+
 func (t *tun) watchRoutes() {
-	rch := make(chan netlink.RouteUpdate)
+	// Buffered so a burst of updates queues up while we apply the previous batch
+	rch := make(chan netlink.RouteUpdate, routeUpdateBatch)
 	doneChan := make(chan struct{})
 
 	netlinkOptions := netlink.RouteSubscribeOptions{
@@ -699,14 +704,20 @@ func (t *tun) watchRoutes() {
 	t.routeChan = doneChan
 
 	go func() {
+		batch := make([]netlink.RouteUpdate, 0, routeUpdateBatch)
 		for {
 			select {
 			case r, ok := <-rch:
-				if ok {
-					t.updateRoutes(r)
-				} else {
+				if !ok {
 					// may be should do something here as
 					// netlink stops sending updates
+					return
+				}
+
+				// Take whatever else is already queued so a burst becomes a single new route table
+				batch, ok = drainRouteUpdates(rch, append(batch[:0], r))
+				t.updateRoutes(batch)
+				if !ok {
 					return
 				}
 			case <-doneChan:
@@ -715,6 +726,23 @@ func (t *tun) watchRoutes() {
 			}
 		}
 	}()
+}
+
+// drainRouteUpdates appends updates already queued on rch to batch, without blocking, until rch is empty or batch
+// holds routeUpdateBatch updates. It returns false if rch was closed.
+func drainRouteUpdates(rch <-chan netlink.RouteUpdate, batch []netlink.RouteUpdate) ([]netlink.RouteUpdate, bool) {
+	for len(batch) < routeUpdateBatch {
+		select {
+		case r, ok := <-rch:
+			if !ok {
+				return batch, false
+			}
+			batch = append(batch, r)
+		default:
+			return batch, true
+		}
+	}
+	return batch, true
 }
 
 func (t *tun) isGatewayInVpnNetworks(gwAddr netip.Addr) bool {
@@ -729,17 +757,11 @@ func (t *tun) isGatewayInVpnNetworks(gwAddr netip.Addr) bool {
 	return withinNetworks
 }
 
-func (t *tun) getGatewaysFromRoute(r *netlink.Route) routing.Gateways {
+func (t *tun) getGatewaysFromRoute(r *netlink.Route, linkIndex int) routing.Gateways {
 	var gateways routing.Gateways
 
-	link, err := netlink.LinkByName(t.Device)
-	if err != nil {
-		t.l.Error("Ignoring route update: failed to get link by name", "deviceName", t.Device)
-		return gateways
-	}
-
 	// If this route is relevant to our interface and there is a gateway then add it
-	if r.LinkIndex == link.Attrs().Index {
+	if r.LinkIndex == linkIndex {
 		gwAddr, ok := getGatewayAddr(r.Gw, r.Via)
 		if ok {
 			if t.isGatewayInVpnNetworks(gwAddr) {
@@ -755,7 +777,7 @@ func (t *tun) getGatewaysFromRoute(r *netlink.Route) routing.Gateways {
 
 	for _, p := range r.MultiPath {
 		// If this route is relevant to our interface and there is a gateway then add it
-		if p.LinkIndex == link.Attrs().Index {
+		if p.LinkIndex == linkIndex {
 			gwAddr, ok := getGatewayAddr(p.Gw, p.Via)
 			if ok {
 				if t.isGatewayInVpnNetworks(gwAddr) {
@@ -793,43 +815,60 @@ func getGatewayAddr(gw net.IP, via netlink.Destination) (netip.Addr, bool) {
 	return netip.Addr{}, false
 }
 
-func (t *tun) updateRoutes(r netlink.RouteUpdate) {
-	gateways := t.getGatewaysFromRoute(&r.Route)
-	if len(gateways) == 0 {
-		// No gateways relevant to our network, no routing changes required.
-		t.l.Debug("Ignoring route update, no gateways", "route", r)
+// updateRoutes applies a batch of system route updates, in order, as a single new route table
+func (t *tun) updateRoutes(updates []netlink.RouteUpdate) {
+	link, err := netlink.LinkByName(t.Device)
+	if err != nil {
+		t.l.Error("Ignoring route updates: failed to get link by name", "deviceName", t.Device, "count", len(updates))
 		return
 	}
-
-	if r.Dst == nil {
-		t.l.Debug("Ignoring route update, no destination address", "route", r)
-		return
-	}
-
-	dstAddr, ok := netip.AddrFromSlice(r.Dst.IP)
-	if !ok {
-		t.l.Debug("Ignoring route update, invalid destination address", "route", r)
-		return
-	}
-
-	ones, _ := r.Dst.Mask.Size()
-	dst := netip.PrefixFrom(dstAddr, ones)
-
-	newTree := t.routeTree.Load().Clone()
+	linkIndex := link.Attrs().Index
 
 	t.routesFromSystemLock.Lock()
-	if r.Type == unix.RTM_NEWROUTE {
-		t.l.Info("Adding route", "destination", dst, "via", gateways)
-		t.routesFromSystem[dst] = gateways
-		newTree.Insert(dst, gateways)
+	defer t.routesFromSystemLock.Unlock()
 
-	} else {
-		t.l.Info("Removing route", "destination", dst, "via", gateways)
-		delete(t.routesFromSystem, dst)
-		newTree.Delete(dst)
+	var tx *bart.Txn[routing.Gateways]
+	for i := range updates {
+		r := &updates[i]
+		gateways := t.getGatewaysFromRoute(&r.Route, linkIndex)
+		if len(gateways) == 0 {
+			// No gateways relevant to our network, no routing changes required.
+			t.l.Debug("Ignoring route update, no gateways", "route", r)
+			continue
+		}
+
+		if r.Dst == nil {
+			t.l.Debug("Ignoring route update, no destination address", "route", r)
+			continue
+		}
+
+		dstAddr, ok := netip.AddrFromSlice(r.Dst.IP)
+		if !ok {
+			t.l.Debug("Ignoring route update, invalid destination address", "route", r)
+			continue
+		}
+
+		ones, _ := r.Dst.Mask.Size()
+		dst := netip.PrefixFrom(dstAddr, ones)
+
+		if tx == nil {
+			tx = t.routeTree.Load().Txn()
+		}
+
+		if r.Type == unix.RTM_NEWROUTE {
+			t.l.Info("Adding route", "destination", dst, "via", gateways)
+			t.routesFromSystem[dst] = gateways
+			tx.Insert(dst, gateways)
+		} else {
+			t.l.Info("Removing route", "destination", dst, "via", gateways)
+			delete(t.routesFromSystem, dst)
+			tx.Delete(dst)
+		}
 	}
-	t.routesFromSystemLock.Unlock()
-	t.routeTree.Store(newTree)
+
+	if tx != nil {
+		t.routeTree.Store(tx.Commit())
+	}
 }
 
 // Shutdown wakes the tun readers without releasing their fds, Close releases them
