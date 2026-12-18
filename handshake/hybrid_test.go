@@ -3,6 +3,7 @@ package handshake
 import (
 	"crypto/mlkem"
 	"net/netip"
+	"slices"
 	"testing"
 	"time"
 
@@ -301,5 +302,71 @@ func TestHybridIX_CrossCurve(t *testing.T) {
 			assert.Nil(t, res)
 			assert.Nil(t, msg2)
 		}
+	}
+}
+
+func TestBuildResponsePrealloc(t *testing.T) {
+	checkExact := func(t *testing.T, overhead int, out []byte, payload Payload, hasPayload bool) {
+		t.Helper()
+		var payloadLen int
+		if hasPayload {
+			payloadLen = len(MarshalPayload(nil, payload))
+		}
+		wantLen := header.Len + overhead + payloadLen
+		assert.Len(t, out, wantLen)
+		assert.Equal(t, cap(slices.Grow([]byte(nil), wantLen)), cap(out), "WriteMessage reallocated out buffer")
+	}
+
+	for _, flag := range cert.CurveFlags() {
+		curve, ok := cert.CurveByName(flag)
+		require.True(t, ok, flag)
+		t.Run(curve.String(), func(t *testing.T) {
+			ca, _, caKey, _ := ct.NewTestCaCert(cert.Version2, curve, time.Now().Add(-time.Hour), time.Now().Add(time.Hour), nil, nil, nil)
+			pool := cert.NewCAPool()
+			require.NoError(t, pool.AddCA(ca))
+			initCS, _ := newHybridCertState(t, curve, ca, caKey, "initiator", "10.0.0.1/24")
+			respCS, _ := newHybridCertState(t, curve, ca, caKey, "responder", "10.0.0.2/24")
+			v := testVerifier(pool)
+
+			subtype := header.HandshakeIXPSK0
+			if curve.KEM() {
+				subtype = header.HandshakeIX1MLKEM
+			}
+
+			initM, err := NewMachine(cert.Version2, initCS.getCredential, v, func() (uint32, error) { return 1000, nil }, true, subtype)
+			require.NoError(t, err)
+			respM, err := NewMachine(cert.Version2, respCS.getCredential, v, func() (uint32, error) { return 2000, nil }, false, subtype)
+			require.NoError(t, err)
+
+			oh1 := initM.hs.MessageOverhead()
+			msg1, err := initM.Initiate(nil)
+			require.NoError(t, err)
+			checkExact(t, oh1, msg1, Payload{
+				InitiatorIndex: 1000,
+				Time:           uint64(time.Now().UnixNano()),
+				Cert:           initCS.getCredential(cert.Version2).Bytes,
+				CertVersion:    uint32(cert.Version2),
+			}, true)
+
+			// Responder has not read msg1 yet, so MessageOverhead() reflects msg1; after ReadMessage
+			// inside ProcessPacket it advances to msg2. Compare against initM which is now at msg2.
+			oh2 := initM.hs.MessageOverhead()
+			msg2, _, err := respM.ProcessPacket(nil, msg1)
+			require.NoError(t, err)
+			checkExact(t, oh2, msg2, Payload{
+				InitiatorIndex: 1000,
+				ResponderIndex: 2000,
+				Time:           uint64(time.Now().UnixNano()),
+				Cert:           respCS.getCredential(cert.Version2).Bytes,
+				CertVersion:    uint32(cert.Version2),
+			}, true)
+
+			if subtype == header.HandshakeIX1MLKEM {
+				oh3 := respM.hs.MessageOverhead()
+				msg3, _, err := initM.ProcessPacket(nil, msg2)
+				require.NoError(t, err)
+				checkExact(t, oh3, msg3, Payload{}, false)
+			}
+		})
 	}
 }

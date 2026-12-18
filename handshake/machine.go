@@ -532,12 +532,13 @@ func (m *Machine) buildResponse(out []byte) ([]byte, *noise.CipherState, *noise.
 		return nil, nil, nil, err
 	}
 
-	// Extend out by header.Len to make room for the header. slices.Grow is a
-	// no-op when the cap is already sufficient (the zero-copy case where the
-	// caller passed a pre-sized buffer). header.Encode overwrites the new
-	// bytes, so they don't need to be zeroed.
+	// Pre-grow out for header + full Noise message so WriteMessage appends
+	// without reallocating. slices.Grow is a no-op when the caller already
+	// passed a buffer with enough capacity. header.Encode overwrites the
+	// header bytes, so they don't need to be zeroed.
 	start := len(out)
-	out = slices.Grow(out, header.Len)[:start+header.Len]
+	need := header.Len + m.hs.MessageOverhead() + len(hsBytes)
+	out = slices.Grow(out, need)[:start+header.Len]
 	header.Encode(
 		out[start:],
 		header.Version, header.Handshake, m.subtype,
