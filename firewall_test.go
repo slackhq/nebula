@@ -2,6 +2,7 @@ package nebula
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"log/slog"
 	"math"
@@ -1888,4 +1889,68 @@ func resetConntrack(fw *Firewall) {
 	fw.Conntrack.Lock()
 	fw.Conntrack.Conns = map[firewall.Packet]*conn{}
 	fw.Conntrack.Unlock()
+}
+
+// TestFirewallLocalCacheHonorsReload verifies that a flow cached in a routine-local conntrack cache is
+// re-checked against the rules after a firewall reload, instead of being allowed from the cache until the
+// cache ticker resets it. A reload that keeps allowing the flow must still let it through.
+func TestFirewallLocalCacheHonorsReload(t *testing.T) {
+	l := test.NewLogger()
+	myVpnNetworksTable := new(bart.Lite)
+	myVpnNetworksTable.Insert(netip.MustParsePrefix("1.1.1.1/8"))
+
+	p := firewall.Packet{
+		LocalAddr:  netip.MustParseAddr("1.2.3.4"),
+		RemoteAddr: netip.MustParseAddr("1.2.3.4"),
+		LocalPort:  10,
+		RemotePort: 90,
+		Protocol:   iputil.IPProtocolUDP,
+	}
+	network := netip.MustParsePrefix("1.2.3.4/24")
+	c := cert.CachedCertificate{
+		Certificate: &dummyCert{
+			name:     "host1",
+			networks: []netip.Prefix{network},
+			groups:   []string{"default-group"},
+			issuer:   "signer-shasum",
+		},
+		InvertedGroups: map[string]struct{}{"default-group": {}},
+	}
+	h := HostInfo{
+		ConnectionState: &ConnectionState{peerCert: &c},
+		vpnAddrs:        []netip.Addr{network.Addr()},
+	}
+	h.buildNetworks(myVpnNetworksTable, c.Certificate)
+	cp := cert.NewCAPool()
+
+	// reload mirrors Interface.reloadFirewall: a new firewall takes over the conntrack table and bumps rulesVersion.
+	reload := func(old *Firewall, port int32) *Firewall {
+		fw := NewFirewall(l, time.Second, time.Minute, time.Hour, c.Certificate)
+		require.NoError(t, fw.AddRule(true, firewall.ProtoAny, port, port, []string{"any"}, "", "", "", "", ""))
+		fw.Conntrack = old.Conntrack
+		fw.rulesVersion = old.rulesVersion + 1
+		return fw
+	}
+
+	fw := NewFirewall(l, time.Second, time.Minute, time.Hour, c.Certificate)
+	require.NoError(t, fw.AddRule(true, firewall.ProtoAny, 10, 10, []string{"any"}, "", "", "", "", ""))
+
+	// A long ticker interval so the routine-local cache is not reset during the test.
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	ticker := firewall.NewConntrackCacheTicker(ctx, l, time.Hour)
+
+	// An inbound packet opens the flow, the outbound reply is tracked too, and both land in the local cache.
+	require.NoError(t, fw.Drop(p, true, &h, cp, ticker.Get()))
+	require.NoError(t, fw.Drop(p, false, &h, cp, ticker.Get()))
+	require.Contains(t, ticker.Get(), p, "flow should be cached locally")
+
+	// Reload keeping port 10 allowed: the cached flow is still allowed.
+	kept := reload(fw, 10)
+	assert.NoError(t, kept.Drop(p, false, &h, cp, ticker.Get()))
+	assert.NoError(t, kept.Drop(p, true, &h, cp, ticker.Get()))
+
+	// Reload removing port 10: the cached flow must be dropped immediately, before the cache ticker fires.
+	removed := reload(kept, 11)
+	assert.ErrorIs(t, removed.Drop(p, true, &h, cp, ticker.Get()), ErrNoMatchingRule)
 }
