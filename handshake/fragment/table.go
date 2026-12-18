@@ -19,7 +19,7 @@ type TableConfig struct {
 	MaxBytes     int           // symbol bytes held across all entries
 	MaxEntries   int           // messages in progress across all sources
 	MaxPerSource int           // messages in progress per source
-	TTL          time.Duration // an entry or repeat count idle this long is dropped
+	TTL          time.Duration // an entry with no new symbol (or repeat count with no packet) for this long is dropped
 }
 
 // Table reassembles messages from senders that have not authenticated yet, the
@@ -106,8 +106,8 @@ func (t *Table[K, S]) Add(key K, source S, now time.Time, h Header, sym []byte) 
 			t.mu.Unlock()
 			return nil, err
 		}
+		e.lastSeen = now
 	}
-	e.lastSeen = now
 
 	if !t.makeRoom(key, e.a.wouldStore(h, sym)) {
 		if e.a.Stored() == 0 {
@@ -120,6 +120,10 @@ func (t *Table[K, S]) Add(key K, source S, now time.Time, h Header, sym []byte) 
 	before := e.a.Stored()
 	ready, err := e.a.Add(h, sym)
 	t.bytes += e.a.Stored() - before
+	// Only refresh on a new symbol so duplicate packets cannot pin an entry open.
+	if e.a.Stored() > before {
+		e.lastSeen = now
+	}
 	if err != nil || !ready {
 		if errors.Is(err, ErrMismatch) || (err != nil && e.a.Stored() == 0) {
 			t.remove(key, e)
@@ -152,6 +156,9 @@ func (t *Table[K, S]) Repeat(key K, now time.Time, n, k int) (received int, answ
 	defer t.mu.Unlock()
 
 	r, ok := t.repeats[key]
+	if ok && now.Sub(r.lastSeen) > t.cfg.TTL {
+		r = repeat{}
+	}
 	if !ok {
 		if e, ok := t.entries[key]; ok {
 			r.fragments = e.a.dec.Stored()
@@ -176,7 +183,8 @@ func (t *Table[K, S]) Repeat(key K, now time.Time, n, k int) (received int, answ
 	return r.received, true
 }
 
-// Expire drops every entry and repeat count idle for longer than the TTL.
+// Expire drops every entry that has received no new symbol (duplicates do not
+// refresh the TTL) and every repeat count idle for longer than the TTL.
 func (t *Table[K, S]) Expire(now time.Time) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
