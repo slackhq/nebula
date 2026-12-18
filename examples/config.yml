@@ -296,6 +296,9 @@ relay:
   # Relays are a list of Nebula IP's that peers can use to relay packets to me.
   # IPs in this list must have am_relay set to true in their configs, otherwise
   # they will reject relay requests.
+  # A relay host may also configure relays of its own: forwarding for others and
+  # being forwarded are independent. Relay chains cannot form because a relay
+  # only forwards to peers it holds a direct tunnel with.
   #relays:
     #- 192.168.100.1
     #- <other Nebula VPN IPs of hosts used as relays to access me>
