@@ -251,10 +251,7 @@ func TestBlocklistedHandshakeLogLevelAndCounter(t *testing.T) {
 			name, ca.NotBefore(), ca.NotAfter(), []netip.Prefix{netip.MustParsePrefix(network)}, nil, nil)
 		privateKey, _, _, err := cert.UnmarshalPrivateKeyFromPEM(rawKey)
 		require.NoError(t, err)
-		certBytes, err := c.MarshalForHandshakes()
-		require.NoError(t, err)
-		cipherSuite := noise.NewCipherSuite(noise.DH25519, noise.CipherChaChaPoly, noise.HashSHA256)
-		cred, err := handshake.NewCredential(c, certBytes, privateKey, cipherSuite)
+		cred, err := handshake.NewCredential(c, privateKey, noise.CipherChaChaPoly)
 		require.NoError(t, err)
 		return c, cred
 	}

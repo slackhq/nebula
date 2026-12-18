@@ -9,6 +9,7 @@ import (
 	"github.com/slackhq/nebula/cert"
 	ct "github.com/slackhq/nebula/cert_test"
 	"github.com/slackhq/nebula/header"
+	"github.com/slackhq/nebula/noiseutil"
 )
 
 func newFuzzHybridPeers(tb testing.TB) hybridPeers {
@@ -27,11 +28,7 @@ func newFuzzHybridPeers(tb testing.TB) hybridPeers {
 		if err != nil {
 			tb.Fatalf("UnmarshalPrivateKeyFromPEM: %v", err)
 		}
-		hs, err := c.MarshalForHandshakes()
-		if err != nil {
-			tb.Fatalf("MarshalForHandshakes: %v", err)
-		}
-		cred, err := NewCredential(c, hs, priv, hybridCipherSuite(tb, hybridCurve))
+		cred, err := NewCredential(c, priv, noiseutil.CipherAESGCM)
 		if err != nil {
 			tb.Fatalf("NewCredential: %v", err)
 		}

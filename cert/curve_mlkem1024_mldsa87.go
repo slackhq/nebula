@@ -27,6 +27,7 @@ import (
 func init() {
 	curves[Curve_MLKEM1024_MLDSA87] = &curveInfo{
 		flags: []string{"MLKEM1024-MLDSA87"},
+		kem:   true,
 		// Every algorithm is FIPS approved: ML-KEM-1024, ML-DSA-87 and SHA-512.
 		fipsApproved: true,
 		// SHA-512 throughout, as CNSA 2.0 asks: a fingerprint's collision resistance is then 256 bits (NIST SP 800-57

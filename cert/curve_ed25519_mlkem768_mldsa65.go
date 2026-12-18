@@ -36,6 +36,7 @@ func init() {
 	curves[Curve_Ed25519_MLKEM768_MLDSA65] = &curveInfo{
 		flags:  []string{"Ed25519-MLKEM768-MLDSA65"},
 		hybrid: true,
+		kem:    true,
 		// crypto/ecdh refuses X25519 in FIPS 140-only mode.
 		fipsApproved: false,
 		// SHA-512 throughout, as the composite signature's pre-hash: a fingerprint's collision resistance is then 256

@@ -65,10 +65,7 @@ func testMachine(t *testing.T, initiator bool) *handshake.Machine {
 		"test", ca.NotBefore(), ca.NotAfter(), []netip.Prefix{netip.MustParsePrefix("10.0.0.1/24")}, nil, nil)
 	privateKey, _, _, err := cert.UnmarshalPrivateKeyFromPEM(rawKey)
 	require.NoError(t, err)
-	certBytes, err := c.MarshalForHandshakes()
-	require.NoError(t, err)
-	cred, err := handshake.NewCredential(c, certBytes, privateKey,
-		noise.NewCipherSuite(noise.DH25519, noise.CipherChaChaPoly, noise.HashSHA256))
+	cred, err := handshake.NewCredential(c, privateKey, noise.CipherChaChaPoly)
 	require.NoError(t, err)
 	machine, err := handshake.NewMachine(cert.Version2,
 		func(cert.Version) *handshake.Credential { return cred },

@@ -71,7 +71,7 @@ func NewPKIFromConfig(l *slog.Logger, c *config.C) (*PKI, error) {
 			l.Error("Unknown cipher, a restart with it would fail", "cipher", cipher)
 			r.Failed()
 		} else if cipher == "chachapoly" && fipsOnly() {
-			// newCipherSuite refuses it at startup
+			// cipherFunc refuses it at startup
 			l.Error("ChaChaPoly is not allowed in FIPS 140-only mode, a restart with it would fail", "cipher", cipher)
 			r.Failed()
 		} else if cipher != pki.getCertState().cipher {
@@ -270,27 +270,22 @@ func (cs *CertState) getCertificate(v cert.Version) cert.Certificate {
 	case cert.Version2:
 		return cs.v2Cert
 	}
-
 	return nil
 }
 
-// newCipherSuite builds the noise.CipherSuite for the given curve and cipher.
-// When fips140Enforced is true (FIPS 140-only mode), non-approved algorithms
-// (curves built on non-approved algorithms, such as Curve25519, and ChaChaPoly)
-// are rejected with an error. Callers pass fips140.Enforced() for fips140Enforced.
-func newCipherSuite(curve cert.Curve, pkcs11backed bool, cipher string, fips140Enforced bool) (noise.CipherSuite, error) {
+// cipherFunc validates the curve and cipher against FIPS 140-only mode and returns the corresponding noise.CipherFunc.
+// Callers pass fips140.Enforced() for fips140Enforced.
+func cipherFunc(curve cert.Curve, cipher string, fips140Enforced bool) (noise.CipherFunc, error) {
 	if fips140Enforced && curve.Known() && !curve.FIPSApproved() {
 		return nil, fmt.Errorf("pki: use of %s is not allowed in FIPS 140-only mode", curve)
 	}
-	var c noise.CipherFunc = noiseutil.CipherAESGCM
 	if cipher == "chachapoly" {
 		if fips140Enforced {
 			return nil, errors.New("pki: use of ChaChaPoly is not allowed in FIPS 140-only mode")
 		}
-		c = noise.CipherChaChaPoly
+		return noise.CipherChaChaPoly, nil
 	}
-	// A hybrid curve's DH function is its classical half; its KEM comes in through the KEM pattern.
-	return handshake.CurveCipherSuite(curve, pkcs11backed, c)
+	return noiseutil.CipherAESGCM, nil
 }
 
 func (cs *CertState) String() string {
@@ -448,25 +443,28 @@ func newCertState(dv cert.Version, v1, v2 cert.Certificate, pkcs11backed bool, p
 		cs.initiatingVersion = dv
 	}
 
-	if v1 != nil {
-		if pkcs11backed {
-			//NOTE: We do not currently have a method to verify a public private key pair when the private key is in an hsm
-		} else {
-			if err := v1.VerifyPrivateKey(privateKeyCurve, privateKey); err != nil {
-				return nil, fmt.Errorf("private key is not a pair with public key in nebula cert: %w", err)
-			}
-		}
+	crt := v2
+	if crt == nil {
+		// v2 certificates are a superset, only look at v1 if its all we have
+		crt = v1
+	}
 
-		v1hs, err := v1.MarshalForHandshakes()
-		if err != nil {
-			return nil, fmt.Errorf("error marshalling v1 certificate for handshake: %w", err)
-		}
-		ncs, err := newCipherSuite(v1.Curve(), pkcs11backed, cipher, fips140.Enforced())
-		if err != nil {
-			return nil, err
-		}
+	cf, err := cipherFunc(crt.Curve(), cipher, fips140.Enforced())
+	if err != nil {
+		return nil, err
+	}
+
+	newCred := handshake.NewCredential
+	if pkcs11backed {
+		// NOTE: We do not currently have a method to verify a public private key pair when the private key is in an hsm
+		newCred = handshake.NewHardwareCredential
+	} else if err := crt.VerifyPrivateKey(privateKeyCurve, privateKey); err != nil {
+		return nil, fmt.Errorf("private key is not a pair with public key in nebula cert: %w", err)
+	}
+
+	if v1 != nil {
 		cs.v1Cert = v1
-		cs.v1Credential, err = handshake.NewCredential(v1, v1hs, privateKey, ncs)
+		cs.v1Credential, err = newCred(v1, privateKey, cf)
 		if err != nil {
 			return nil, err
 		}
@@ -477,24 +475,8 @@ func newCertState(dv cert.Version, v1, v2 cert.Certificate, pkcs11backed bool, p
 	}
 
 	if v2 != nil {
-		if pkcs11backed {
-			//NOTE: We do not currently have a method to verify a public private key pair when the private key is in an hsm
-		} else {
-			if err := v2.VerifyPrivateKey(privateKeyCurve, privateKey); err != nil {
-				return nil, fmt.Errorf("private key is not a pair with public key in nebula cert: %w", err)
-			}
-		}
-
-		v2hs, err := v2.MarshalForHandshakes()
-		if err != nil {
-			return nil, fmt.Errorf("error marshalling v2 certificate for handshake: %w", err)
-		}
-		ncs, err := newCipherSuite(v2.Curve(), pkcs11backed, cipher, fips140.Enforced())
-		if err != nil {
-			return nil, err
-		}
 		cs.v2Cert = v2
-		cs.v2Credential, err = handshake.NewCredential(v2, v2hs, privateKey, ncs)
+		cs.v2Credential, err = newCred(v2, privateKey, cf)
 		if err != nil {
 			return nil, err
 		}
@@ -502,13 +484,6 @@ func newCertState(dv cert.Version, v1, v2 cert.Certificate, pkcs11backed bool, p
 		if cs.initiatingVersion == 0 {
 			cs.initiatingVersion = cert.Version2
 		}
-	}
-
-	var crt cert.Certificate
-	crt = cs.getCertificate(cert.Version2)
-	if crt == nil {
-		// v2 certificates are a superset, only look at v1 if its all we have
-		crt = cs.getCertificate(cert.Version1)
 	}
 
 	for _, network := range crt.Networks() {

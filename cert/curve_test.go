@@ -27,3 +27,18 @@ func TestCurvesCheckPublicKey(t *testing.T) {
 		})
 	}
 }
+
+func TestCurvesKEM(t *testing.T) {
+	want := map[Curve]bool{
+		Curve_CURVE25519:               false,
+		Curve_P256:                     false,
+		Curve_Ed25519_MLKEM768_MLDSA65: true,
+		Curve_P384_MLKEM1024_MLDSA87:   true,
+		Curve_MLKEM1024_MLDSA87:        true,
+	}
+	assert.Len(t, curves, len(want))
+	for c, expect := range want {
+		assert.Equal(t, expect, c.KEM(), c.String())
+	}
+	assert.False(t, Curve(99).KEM())
+}

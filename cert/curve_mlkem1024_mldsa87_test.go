@@ -83,6 +83,7 @@ func TestMLKEM1024HostKey(t *testing.T) {
 func TestMLKEM1024MLDSA87NotHybrid(t *testing.T) {
 	assert.True(t, Curve_MLKEM1024_MLDSA87.Known())
 	assert.False(t, Curve_MLKEM1024_MLDSA87.Hybrid())
+	assert.True(t, Curve_MLKEM1024_MLDSA87.KEM())
 	assert.False(t, Curve_MLKEM1024_MLDSA87.SupportsVersion(Version1))
 	assert.True(t, Curve_MLKEM1024_MLDSA87.FIPSApproved())
 }

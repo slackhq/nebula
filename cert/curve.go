@@ -24,6 +24,8 @@ type curveInfo struct {
 	v1 bool
 	// hybrid marks a hybrid curve.
 	hybrid bool
+	// kem is whether the curve uses KEMs
+	kem bool
 	// fipsApproved is whether FIPS 140-only mode allows the curve's algorithms.
 	fipsApproved bool
 	// hash fingerprints the curve's version 2 certificates and is the hash of its Noise suite.
@@ -74,6 +76,12 @@ func (c Curve) Known() bool {
 func (c Curve) Hybrid() bool {
 	ci := curves[c]
 	return ci != nil && ci.hybrid
+}
+
+// KEM reports whether c is a curve that requires a KEM-based handshake pattern.
+func (c Curve) KEM() bool {
+	ci := curves[c]
+	return ci != nil && ci.kem
 }
 
 // Hash returns the hash of curve c: it fingerprints c's version 2 certificates and is the hash of its Noise suite. A

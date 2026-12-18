@@ -354,7 +354,7 @@ func (hm *HandshakeManager) useKEMOutbound() bool {
 		return false
 	}
 	cred := cs.GetCredential(cs.DefaultVersion())
-	return cred != nil && cred.WithKEM()
+	return cred != nil && cred.Cert.Curve().KEM()
 }
 
 // GetOrHandshake will try to find a hostinfo with a fully formed tunnel or start a new handshake if one is not present.
@@ -631,7 +631,7 @@ func (hm *HandshakeManager) answersPattern(via ViaSender, subtype header.Message
 		return true // manager logs the missing credential
 	}
 	mine := header.HandshakeIXPSK0
-	if cred.WithKEM() {
+	if cred.Cert.Curve().KEM() {
 		mine = header.HandshakeIX1MLKEM
 	}
 	if mine == subtype {

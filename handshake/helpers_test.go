@@ -41,14 +41,10 @@ func newTestCertStateWithCipher(
 	priv, _, _, err := cert.UnmarshalPrivateKeyFromPEM(rawPrivKey)
 	require.NoError(t, err)
 
-	hsBytes, err := c.MarshalForHandshakes()
-	require.NoError(t, err)
-
-	ncs := noise.NewCipherSuite(noise.DH25519, cipher, noise.HashSHA256)
 	return &testCertState{
 		version: cert.Version2,
 		creds: map[cert.Version]*Credential{
-			cert.Version2: mustCredential(t, c, hsBytes, priv, ncs),
+			cert.Version2: mustCredential(t, c, priv, cipher),
 		},
 	}
 }
@@ -116,9 +112,9 @@ func doFullHandshake(
 }
 
 // mustCredential is NewCredential for a certificate and key known to be good.
-func mustCredential(t testing.TB, c cert.Certificate, hsBytes, privateKey []byte, cipherSuite noise.CipherSuite) *Credential {
+func mustCredential(t testing.TB, c cert.Certificate, privateKey []byte, cipher noise.CipherFunc) *Credential {
 	t.Helper()
-	cred, err := NewCredential(c, hsBytes, privateKey, cipherSuite)
+	cred, err := NewCredential(c, privateKey, cipher)
 	require.NoError(t, err)
 	return cred
 }

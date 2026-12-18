@@ -39,7 +39,7 @@ func (p classicalPattern) validate(noiseMsgs int) error {
 }
 
 func (p classicalPattern) build(cred *Credential, initiator bool) (*noise.HandshakeState, error) {
-	if cred.kemSuite != nil {
+	if cred.Cert.Curve().KEM() {
 		return nil, fmt.Errorf("%w: %s", ErrCurveMismatch, cred.Cert.Curve())
 	}
 	hs, err := noise.NewHandshakeState(noise.Config{
@@ -66,11 +66,11 @@ func (p kemPattern) validate(int) error {
 }
 
 func (p kemPattern) build(cred *Credential, initiator bool) (*noise.HandshakeState, error) {
-	if cred.kemSuite == nil {
+	if !cred.Cert.Curve().KEM() {
 		return nil, fmt.Errorf("%w: %s", ErrCurveMismatch, cred.Cert.Curve())
 	}
 	hs, err := noise.NewKEMHandshakeState(noise.KEMPattern(p), noise.Config{
-		CipherSuite: cred.kemSuite,
+		CipherSuite: cred.cipherSuite,
 		Initiator:   initiator,
 	})
 	if err != nil {
