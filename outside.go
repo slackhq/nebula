@@ -84,6 +84,11 @@ func (f *Interface) readOutsidePackets(via ViaSender, packet []byte, rxc *rxCont
 		return
 
 	case header.RecvError:
+		// RecvError is only meaningful on the direct underlay path. A relay hop could otherwise
+		// wrap a RecvError inside a relay packet and have it processed here.
+		if via.IsRelayed {
+			return
+		}
 		f.handleRecvError(via.UdpAddr, h)
 		return
 	}
@@ -547,7 +552,9 @@ func (f *Interface) handleRecvError(addr netip.AddrPort, h *header.H) {
 	}
 
 	hr := hostinfo.GetRemote()
-	if hr.IsValid() && hr != addr {
+	// Tunnels established over a relay have no stored remote, so there is no underlay address
+	// a legitimate recv_error could come from. Fail closed instead of accepting any source.
+	if !hr.IsValid() || hr != addr {
 		f.l.Info("Someone spoofing recv_errors?",
 			"addr", addr,
 			"hostinfoRemote", hr,
