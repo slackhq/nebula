@@ -2,15 +2,20 @@ package nebula
 
 import (
 	"encoding/binary"
+	"errors"
 	"io"
 	"net/netip"
+	"sync"
 	"testing"
 
 	"github.com/gaissmai/bart"
+	"github.com/rcrowley/go-metrics"
 	"github.com/slackhq/nebula/firewall"
+	"github.com/slackhq/nebula/header"
 	"github.com/slackhq/nebula/iputil"
 	"github.com/slackhq/nebula/overlay/tio"
 	"github.com/slackhq/nebula/test"
+	"github.com/slackhq/nebula/udp"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -180,6 +185,99 @@ func l4ChecksumValid4(pkt []byte) bool {
 	ihl := int(pkt[0]&0x0f) << 2
 	l4 := pkt[ihl:]
 	return fold(sumBytes(l4, sumBytes(pkt[12:20], uint32(pkt[9])+uint32(len(l4))))) == 0xffff
+}
+
+type failingConn struct {
+	udp.NoopConn
+	writes int
+}
+
+var errWriteRefused = errors.New("write refused")
+
+func (c *failingConn) WriteTo(_ []byte, _ netip.AddrPort) error {
+	c.writes++
+	return errWriteRefused
+}
+
+func (c *failingConn) WriteBatch(bufs [][]byte, _ []netip.AddrPort) (int, error) {
+	c.writes += len(bufs)
+	return 0, errWriteRefused
+}
+
+// TestWriteFailuresDropped covers every single-packet underlay write path
+// outside flushSendBatch: SendVia, both direct writes in sendNoMetrics, and
+// sendRecvError.
+func TestWriteFailuresDropped(t *testing.T) {
+	remote := netip.MustParseAddrPort("192.0.2.2:4242")
+
+	newRefusingInterface := func(t *testing.T) (*Interface, *HostInfo, *failingConn) {
+		t.Helper()
+
+		initR, _ := runTestHandshake(t)
+		ci, err := newConnectionStateFromResult(initR)
+		require.NoError(t, err)
+
+		conn := &failingConn{}
+		f := &Interface{
+			l:               test.NewLogger(),
+			outside:         conn,
+			writers:         []udp.Conn{conn},
+			metricTxDropped: metrics.NewCounter(),
+			messageMetrics:  newMessageMetricsOnlyRecvError(),
+			connectionManager: &connectionManager{
+				relayUsed:     make(map[uint32]struct{}),
+				relayUsedLock: &sync.RWMutex{},
+			},
+		}
+		f.connectionManager.intf = f
+
+		hostinfo := &HostInfo{
+			vpnAddrs:        []netip.Addr{netip.MustParseAddr("10.0.0.1")},
+			ConnectionState: ci,
+		}
+
+		return f, hostinfo, conn
+	}
+
+	t.Run("SendVia", func(t *testing.T) {
+		f, via, conn := newRefusingInterface(t)
+		via.remote.Store(&remote)
+
+		f.SendVia(via, &Relay{}, []byte("payload"), make([]byte, 12), make([]byte, mtu), false, 0)
+
+		assert.Equal(t, 1, conn.writes, "the relayed packet must reach the underlay")
+		assert.Equal(t, int64(1), f.metricTxDropped.Count())
+	})
+
+	t.Run("sendNoMetrics to given remote", func(t *testing.T) {
+		f, hostinfo, conn := newRefusingInterface(t)
+
+		f.sendNoMetrics(header.Message, 0, hostinfo.ConnectionState, hostinfo, remote,
+			[]byte("payload"), make([]byte, 12), make([]byte, mtu), 0)
+
+		assert.Equal(t, 1, conn.writes)
+		assert.Equal(t, int64(1), f.metricTxDropped.Count())
+	})
+
+	t.Run("sendNoMetrics to hostinfo remote", func(t *testing.T) {
+		f, hostinfo, conn := newRefusingInterface(t)
+		hostinfo.remote.Store(&remote)
+
+		f.sendNoMetrics(header.Message, 0, hostinfo.ConnectionState, hostinfo, netip.AddrPort{},
+			[]byte("payload"), make([]byte, 12), make([]byte, mtu), 0)
+
+		assert.Equal(t, 1, conn.writes)
+		assert.Equal(t, int64(1), f.metricTxDropped.Count())
+	})
+
+	t.Run("sendRecvError", func(t *testing.T) {
+		f, _, conn := newRefusingInterface(t)
+
+		f.sendRecvError(remote, 42)
+
+		assert.Equal(t, 1, conn.writes)
+		assert.Equal(t, int64(1), f.metricTxDropped.Count())
+	})
 }
 
 // TestConsumeInsidePacketSelfTraffic covers the self-addressed branch of
