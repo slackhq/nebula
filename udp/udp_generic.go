@@ -86,8 +86,14 @@ func (u *GenericConn) LocalAddr() (netip.AddrPort, error) {
 	}
 }
 
-func (u *GenericConn) ReloadConfig(c *config.C, r *config.Reload) {
+// reloadSocketBuffers applies listen.read_buffer and listen.write_buffer on platforms that
+// set it, and is nil on the others.
+var reloadSocketBuffers func(u *GenericConn, c *config.C, r *config.Reload)
 
+func (u *GenericConn) ReloadConfig(c *config.C, r *config.Reload) {
+	if reloadSocketBuffers != nil {
+		reloadSocketBuffers(u, c, r)
+	}
 }
 
 func NewUDPStatsEmitter(udpConns []Conn) func() {

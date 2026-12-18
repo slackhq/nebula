@@ -138,7 +138,9 @@ listen:
   # superpacket, so the receive scratch is batch * 64KiB per listening socket (~4MiB per routine at the
   # default of 64). Lower this to trade peak per-syscall throughput for memory on constrained hosts.
   #batch: 64
-  # Linux only. Reloadable, but removing a value leaves the socket at the old size until Nebula restarts.
+  # Linux and illumos only. Reloadable, but removing a value leaves the socket at the old size until Nebula restarts.
+  # On illumos a size above the udp max_buf property (2MiB by default, `ipadm show-prop -p max_buf udp`) is halved
+  # until it fits, with a warning. The default receive buffer there is small enough to lose packets at high rates.
   # Configure socket buffers for the udp side (outside), leave unset to use the system defaults. Values will be doubled by the kernel
   # Default is net.core.rmem_default and net.core.wmem_default (/proc/sys/net/core/rmem_default and /proc/sys/net/core/rmem_default)
   # Maximum is limited by memory in the system, SO_RCVBUFFORCE and SO_SNDBUFFORCE is used to avoid having to raise the system wide
@@ -313,6 +315,8 @@ tun:
   # Name of the device. If not set, a default will be chosen by the OS.
   # For macOS: if set, must be in the form `utun[0-9]+`.
   # For OpenBSD and NetBSD: if set, must be in the form `tun[0-9]+`, otherwise the first free one is used.
+  # For illumos: if set, must be tun0 to tun19; if that unit is not free, or the name is not one of those,
+  # the first free one is used. Requires the tuntap driver, whose 20 units are shared by all zones.
   # Not reloadable.
   dev: nebula1
   # Toggles forwarding of local broadcast packets, the address of which depends on the ip/mask encoded in pki.cert
@@ -325,6 +329,7 @@ tun:
   tx_queue: 5000
   # Default MTU for every packet, safe setting is (and the default) 1300 for internet based traffic
   # Anything above 8937, here or on a route below, is capped to 8937 with a warning
+  # On illumos the tuntap driver allows at most 1500, here or on a route below; anything above is capped to that
   # Reloadable on Linux only. Where the tun is handed to nebula by a host app (iOS, Android, macOS network extensions)
   # the host app owns the MTU.
   mtu: 1300
