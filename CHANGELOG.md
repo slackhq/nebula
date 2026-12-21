@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `udp.tx.dropped` now also counts single-packet UDP send failures in `SendVia`, `sendNoMetrics`, and `sendRecvError` (not only batched writes in `flushSendBatch`).
+
 ### Removed
 
 - Removed the deprecated boringcrypto builds (`make bin-boringcrypto`, `make release-boringcrypto`). Use the native

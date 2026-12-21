@@ -140,7 +140,9 @@ type Interface struct {
 	metricHandshakes    metrics.Histogram
 	messageMetrics      *MessageMetrics
 	cachedPacketMetrics *cachedPacketMetrics
-	metricTxDropped     metrics.Counter
+	// metricTxDropped counts outbound packets the underlay refused, both a short count from
+	// the batched path and a failed single-packet write.
+	metricTxDropped metrics.Counter
 
 	l *slog.Logger
 }
