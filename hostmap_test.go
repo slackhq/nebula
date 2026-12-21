@@ -194,16 +194,26 @@ func TestHostMap_QueryVpnAddrsRelayFor_NonPrimary(t *testing.T) {
 			relayForByIdx:  map[uint32]*Relay{},
 		},
 	}
-	older.relayState.InsertRelay(target, 100, &Relay{Type: ForwardingType, State: Established, LocalIndex: 100, PeerAddr: target})
+	older.relayState.InsertRelay(target, 100, &Relay{Type: TerminalType, State: Established, LocalIndex: 100, PeerAddr: target})
 	hm.unlockedAddHostInfo(older, f)
 
-	// The relay is found on the primary.
+	// The terminal relay is found on the primary; forwarding lookup does not return it.
 	h, r, err := hm.QueryVpnAddrsRelayFor([]netip.Addr{target}, relayAddr)
 	require.NoError(t, err)
 	assert.Equal(t, older, h)
 	assert.Equal(t, uint32(100), r.LocalIndex)
 
-	// A re-handshake with no relay state takes primary; the established relay on the older
+	_, _, err = hm.QueryVpnAddrsForwardingFor([]netip.Addr{target}, relayAddr)
+	require.Error(t, err)
+
+	// A forwarding half for the same peer coexists on the same HostInfo.
+	older.relayState.InsertRelay(target, 101, &Relay{Type: ForwardingType, State: Established, LocalIndex: 101, PeerAddr: target})
+	h, r, err = hm.QueryVpnAddrsForwardingFor([]netip.Addr{target}, relayAddr)
+	require.NoError(t, err)
+	assert.Equal(t, older, h)
+	assert.Equal(t, uint32(101), r.LocalIndex)
+
+	// A re-handshake with no relay state takes primary; both relays on the older
 	// hostinfo must still be found through the fallback.
 	newer := &HostInfo{vpnAddrs: []netip.Addr{relayAddr}, localIndexId: 2}
 	hm.unlockedAddHostInfo(newer, f)
@@ -213,6 +223,11 @@ func TestHostMap_QueryVpnAddrsRelayFor_NonPrimary(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, older, h)
 	assert.Equal(t, uint32(100), r.LocalIndex)
+
+	h, r, err = hm.QueryVpnAddrsForwardingFor([]netip.Addr{target}, relayAddr)
+	require.NoError(t, err)
+	assert.Equal(t, older, h)
+	assert.Equal(t, uint32(101), r.LocalIndex)
 
 	// No hostinfo at all is a plain miss.
 	_, _, err = hm.QueryVpnAddrsRelayFor([]netip.Addr{target}, netip.MustParseAddr("0.0.0.42"))

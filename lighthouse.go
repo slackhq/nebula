@@ -378,38 +378,30 @@ func (lh *LightHouse) reload(c *config.C, initial bool, r *config.Reload) error 
 		}
 	}
 
-	// am_relay decides whether relay.relays applies to us at all
-	if initial || c.HasChanged("relay.relays") || c.HasChanged("relay.am_relay") {
+	if initial || c.HasChanged("relay.relays") {
 		var before []netip.Addr
 		if !initial {
 			before = lh.GetRelaysForMe()
 		}
 
-		switch c.GetBool("relay.am_relay", false) {
-		case true:
-			// Relays aren't allowed to specify other relays
-			if len(c.GetStringSlice("relay.relays", nil)) > 0 {
-				lh.l.Info("Ignoring relays from config because am_relay is true")
+		// A relay may still advertise relays of its own: forwarding for others
+		// and being forwarded are independent. Relay chains cannot form because
+		// handleCreateRelayRequest only forwards to peers with a direct tunnel.
+		relaysForMe := []netip.Addr{}
+		for _, v := range c.GetStringSlice("relay.relays", nil) {
+			configRIP, err := netip.ParseAddr(v)
+			if err != nil {
+				lh.l.Warn("Parse relay from config failed",
+					"relay", v,
+					"error", err,
+				)
+				r.Failed()
+			} else {
+				lh.l.Info("Read relay from config", "relay", v)
+				relaysForMe = append(relaysForMe, configRIP)
 			}
-			relaysForMe := []netip.Addr{}
-			lh.relaysForMe.Store(&relaysForMe)
-		case false:
-			relaysForMe := []netip.Addr{}
-			for _, v := range c.GetStringSlice("relay.relays", nil) {
-				configRIP, err := netip.ParseAddr(v)
-				if err != nil {
-					lh.l.Warn("Parse relay from config failed",
-						"relay", v,
-						"error", err,
-					)
-					r.Failed()
-				} else {
-					lh.l.Info("Read relay from config", "relay", v)
-					relaysForMe = append(relaysForMe, configRIP)
-				}
-			}
-			lh.relaysForMe.Store(&relaysForMe)
 		}
+		lh.relaysForMe.Store(&relaysForMe)
 
 		// Tell the lighthouses now rather than at the next interval, but only when what we advertise changed
 		if !initial && !slices.Equal(before, lh.GetRelaysForMe()) {

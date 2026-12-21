@@ -42,7 +42,11 @@ func (rm *relayManager) reload(c *config.C, initial bool) error {
 	if initial || c.HasChanged("relay.am_relay") || c.HasChanged("relay.use_relays") {
 		amRelay := c.GetBool("relay.am_relay", false)
 		rm.amRelay.Store(amRelay)
-		rm.useRelays.Store(c.GetBool("relay.use_relays", true) && !amRelay)
+		// Forwarding for others and using relays of one's own are independent:
+		// a relay host may still need another relay to reach peers it has no
+		// direct path to. Chains cannot form as a result because
+		// handleCreateRelayRequest only forwards to peers with a direct tunnel.
+		rm.useRelays.Store(c.GetBool("relay.use_relays", true))
 	}
 	return nil
 }
@@ -385,7 +389,7 @@ func (rm *relayManager) handleCreateRelayResponse(v cert.Version, h *HostInfo, f
 		rm.l.Error("Can't find a HostInfo for peer", "relayTo", relay.PeerAddr)
 		return
 	}
-	peerRelay, ok := peerHostInfo.relayState.QueryRelayForByIp(relayTo)
+	peerRelay, ok := peerHostInfo.relayState.QueryForwardingByIp(relayTo)
 	if !ok {
 		rm.l.Error("peerRelay does not have Relay state for relayTo", "relayTo", peerHostInfo.vpnAddrs[0])
 		return
@@ -395,7 +399,7 @@ func (rm *relayManager) handleCreateRelayResponse(v cert.Version, h *HostInfo, f
 		// I initiated the request to this peer, but haven't heard back from the peer yet. I must wait for this peer
 		// to respond to complete the connection.
 	case PeerRequested, Disestablished, Established:
-		peerHostInfo.relayState.UpdateRelayForByIpState(relayTo, Established)
+		peerHostInfo.relayState.UpdateForwardingByIpState(relayTo, Established)
 		resp := NebulaControl{
 			Type:                NebulaControl_CreateRelayResponse,
 			ResponderRelayIndex: peerRelay.LocalIndex,
@@ -561,7 +565,7 @@ func (rm *relayManager) handleCreateRelayRequest(v cert.Version, h *HostInfo, f 
 		}
 		var index uint32
 		var err error
-		targetRelay, ok := peer.relayState.QueryRelayForByIp(from)
+		targetRelay, ok := peer.relayState.QueryForwardingByIp(from)
 		if ok {
 			index = targetRelay.LocalIndex
 		} else {
@@ -571,7 +575,7 @@ func (rm *relayManager) handleCreateRelayRequest(v cert.Version, h *HostInfo, f 
 				return
 			}
 		}
-		peer.relayState.UpdateRelayForByIpState(from, Requested)
+		peer.relayState.UpdateForwardingByIpState(from, Requested)
 		// Send a CreateRelayRequest to the peer.
 		req := NebulaControl{
 			Type:                NebulaControl_CreateRelayRequest,
@@ -614,7 +618,7 @@ func (rm *relayManager) handleCreateRelayRequest(v cert.Version, h *HostInfo, f 
 		}
 
 		// Also track the half-created Relay state just received
-		_, ok = h.relayState.QueryRelayForByIp(target)
+		_, ok = h.relayState.QueryForwardingByIp(target)
 		if !ok {
 			_, err := AddRelay(rm.l, h, f.hostMap, target, &m.InitiatorRelayIndex, ForwardingType, PeerRequested)
 			if err != nil {

@@ -988,15 +988,14 @@ func TestLighthouse_reloadAmRelayAlone(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, []netip.Addr{netip.MustParseAddr("10.128.0.5")}, lh.GetRelaysForMe())
 
-	// Relays aren't allowed to have relays, flipping am_relay alone must drop them and tell the lighthouses
+	// A relay may also advertise relays of its own; flipping am_relay alone keeps relay.relays intact.
 	require.NoError(t, c.ReloadConfigString(base+"  am_relay: true\n").Err)
-	assert.Empty(t, lh.GetRelaysForMe())
-	require.Len(t, lh.updateTrigger, 1)
-	<-lh.updateTrigger
+	assert.Equal(t, []netip.Addr{netip.MustParseAddr("10.128.0.5")}, lh.GetRelaysForMe())
+	assert.Empty(t, lh.updateTrigger)
 
 	require.NoError(t, c.ReloadConfigString(base+"  am_relay: false\n").Err)
 	assert.Equal(t, []netip.Addr{netip.MustParseAddr("10.128.0.5")}, lh.GetRelaysForMe())
-	require.Len(t, lh.updateTrigger, 1)
+	assert.Empty(t, lh.updateTrigger)
 }
 
 func TestLighthouse_reloadRestartRequired(t *testing.T) {
