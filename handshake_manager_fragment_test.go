@@ -475,6 +475,20 @@ func TestFragCookies(t *testing.T) {
 		}
 		assert.False(t, c.valid(key, cookie, now))
 	})
+
+	t.Run("a jump of two or more rotations without intermediate ticks retires cookies", func(t *testing.T) {
+		now := time.Unix(1000, 0)
+		c := newFragCookies(now)
+		cookie := c.make(key, now)
+		assert.True(t, c.valid(key, cookie, now))
+
+		// No ticks in between: both secrets must be replaced so the old secret is not shifted into secrets[1].
+		later := now.Add(2 * fragCookieRotate)
+		assert.False(t, c.valid(key, cookie, later))
+
+		fresh := c.make(key, later)
+		assert.True(t, c.valid(key, fresh, later))
+	})
 }
 
 // Handshake subtypes have counters of their own, while unknown or unassigned ones land in other.
