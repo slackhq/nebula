@@ -563,6 +563,12 @@ func (t *tun) setDefaultRoute(cidr netip.Prefix) error {
 		nr.Priority = 256
 	}
 	err := netlink.RouteReplace(&nr)
+	if errors.Is(err, unix.EOPNOTSUPP) {
+		// Some network stacks, such as gVisor's, cannot replace routes. The
+		// connected route installed with the address still reaches the overlay.
+		t.l.Warn("Route replacement is unsupported; keeping the connected route without its MTU", "cidr", cidr)
+		return nil
+	}
 	if err != nil {
 		t.l.Warn("Failed to set default route MTU, retrying", "error", err, "cidr", cidr)
 		//retry twice more -- on some systems there appears to be a race condition where if we set routes too soon, netlink says `invalid argument`

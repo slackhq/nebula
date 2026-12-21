@@ -744,3 +744,44 @@ func TestGSOEngagesOnLoopback(t *testing.T) {
 		}
 	}
 }
+
+// TestRecvmmsgWithoutWaitForOne drives the read path used once the kernel
+// rejects MSG_WAITFORONE, as gVisor does: a blocking read of one datagram,
+// then a non-blocking drain. A lone datagram and a queued burst both come
+// back whole and in order.
+func TestRecvmmsgWithoutWaitForOne(t *testing.T) {
+	c, err := NewListener(testLogger(), Settings{Listen: netip.MustParseAddrPort("127.0.0.1:0"), Batch: 8})
+	require.NoError(t, err)
+	defer c.Close()
+	u := c.(*StdConn)
+	u.waitForOneRejected.Store(true)
+
+	addr, err := u.LocalAddr()
+	require.NoError(t, err)
+	sender, err := net.DialUDP("udp4", nil, net.UDPAddrFromAddrPort(addr))
+	require.NoError(t, err)
+	defer sender.Close()
+
+	msgs, buffers, _, _ := prepareRawMessages(8, MTU, 0)
+	read := func() []string {
+		n, err := u.recvmmsg(msgs)
+		require.NoError(t, err)
+		got := make([]string, n)
+		for i := range n {
+			got[i] = string(buffers[i][:msgs[i].Len])
+		}
+		return got
+	}
+
+	_, err = sender.Write([]byte("lone"))
+	require.NoError(t, err)
+	assert.Equal(t, []string{"lone"}, read())
+
+	// Loopback queues each datagram before Write returns, so all three are
+	// waiting when the read starts.
+	for _, p := range []string{"a", "b", "c"} {
+		_, err = sender.Write([]byte(p))
+		require.NoError(t, err)
+	}
+	assert.Equal(t, []string{"a", "b", "c"}, read())
+}

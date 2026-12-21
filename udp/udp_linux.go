@@ -31,6 +31,10 @@ type StdConn struct {
 	bw *batchWriter
 
 	groSupported bool
+
+	// waitForOneRejected is set once the kernel refuses MSG_WAITFORONE, as
+	// gVisor does; reads then emulate it with a blocking read and a drain.
+	waitForOneRejected atomic.Bool
 }
 
 func NewListener(l *slog.Logger, s Settings) (Conn, error) {
@@ -191,22 +195,49 @@ func (u *StdConn) LocalAddr() (netip.AddrPort, error) {
 
 // recvmmsg does one blocking recvmmsg (MSG_WAITFORONE), reading up to len(msgs) datagrams.
 func (u *StdConn) recvmmsg(msgs []rawMessage) (int, error) {
+	if !u.waitForOneRejected.Load() {
+		n, errno := u.recvmmsgFlags(msgs, unix.MSG_WAITFORONE)
+		if errno != unix.EINVAL || u.closed.Load() {
+			return u.recvmmsgResult(msgs, n, errno)
+		}
+		u.l.Warn("udp: kernel rejected MSG_WAITFORONE, emulating it with a blocking read and a non-blocking drain")
+		u.waitForOneRejected.Store(true)
+	}
+	// Block for one datagram, then take whatever else is already queued.
+	n, errno := u.recvmmsgFlags(msgs[:1], 0)
+	if errno != 0 || len(msgs) == 1 {
+		return u.recvmmsgResult(msgs, n, errno)
+	}
+	more, errno := u.recvmmsgFlags(msgs[1:], unix.MSG_DONTWAIT)
+	if errno != 0 {
+		// Nothing more was queued (EAGAIN), or the drain failed: deliver the
+		// datagram already read, and let the next blocking read surface errors.
+		return n, nil
+	}
+	return n + more, nil
+}
+
+func (u *StdConn) recvmmsgFlags(msgs []rawMessage, flags int) (int, unix.Errno) {
 	r, _, errno := unix.Syscall6(
 		unix.SYS_RECVMMSG,
 		uintptr(u.sysFd),
 		uintptr(unsafe.Pointer(&msgs[0])),
 		uintptr(len(msgs)),
-		unix.MSG_WAITFORONE,
+		uintptr(flags),
 		0,
 		0,
 	)
+	return int(r), errno
+}
+
+func (u *StdConn) recvmmsgResult(msgs []rawMessage, r int, errno unix.Errno) (int, error) {
 	if errno != 0 {
 		if u.closed.Load() {
 			return 0, net.ErrClosed
 		}
 		return 0, &net.OpError{Op: "recvmmsg", Err: errno}
 	}
-	n := int(r)
+	n := r
 	if (n == 0 || msgs[0].Len == 0) && u.closed.Load() {
 		return 0, net.ErrClosed
 	}
