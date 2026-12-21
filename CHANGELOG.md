@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Hosts with `relay.am_relay: true` may now also use and advertise `relay.relays` when `relay.use_relays` is enabled. Relay chains remain prevented because `CreateRelayRequest` only forwards to peers with a direct tunnel.
+
 ### Removed
 
 - Removed the deprecated boringcrypto builds (`make bin-boringcrypto`, `make release-boringcrypto`). Use the native
