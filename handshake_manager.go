@@ -463,6 +463,16 @@ func (hm *HandshakeManager) unlockedCheckAndComplete(hostinfo *HostInfo, f *Inte
 		)
 	}
 
+	// Attach the lighthouse's live RemoteList under mainHostMap.Lock() so a
+	// concurrent closeTunnel cannot evict the list before this tunnel is visible.
+	lh := hm.lightHouse
+	if lh == nil && f != nil {
+		lh = f.lightHouse
+	}
+	if lh != nil {
+		hostinfo.remotes = lh.QueryCache(hostinfo.vpnAddrs)
+	}
+
 	hm.mainHostMap.unlockedAddHostInfo(hostinfo, f)
 	hm.ecmpGateways.markUp(hostinfo.vpnAddrs...)
 	return existingHostInfo, nil
@@ -485,6 +495,30 @@ func (hm *HandshakeManager) QueryVpnAddr(vpnIp netip.Addr) *HostInfo {
 
 func (hm *HandshakeManager) hasPendingVpnAddr(vpnIp netip.Addr) bool {
 	return hm.QueryVpnAddr(vpnIp) != nil
+}
+
+// evictRemotesIfNotPending removes vpnAddrs from lh unless an outbound
+// handshake is pending for any of them. Holding both managers' read locks
+// across DeleteVpnAddrs prevents a concurrent StartHandshake from attaching
+// the RemoteList just before it is evicted.
+//
+// Callers must hold hm.mainHostMap.Lock().
+// Lock order: mainHostMap -> ix -> kem.mu -> lightHouse.
+func (hm *HandshakeManager) evictRemotesIfNotPending(vpnAddrs []netip.Addr, lh *LightHouse) {
+	hm.ix.RLock()
+	defer hm.ix.RUnlock()
+	hm.kem.mu.RLock()
+	defer hm.kem.mu.RUnlock()
+
+	for _, addr := range vpnAddrs {
+		if _, ok := hm.ix.vpnIps[addr]; ok {
+			return
+		}
+		if _, ok := hm.kem.initiators[addr]; ok {
+			return
+		}
+	}
+	lh.DeleteVpnAddrs(vpnAddrs)
 }
 
 func (hm *HandshakeManager) hasPendingIndex(index uint32) bool {

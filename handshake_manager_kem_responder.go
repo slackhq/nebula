@@ -653,7 +653,6 @@ func (m *kemHandshakeManager) readMsg3(via ViaSender, pr *kemResponder, packet [
 		remoteIndexId:     result.RemoteIndex,
 		vpnAddrs:          pr.vpnAddrs,
 		lastHandshakeTime: result.HandshakeTime,
-		remotes:           hm.lightHouse.QueryCache(pr.vpnAddrs),
 		relayState: RelayState{
 			relays:         nil,
 			relayForByAddr: map[netip.Addr]*Relay{},
