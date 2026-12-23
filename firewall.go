@@ -36,6 +36,12 @@ type conn struct {
 	// fields pack for free after the uint32 above
 	incoming     bool
 	rulesVersion uint16
+
+	// denied is set when the entry fails the check against a newer rule set. The entry is kept, rather than deleted,
+	// and drops packets of the flow in both directions. Deleting it would let a packet in the other direction create
+	// a fresh entry from the rules of its own direction, and the flow would continue. Packets of the flow keep the
+	// entry alive until it expires; a later rule set that allows the flow again clears the flag.
+	denied bool
 }
 
 // TODO: need conntrack max tracked connections handling
@@ -484,8 +490,14 @@ func (f *Firewall) Drop(fp firewall.Packet, incoming bool, h *HostInfo, caPool *
 	}
 
 	// Check if we spoke to this tuple, if we did then allow this packet
-	if f.inConns(fp, h, caPool, localCache) {
-		return nil
+	known, allowed := f.inConns(fp, h, caPool, localCache)
+	if known {
+		if allowed {
+			return nil
+		}
+		// The current rules no longer allow this flow, drop it in both directions
+		f.metrics(incoming).droppedNoRule.Inc(1)
+		return ErrNoMatchingRule
 	}
 
 	table := f.OutRules
@@ -529,10 +541,12 @@ func (f *Firewall) EmitStats() {
 	metrics.GetOrRegisterGauge("firewall.rules.hash", nil).Update(int64(f.GetRuleHashFNV()))
 }
 
-func (f *Firewall) inConns(fp firewall.Packet, h *HostInfo, caPool *cert.CAPool, localCache firewall.ConntrackCache) bool {
+// inConns looks for the conntrack entry of fp. known is false if there is no entry. allowed is false if the entry
+// no longer passes the current rule set.
+func (f *Firewall) inConns(fp firewall.Packet, h *HostInfo, caPool *cert.CAPool, localCache firewall.ConntrackCache) (known, allowed bool) {
 	if localCache != nil {
 		if _, ok := localCache[fp]; ok {
-			return true
+			return true, true
 		}
 	}
 	conntrack := f.Conntrack
@@ -548,7 +562,7 @@ func (f *Firewall) inConns(fp firewall.Packet, h *HostInfo, caPool *cert.CAPool,
 
 	if !ok {
 		conntrack.Unlock()
-		return false
+		return false, false
 	}
 
 	if c.rulesVersion != f.rulesVersion {
@@ -559,23 +573,16 @@ func (f *Firewall) inConns(fp firewall.Packet, h *HostInfo, caPool *cert.CAPool,
 			table = f.InRules
 		}
 
-		// We now know which firewall table to check against
-		if !table.match(fp, c.incoming, h.ConnectionState.peerCert, caPool) {
-			if f.l.Enabled(context.Background(), slog.LevelDebug) {
-				h.logger(f.l).Debug("dropping old conntrack entry, does not match new ruleset",
-					"fwPacket", fp,
-					"incoming", c.incoming,
-					"rulesVersion", f.rulesVersion,
-					"oldRulesVersion", c.rulesVersion,
-				)
-			}
-			delete(conntrack.Conns, fp)
-			conntrack.Unlock()
-			return false
-		}
-
+		// We now know which firewall table to check against. The check uses the direction of the packet that made
+		// the entry, not the direction of this packet. A failed entry is marked denied instead of deleted, see
+		// the denied field for why.
+		c.denied = !table.match(fp, c.incoming, h.ConnectionState.peerCert, caPool)
 		if f.l.Enabled(context.Background(), slog.LevelDebug) {
-			h.logger(f.l).Debug("keeping old conntrack entry, does match new ruleset",
+			msg := "keeping old conntrack entry, does match new ruleset"
+			if c.denied {
+				msg = "denying old conntrack entry, does not match new ruleset"
+			}
+			h.logger(f.l).Debug(msg,
 				"fwPacket", fp,
 				"incoming", c.incoming,
 				"rulesVersion", f.rulesVersion,
@@ -595,13 +602,18 @@ func (f *Firewall) inConns(fp firewall.Packet, h *HostInfo, caPool *cert.CAPool,
 		c.Expires = time.Now().Add(f.DefaultTimeout)
 	}
 
+	denied := c.denied
 	conntrack.Unlock()
+
+	if denied {
+		return true, false
+	}
 
 	if localCache != nil {
 		localCache[fp] = struct{}{}
 	}
 
-	return true
+	return true, true
 }
 
 func (f *Firewall) addConn(fp firewall.Packet, incoming bool) {
