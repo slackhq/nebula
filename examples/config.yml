@@ -244,6 +244,9 @@ punchy:
   # The control socket is made available by default, and can be accessed via
   # `nebula ctl <command>`. It defaults to /var/run/nebula/ctl.sock on Linux, macOS and
   # the BSDs; on Windows it is a named pipe under \\.\pipe\ProtectedPrefix\Administrators.
+  #
+  # NB: `nebula ctl debug <vpn addr>` has a performance impact on the running nebula for as
+  # long as it runs, 30s by default. Take care with it on a busy node.
   #control:
     # Set to false to turn the control socket off. Reloadable.
     #enabled: true

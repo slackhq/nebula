@@ -7,6 +7,8 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"slices"
+	"strings"
 
 	"github.com/slackhq/nebula/commands"
 )
@@ -19,6 +21,9 @@ import (
 // A *DaemonError means the server refused the request; its message is meant to be
 // printed as is. Other errors describe a bad line or an unreachable socket. A refusal
 // requested as JSON is also rendered into out.
+//
+// What a streaming command sends goes to c.Stream as it arrives, and InvokeLine returns
+// when the stream ends, with only its outcome, if it has one, in out.
 func (c *Client) InvokeLine(argv []string, prog string, help io.Writer) (out string, err error) {
 	schema, err := c.Describe()
 	if err != nil {
@@ -35,7 +40,22 @@ func (c *Client) InvokeLine(argv []string, prog string, help io.Writer) (out str
 		return "", err
 	}
 
-	res, err := c.Invoke(string(line.Name), line.Params, line.Args, wireFormat(line.Format))
+	var res *Response
+	if streams(schema, line.Name) {
+		if c.Stream == nil {
+			return "", fmt.Errorf("%s streams its output, which this client does not support", line.Name)
+		}
+		res, err = c.InvokeStream(string(line.Name), line.Params, line.Args, wireFormat(line.Format), func(res *Response) error {
+			out := res.render(line.Format)
+			if !strings.HasSuffix(out, "\n") {
+				out += "\n"
+			}
+			_, err := io.WriteString(c.Stream, out)
+			return err
+		})
+	} else {
+		res, err = c.Invoke(string(line.Name), line.Params, line.Args, wireFormat(line.Format))
+	}
 	if err != nil {
 		return "", err
 	}
@@ -45,6 +65,11 @@ func (c *Client) InvokeLine(argv []string, prog string, help io.Writer) (out str
 		return out, &DaemonError{Msg: res.Error}
 	}
 	return out, nil
+}
+
+// streams reports whether the schema marks name as a streaming command.
+func streams(schema []commands.CommandSchema, name commands.Name) bool {
+	return slices.ContainsFunc(schema, func(c commands.CommandSchema) bool { return c.Name == name && c.Stream })
 }
 
 // render returns the response in format. JSON is re-indented rather than re-encoded, to

@@ -13,6 +13,7 @@ import (
 	"github.com/slackhq/nebula/firewall"
 	"github.com/slackhq/nebula/header"
 	"github.com/slackhq/nebula/iputil"
+	"github.com/slackhq/nebula/logging"
 	"github.com/slackhq/nebula/overlay/batch"
 	"golang.org/x/net/ipv4"
 )
@@ -122,7 +123,7 @@ func (f *Interface) readOutsidePackets(via ViaSender, packet []byte, rxc *rxCont
 		// Relay packets are special, this branch should always early-return
 		err = hostinfo.ConnectionState.VerifyRelay(f.l, h.MessageCounter, packet, rxc.nb)
 		if err != nil {
-			if f.l.Enabled(context.Background(), slog.LevelDebug) {
+			if hostinfo.logEnabled(f.l, slog.LevelDebug) {
 				hostinfo.logger(f.l).Debug("Failed to verify relay packet", "error", err, "from", via, "header", h)
 			}
 			return
@@ -133,7 +134,7 @@ func (f *Interface) readOutsidePackets(via ViaSender, packet []byte, rxc *rxCont
 
 	out, err := hostinfo.ConnectionState.Decrypt(f.l, h.MessageCounter, packet, rxc.nb)
 	if err != nil {
-		if f.l.Enabled(context.Background(), slog.LevelDebug) {
+		if hostinfo.logEnabled(f.l, slog.LevelDebug) {
 			hostinfo.logger(f.l).Debug("Failed to decrypt packet", "error", err, "from", via, "header", h)
 		}
 		return
@@ -161,10 +162,16 @@ func (f *Interface) readOutsidePackets(via ViaSender, packet []byte, rxc *rxCont
 		switch h.Subtype {
 		case header.TestReply:
 			// Useful for the Roaming and connectionManager side-effects above.
+			if hostinfo.logEnabled(f.l, logging.LevelTrace) {
+				hostinfo.logger(f.l).Log(context.Background(), logging.LevelTrace, msgTestReplyReceived, "from", via)
+			}
 		case header.TestRequest:
+			if hostinfo.logEnabled(f.l, logging.LevelTrace) {
+				hostinfo.logger(f.l).Log(context.Background(), logging.LevelTrace, "Test request received", "from", via)
+			}
 			if header.MaxOverhead+len(out) > len(rxc.scratch) {
 				// A reply that cannot fit in scratch is dropped no matter the log level.
-				if f.l.Enabled(context.Background(), slog.LevelDebug) {
+				if hostinfo.logEnabled(f.l, slog.LevelDebug) {
 					hostinfo.logger(f.l).Debug("dropping oversized test request", "payloadLen", len(out), "from", via)
 				}
 				return
@@ -290,14 +297,14 @@ func (f *Interface) handleHostRoaming(hostinfo *HostInfo, via ViaSender) {
 	curRemote := hostinfo.GetRemote()
 	if !via.IsRelayed && curRemote != via.UdpAddr {
 		if !f.lightHouse.GetRemoteAllowList().AllowAll(hostinfo.vpnAddrs, via.UdpAddr.Addr()) {
-			if f.l.Enabled(context.Background(), slog.LevelDebug) {
+			if hostinfo.logEnabled(f.l, slog.LevelDebug) {
 				hostinfo.logger(f.l).Debug("lighthouse.remote_allow_list denied roaming", "newAddr", via.UdpAddr)
 			}
 			return
 		}
 
 		if !hostinfo.lastRoam.IsZero() && via.UdpAddr == hostinfo.lastRoamRemote && time.Since(hostinfo.lastRoam) < RoamingSuppressSeconds*time.Second {
-			if f.l.Enabled(context.Background(), slog.LevelDebug) {
+			if hostinfo.logEnabled(f.l, slog.LevelDebug) {
 				hostinfo.logger(f.l).Debug("Suppressing roam back to previous remote",
 					"suppressSeconds", RoamingSuppressSeconds,
 					"udpAddr", curRemote,
@@ -484,7 +491,7 @@ func parseV4(data []byte, incoming bool, fp *firewall.ParsedPacket) error {
 func (f *Interface) handleOutsideMessagePacket(hostinfo *HostInfo, messageCounter uint64, out []byte, rxc *rxContext) {
 	err := newPacket(out, true, rxc.fwPacket)
 	if err != nil {
-		if f.l.Enabled(context.Background(), slog.LevelDebug) {
+		if hostinfo.logEnabled(f.l, slog.LevelDebug) {
 			hostinfo.logger(f.l).Debug("Error while validating inbound packet", "error", err, "packet", out)
 		}
 		return
@@ -493,7 +500,7 @@ func (f *Interface) handleOutsideMessagePacket(hostinfo *HostInfo, messageCounte
 	dropReason := f.firewall.Drop(rxc.fwPacket.Packet, true, hostinfo, f.pki.GetCAPool(), rxc.ctCache.Get())
 	if dropReason != nil {
 		f.rejectOutside(out, hostinfo.ConnectionState, hostinfo, rxc.nb, rxc.scratch, rxc.q)
-		if f.l.Enabled(context.Background(), slog.LevelDebug) {
+		if hostinfo.logEnabled(f.l, slog.LevelDebug) {
 			hostinfo.logger(f.l).Debug("dropping inbound packet", "fwPacket", rxc.fwPacket, "reason", dropReason)
 		}
 		return

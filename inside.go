@@ -97,7 +97,7 @@ func (f *Interface) consumeInsidePacket(pkt tio.Packet, fwPacket *firewall.Parse
 
 	if hostinfo == nil {
 		f.rejectInside(packet, rejectBuf, q)
-		if f.l.Enabled(context.Background(), slog.LevelDebug) {
+		if logging.EnabledFor(f.l, slog.LevelDebug, fwPacket.RemoteAddr) {
 			f.l.Debug("dropping outbound packet, vpnAddr not in our vpn networks or in unsafe networks",
 				"vpnAddr", fwPacket.RemoteAddr,
 				"fwPacket", fwPacket,
@@ -115,7 +115,7 @@ func (f *Interface) consumeInsidePacket(pkt tio.Packet, fwPacket *firewall.Parse
 		f.sendInsideMessage(hostinfo, pkt, nb, sendBatch)
 	} else {
 		f.rejectInside(packet, rejectBuf, q)
-		if f.l.Enabled(context.Background(), slog.LevelDebug) {
+		if hostinfo.logEnabled(f.l, slog.LevelDebug) {
 			hostinfo.logger(f.l).Debug("dropping outbound packet",
 				"fwPacket", fwPacket,
 				"reason", dropReason,
@@ -175,7 +175,7 @@ func (f *Interface) sendInsideMessage(hostinfo *HostInfo, pkt tio.Packet, nb []b
 	// We rebound since this tunnel last sent, ask the lighthouse to get the far side punching at us again
 	if f.connectionManager.Out(hostinfo) {
 		f.lightHouse.QueryServer(hostinfo.vpnAddrs[0])
-		if f.l.Enabled(context.Background(), slog.LevelDebug) {
+		if hostinfo.logEnabled(f.l, slog.LevelDebug) {
 			hostinfo.logger(f.l).Debug("Lighthouse update triggered for punch due to rebind epoch",
 				"vpnAddrs", hostinfo.vpnAddrs,
 			)
@@ -390,8 +390,8 @@ func (f *Interface) sendMessageNow(t header.MessageType, st header.MessageSubTyp
 	// check if packet is in outbound fw rules
 	dropReason := f.firewall.Drop(fp.Packet, false, hostinfo, f.pki.GetCAPool(), nil)
 	if dropReason != nil {
-		if f.l.Enabled(context.Background(), slog.LevelDebug) {
-			f.l.Debug("dropping cached packet",
+		if hostinfo.logEnabled(f.l, slog.LevelDebug) {
+			hostinfo.logger(f.l).Debug("dropping cached packet",
 				"fwPacket", fp,
 				"reason", dropReason,
 			)

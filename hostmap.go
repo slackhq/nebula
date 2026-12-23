@@ -17,6 +17,7 @@ import (
 	"github.com/slackhq/nebula/cert"
 	"github.com/slackhq/nebula/config"
 	"github.com/slackhq/nebula/header"
+	"github.com/slackhq/nebula/logging"
 )
 
 const defaultPromoteEvery = 1000       // Count of packets sent before we try moving a tunnel to a preferred underlay ip address
@@ -928,6 +929,11 @@ func (i *HostInfo) buildNetworks(myVpnNetworksTable *bart.Lite, c cert.Certifica
 			i.networks.Insert(nprefix, NetworkTypeVPNPeer)
 		}
 	}
+}
+
+// logEnabled is l.Enabled for a record about this host alone, see logging.EnabledFor.
+func (i *HostInfo) logEnabled(l *slog.Logger, level slog.Level) bool {
+	return logging.EnabledFor(l, level, i.vpnAddrs...)
 }
 
 // logger returns a derived slog.Logger with per-hostinfo fields pre-bound.

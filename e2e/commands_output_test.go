@@ -65,13 +65,12 @@ func TestCommandOutput(t *testing.T) {
 	control.Start()
 	t.Cleanup(func() { control.Stop() })
 
-	// As an ssh session does: a clone of the daemon's registry with logout added, which
-	// help on the clone lists and describes. There is no session to end here.
-	reg := control.Commands().Clone()
+	// As an ssh session does: its copy of the daemon's registry with logout added, which
+	// help on the copy lists and describes. There is no session to end here. It dispatches
+	// with ssh's default-format policy, so the no-flag column records what an operator at an
+	// ssh prompt sees.
+	reg := sshd.Commands(control.Commands())
 	reg.Register(sshd.LogoutCommand(func() {}))
-	// Dispatch with ssh's default-format policy, so the no-flag column records what an
-	// operator at an ssh prompt sees.
-	reg.DefaultFormat = sshd.DefaultFormat
 
 	// run dispatches as the ssh exec path does and returns the output and the error, which
 	// over ssh is exit status 1.

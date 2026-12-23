@@ -113,7 +113,7 @@ func Run(args []string) int {
 		return 1
 	}
 
-	client := &localapi.Client{Path: path}
+	client := &localapi.Client{Path: path, Stream: os.Stdout}
 
 	out, err := client.InvokeLine(cmdArgs, "nebula "+Word, os.Stdout)
 	if out != "" {

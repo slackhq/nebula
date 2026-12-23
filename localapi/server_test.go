@@ -317,7 +317,7 @@ func TestVersionMismatchIsExplained(t *testing.T) {
 	_, err = conn.Write(append(body, '\n'))
 	require.NoError(t, err)
 
-	res, err := readResponse(conn)
+	res, err := readResponse(newFrameReader(conn, MaxResponseBytes))
 	require.NoError(t, err)
 	assert.Contains(t, res.Error, "different versions")
 }
@@ -331,7 +331,7 @@ func TestOversizedRequestIsRejected(t *testing.T) {
 
 	_, err = conn.Write(append(bytes.Repeat([]byte("a"), MaxRequestBytes+10), '\n'))
 	if err == nil {
-		res, rerr := readResponse(conn)
+		res, rerr := readResponse(newFrameReader(conn, MaxResponseBytes))
 		require.NoError(t, rerr)
 		assert.NotEmpty(t, res.Error)
 	}
@@ -461,7 +461,7 @@ func TestAcceptSurvivesTransientErrors(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		s.accept(&flakyListener{Listener: ln, failures: 3}, make(chan struct{}, 1))
+		s.accept(context.Background(), &flakyListener{Listener: ln, failures: 3}, make(chan struct{}, 1))
 	}()
 
 	out, errText := run(t, path, "echo", "still", "here")

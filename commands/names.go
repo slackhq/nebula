@@ -11,6 +11,7 @@ const (
 	ChangeRemote          Name = "change-remote"
 	CloseTunnel           Name = "close-tunnel"
 	CreateTunnel          Name = "create-tunnel"
+	Debug                 Name = "debug"
 	DeviceInfo            Name = "device-info"
 	Help                  Name = "help"
 	Identity              Name = "identity"

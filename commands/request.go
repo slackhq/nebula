@@ -1,7 +1,9 @@
 package commands
 
 import (
+	"context"
 	"flag"
+	"fmt"
 	"maps"
 	"slices"
 )
@@ -108,12 +110,37 @@ func flagIsTrue(f *flag.Flag) bool {
 // parameters is refused rather than read as a preference.
 func Invoke(req Request) (Result, error) {
 	c := req.Command
+	fs, err := requestFlags(req)
+	if err != nil {
+		return Result{}, err
+	}
+	if c.Stream != nil {
+		return Result{}, errStreams(c)
+	}
+	return c.Run(fs, req.Args)
+}
+
+// InvokeStream is Invoke for a command that streams; see StreamFunc for ctx and emit.
+func InvokeStream(ctx context.Context, req Request, emit func(v any) error) (Result, error) {
+	c := req.Command
+	fs, err := requestFlags(req)
+	if err != nil {
+		return Result{}, err
+	}
+	if c.Stream == nil {
+		return Result{}, fmt.Errorf("%s does not stream", c.Name)
+	}
+	return c.Stream(ctx, fs, req.Args, emit)
+}
+
+// requestFlags applies a Request's parameters to a fresh set of its command's flags.
+func requestFlags(req Request) (any, error) {
+	c := req.Command
 	names := slices.Sorted(maps.Keys(req.Params))
 
 	fl, fs, own := commandFlags(c)
 	if err := setParams(fl, string(c.Name), names, req.Params, own); err != nil {
-		return Result{}, err
+		return nil, err
 	}
-
-	return c.Run(fs, req.Args)
+	return fs, nil
 }

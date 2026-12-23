@@ -98,7 +98,9 @@ func defineListHostMapFlags(fl *flag.FlagSet, s *listHostMapFlags) {
 	fl.BoolVar(&s.ByIndex, "by-index", false, "gets all hosts in the hostmap from the index table")
 }
 
-func attachCommands(l *slog.Logger, c *config.C, reg *commands.Registry, f *Interface) {
+func attachCommands(l *slog.Logger, tap *logging.Tap, c *config.C, reg *commands.Registry, f *Interface) {
+	reg.Register(debugCommand(tap, f))
+
 	reg.Register(commands.Flagged(&commands.Command{
 		Name:             commands.ListHostmap,
 		ShortDescription: "List all known previously connected hosts",

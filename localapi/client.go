@@ -32,6 +32,10 @@ type Client struct {
 	// Timeout bounds the request and response once connected. Zero means
 	// ResponseTimeout.
 	Timeout time.Duration
+
+	// Stream is where InvokeLine writes what a streaming command sends, as it arrives. Nil
+	// refuses those commands, for a caller that only wants an answer it can wait for.
+	Stream io.Writer
 }
 
 // ReplyError is an answer the client could not read: the daemon was reached and wrote
@@ -81,6 +85,20 @@ func (c *Client) Describe() ([]commands.CommandSchema, error) {
 // format asks for JSON, which is the API's default; "text" asks the daemon to apply the
 // command's own human rendering.
 func (c *Client) Invoke(command string, params map[string]string, args []string, format string) (*Response, error) {
+	return c.do(newRequest(command, params, args, format))
+}
+
+// InvokeStream is Invoke for a command the schema marks as streaming. Each response but the
+// last goes to each, and the last is returned. It blocks until the command ends or each
+// returns an error, which is then returned as is. Timeout covers sending the request only,
+// since a stream may be silent for as long as it likes.
+func (c *Client) InvokeStream(command string, params map[string]string, args []string, format string, each func(*Response) error) (*Response, error) {
+	req := newRequest(command, params, args, format)
+	req.Stream = true
+	return c.exchange(req, each)
+}
+
+func newRequest(command string, params map[string]string, args []string, format string) *Request {
 	var wire map[string]any
 	if len(params) > 0 {
 		wire = make(map[string]any, len(params))
@@ -89,21 +107,27 @@ func (c *Client) Invoke(command string, params map[string]string, args []string,
 		}
 	}
 
-	return c.do(&Request{
+	return &Request{
 		Version: ProtocolVersion,
 		Command: command,
 		Params:  wire,
 		Args:    args,
 		Format:  format,
-	})
+	}
 }
 
 // do sends one request and reads the one response.
+func (c *Client) do(req *Request) (*Response, error) {
+	return c.exchange(req, nil)
+}
+
+// exchange sends one request and reads the response, or for a streaming request, where each
+// is set, every response up to the last.
 //
 // Nothing is checked about the socket before the connect: its mode is the kernel's to
 // enforce, and a socket that is not ours to connect to is refused there with a
 // permission error, which the caller turns into advice.
-func (c *Client) do(req *Request) (*Response, error) {
+func (c *Client) exchange(req *Request, each func(*Response) error) (*Response, error) {
 	conn, err := dial(c.Path, DialTimeout)
 	if err != nil {
 		return nil, err
@@ -128,7 +152,18 @@ func (c *Client) do(req *Request) (*Response, error) {
 		writeErr = fmt.Errorf("could not send request: %w", err)
 	}
 
-	res, err := readResponse(conn)
+	if each != nil && writeErr == nil {
+		_ = conn.SetDeadline(time.Time{})
+	}
+
+	fr := newFrameReader(conn, MaxResponseBytes)
+	res, err := readResponse(fr)
+	for err == nil && each != nil && res.More {
+		if err := each(res); err != nil {
+			return nil, err
+		}
+		res, err = readResponse(fr)
+	}
 	if err != nil {
 		// Something answered and it was not a response: the daemon was reached, and
 		// that is the message even when it hung up before the request was written,
@@ -150,9 +185,9 @@ func (c *Client) do(req *Request) (*Response, error) {
 	return res, nil
 }
 
-func readResponse(conn net.Conn) (*Response, error) {
+func readResponse(fr *frameReader) (*Response, error) {
 	res := &Response{}
-	if err := readFrame(conn, MaxResponseBytes, "response", res, false); err != nil {
+	if err := fr.read("response", res, false); err != nil {
 		if errors.Is(err, io.EOF) {
 			return nil, errors.New("the daemon closed the connection without answering")
 		}
