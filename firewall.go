@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"hash/fnv"
 	"log/slog"
+	"math"
 	"net/netip"
 	"reflect"
 	"slices"
@@ -1168,6 +1169,15 @@ func parsePort(s string) (int32, int32, error) {
 	endPort, err := parsePortValue("ending range ", sPorts[1])
 	if err != nil {
 		return notAPort, notAPort, err
+	}
+
+	// Port 0 in the rule table means any port. 0, 0-0 and 0-65535 mean that too.
+	// Every other range from 0 starts at 1, as port 0 is reserved.
+	if startPort == firewall.PortAny && endPort != firewall.PortAny {
+		if endPort == math.MaxUint16 {
+			return firewall.PortAny, firewall.PortAny, nil
+		}
+		startPort = 1
 	}
 
 	return startPort, endPort, nil
