@@ -19,9 +19,9 @@ const (
 	// debugEventBuffer is how many events a debug client may fall behind by before it misses some.
 	debugEventBuffer = 1024
 
-	// debugPingTimeout is how long debug -ping waits for its reply unless told otherwise. A
-	// handshake with the default settings gives up after about 5s.
-	debugPingTimeout = 10 * time.Second
+	// debugDefaultDuration is how long debug runs unless told otherwise. There is always a
+	// limit, so one that was forgotten about does not keep logging expensive.
+	debugDefaultDuration = 30 * time.Second
 
 	// msgTestReplyReceived is logged for every test reply, debug -ping ends on it.
 	msgTestReplyReceived = "Test reply received"
@@ -36,14 +36,14 @@ func debugCommand(tap *logging.Tap, f *Interface) *commands.Command {
 	return commands.FlaggedStream(&commands.Command{
 		Name:             commands.Debug,
 		ShortDescription: "Streams live debug events about the host with the provided vpn addr",
-		Help:             "Prints everything nebula logs about the host, down to trace level, without changing the log level. Runs until interrupted.",
+		Help:             "Prints everything nebula logs about the host, down to trace level, without changing the log level. Stops after -duration, or when interrupted. Nebula does extra logging work for every host while this runs, which can slow down a busy node.",
 		Text: commands.Typed(func(e logging.Event, w io.Writer) error {
 			_, err := io.WriteString(w, e.Text+"\n")
 			return err
 		}),
 	}, func(fl *flag.FlagSet, s *debugFlags) {
-		fl.BoolVar(&s.Ping, "ping", false, "sends the host a test packet, starting a handshake if there is no tunnel, and exits once a reply arrives; fails after 10s, or -duration, without one")
-		fl.DurationVar(&s.Duration, "duration", 0, "stops after this long, 30s for example")
+		fl.BoolVar(&s.Ping, "ping", false, "sends the host a test packet, starting a handshake if there is no tunnel, and exits once a reply arrives; fails if none does within -duration")
+		fl.DurationVar(&s.Duration, "duration", debugDefaultDuration, "stops after this long, 5m for example")
 	}, func(ctx context.Context, s *debugFlags, a []string, emit func(any) error) (commands.Result, error) {
 		return runDebug(ctx, tap, f, s, a, emit)
 	})
@@ -57,20 +57,12 @@ func runDebug(ctx context.Context, tap *logging.Tap, f *Interface, flags *debugF
 	if f.myVpnAddrsTable.Contains(vpnAddr) {
 		return commands.Failed("%s is this node's own vpn addr", vpnAddr), nil
 	}
-	if flags.Duration < 0 {
-		return commands.Failed("-duration can not be negative"), nil
+	if flags.Duration <= 0 {
+		return commands.Failed("-duration must be greater than 0"), nil
 	}
 
-	duration := flags.Duration
-	if flags.Ping && duration == 0 {
-		duration = debugPingTimeout
-	}
-	var timeout <-chan time.Time
-	if duration > 0 {
-		timer := time.NewTimer(duration)
-		defer timer.Stop()
-		timeout = timer.C
-	}
+	timeout := time.NewTimer(flags.Duration)
+	defer timeout.Stop()
 
 	// Subscribed before looking at the current state, so nothing falls between the two.
 	match := newHostMatcher(vpnAddr)
@@ -106,11 +98,11 @@ func runDebug(ctx context.Context, tap *logging.Tap, f *Interface, flags *debugF
 				return commands.Nothing(), nil
 			}
 
-		case <-timeout:
+		case <-timeout.C:
 			if flags.Ping {
-				return commands.Failed("No test reply from %s within %s", vpnAddr, duration), nil
+				return commands.Failed("No test reply from %s within %s", vpnAddr, flags.Duration), nil
 			}
-			return commands.Nothing(), nil
+			return commands.Nothing(), emit(logging.NewEvent(slog.LevelInfo, "Stopping, use -duration to run for longer", "duration", flags.Duration.String()))
 
 		case <-ctx.Done():
 			return commands.Nothing(), nil

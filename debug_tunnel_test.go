@@ -6,9 +6,12 @@ import (
 	"net/netip"
 	"testing"
 
+	"github.com/slackhq/nebula/commands"
 	"github.com/slackhq/nebula/firewall"
 	"github.com/slackhq/nebula/logging"
+	"github.com/slackhq/nebula/test"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestHostMatcher(t *testing.T) {
@@ -68,4 +71,40 @@ func TestDebugOnlyBuildsTheWatchedHostsLines(t *testing.T) {
 	f.handleOutsideMessagePacket(watched, 1, []byte{0}, rxc)
 	assert.Equal(t, 1, built)
 	assert.Equal(t, "Error while validating inbound packet", (<-sub.Events()).Msg)
+}
+
+func TestDebugDuration(t *testing.T) {
+	f := tunnelFixture(t)
+	f.myVpnAddrsTable = f.pki.getCertState().myVpnAddrsTable
+	f.hostMap = newHostMap(test.NewLogger())
+	f.handshakeManager = NewHandshakeManager(test.NewLogger(), f.hostMap, nil, nil, defaultHandshakeConfig)
+	cmd := debugCommand(&logging.Tap{}, f)
+
+	fl, _ := cmd.Flags()
+	assert.Equal(t, "30s", fl.Lookup("duration").DefValue)
+
+	run := func(duration string) (commands.Result, []string) {
+		var msgs []string
+		res, err := commands.InvokeStream(t.Context(), commands.Request{
+			Command: cmd,
+			Params:  map[string]string{"duration": duration},
+			Args:    []string{"10.0.0.2"},
+		}, func(v any) error {
+			msgs = append(msgs, v.(logging.Event).Msg)
+			return nil
+		})
+		require.NoError(t, err)
+		return res, msgs
+	}
+
+	for _, d := range []string{"0", "-1s"} {
+		res, msgs := run(d)
+		assert.False(t, res.OK)
+		assert.Contains(t, res.Reason, "greater than 0")
+		assert.Empty(t, msgs)
+	}
+
+	res, msgs := run("10ms")
+	assert.True(t, res.OK)
+	assert.Equal(t, []string{"No tunnel", "Stopping, use -duration to run for longer"}, msgs)
 }

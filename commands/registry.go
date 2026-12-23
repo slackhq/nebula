@@ -126,7 +126,7 @@ func WriteCommandHelp(c CommandSchema, w io.Writer) error {
 			kind = " string"
 		}
 		def := ""
-		if f.Default != "" && f.Default != "false" && f.Default != "0s" {
+		if f.Default != "" && f.Default != "false" {
 			def = fmt.Sprintf(" (default %s)", f.Default)
 		}
 		if _, err := fmt.Fprintf(w, "  -%s%s\n    \t%s%s\n", f.Name, kind, f.Usage, def); err != nil {

@@ -30,12 +30,12 @@ create-tunnel
     	pretty prints json, assumes -json
 debug
   short: Streams live debug events about the host with the provided vpn addr
-  help: Prints everything nebula logs about the host, down to trace level, without changing the log level. Runs until interrupted.
+  help: Prints everything nebula logs about the host, down to trace level, without changing the log level. Stops after -duration, or when interrupted. Nebula does extra logging work for every host while this runs, which can slow down a busy node.
   flags:
   -duration string
-    	stops after this long, 30s for example
+    	stops after this long, 5m for example
   -ping
-    	sends the host a test packet, starting a handshake if there is no tunnel, and exits once a reply arrives; fails after 10s, or -duration, without one
+    	sends the host a test packet, starting a handshake if there is no tunnel, and exits once a reply arrives; fails if none does within -duration
   -json
     	outputs as json
   -pretty

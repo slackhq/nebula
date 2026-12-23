@@ -11,7 +11,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `nebula ctl debug <vpn addr>` streams everything Nebula logs about one host, down to trace level, without changing
   the log level. `-ping` also sends a test packet, starting a handshake if needed, and exits once the host replies.
-  Not available over ssh.
+  Stops after 30s unless `-duration` says otherwise. Not available over ssh. Nebula does extra logging work for every
+  host while it runs, which costs CPU and can slow down a busy node, most of all when the watched host is sending a lot
+  of traffic the firewall drops.
 
 #### Embedders
 
