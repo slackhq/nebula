@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `nebula ctl debug <vpn addr>` streams everything Nebula logs about one host, down to trace level, without changing
+  the log level. `-ping` also sends a test packet, starting a handshake if needed, and exits once the host replies.
+  Not available over ssh.
+
+#### Embedders
+
+- `commands.Command` can set `Stream` in place of `Run` to report as it goes. A `localapi.Client` only runs those when
+  its `Stream` is set.
+
 ### Removed
 
 - Removed the deprecated boringcrypto builds (`make bin-boringcrypto`, `make release-boringcrypto`). Use the native

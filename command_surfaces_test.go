@@ -9,6 +9,7 @@ import (
 
 	"github.com/slackhq/nebula/commands"
 	"github.com/slackhq/nebula/config"
+	"github.com/slackhq/nebula/logging"
 	"github.com/slackhq/nebula/test"
 	"github.com/stretchr/testify/assert"
 )
@@ -29,7 +30,7 @@ func registeredCommands(t *testing.T) *commands.Registry {
 	t.Helper()
 	l := test.NewLogger()
 	reg := commands.New()
-	attachCommands(l, config.NewC(l), reg, &Interface{})
+	attachCommands(l, &logging.Tap{}, config.NewC(l), reg, &Interface{})
 	return reg
 }
 
@@ -97,5 +98,6 @@ func TestLocalSocketSurface(t *testing.T) {
 		commands.ChangeRemote,
 		commands.CloseTunnel,
 		commands.CreateTunnel,
+		commands.Debug,
 	}, served)
 }

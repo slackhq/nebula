@@ -2,6 +2,7 @@ package commands
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"flag"
 	"io"
@@ -417,4 +418,26 @@ func TestRunErrorIsShown(t *testing.T) {
 	require.EqualError(t, r.DispatchArgs([]string{"broken"}, Output{Out: out, Err: errOut}), "no certificate is loaded")
 	assert.Empty(t, out.String())
 	assert.Equal(t, "no certificate is loaded\n", errOut.String())
+}
+
+// TestStreamCommandNeedsAStreamingSurface: a surface that gives one reply refuses a command
+// that streams instead of running it.
+func TestStreamCommandNeedsAStreamingSurface(t *testing.T) {
+	r := New()
+	c := &Command{Name: "watch", Stream: func(context.Context, any, []string, func(any) error) (Result, error) {
+		t.Error("the command ran")
+		return Nothing(), nil
+	}}
+	r.Register(c)
+
+	var out, errOut strings.Builder
+	var f *Failure
+	require.ErrorAs(t, r.DispatchArgs([]string{"watch"}, Output{Out: &out, Err: &errOut}), &f)
+	assert.Contains(t, errOut.String(), "watch streams its output")
+	assert.Empty(t, out.String())
+
+	_, err := Invoke(Request{Command: c})
+	require.ErrorAs(t, err, &f)
+
+	assert.Panics(t, func() { r.Register(&Command{Name: "neither"}) })
 }

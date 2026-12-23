@@ -1,6 +1,7 @@
 package commands
 
 import (
+	"context"
 	"errors"
 	"flag"
 	"fmt"
@@ -25,6 +26,12 @@ type CommandFlags func() (*flag.FlagSet, any)
 // Failed, so the caller hears why in its own format.
 type RunFunc func(fs any, a []string) (Result, error)
 
+// StreamFunc is RunFunc for a command that reports as it goes: each value given to emit is
+// rendered and sent right away, as a Result's Value would be, and the Result it returns ends
+// the stream. It must return when ctx is done, which is how it learns that whoever asked has
+// gone, or when emit fails.
+type StreamFunc func(ctx context.Context, fs any, a []string, emit func(v any) error) (Result, error)
+
 // TextFunc renders a Result's Value for a person. See Typed for declaring one against
 // the type the command actually returns.
 type TextFunc func(v any, w io.Writer) error
@@ -38,6 +45,11 @@ type Command struct {
 
 	// Run produces the command's Result, leaving presentation to Render.
 	Run RunFunc
+
+	// Stream is set in place of Run by a command that reports as it goes. Only a surface
+	// that can send more than one reply and notice its caller leaving can run one: the
+	// control socket can, the ssh server withholds them.
+	Stream StreamFunc
 
 	// Text renders a Result's Value for a person. Both surfaces call it, so a command
 	// reads the same over ssh as it does through the control socket. It never sees an
@@ -116,12 +128,7 @@ func addPresentationFlags(fl *flag.FlagSet) {
 // construction, so no Run has to assert the type it was given or decide what to do
 // when the assertion fails.
 func Flagged[F any](c *Command, define func(*flag.FlagSet, *F), run func(*F, []string) (Result, error)) *Command {
-	c.Flags = func() (*flag.FlagSet, any) {
-		fl := flag.NewFlagSet("", flag.ContinueOnError)
-		s := new(F)
-		define(fl, s)
-		return fl, s
-	}
+	c.Flags = flagsOf(define)
 	c.Run = func(fs any, a []string) (Result, error) {
 		s, ok := fs.(*F)
 		if !ok {
@@ -130,6 +137,28 @@ func Flagged[F any](c *Command, define func(*flag.FlagSet, *F), run func(*F, []s
 		return run(s, a)
 	}
 	return c
+}
+
+// FlaggedStream is Flagged for a command that streams.
+func FlaggedStream[F any](c *Command, define func(*flag.FlagSet, *F), stream func(context.Context, *F, []string, func(any) error) (Result, error)) *Command {
+	c.Flags = flagsOf(define)
+	c.Stream = func(ctx context.Context, fs any, a []string, emit func(any) error) (Result, error) {
+		s, ok := fs.(*F)
+		if !ok {
+			return Result{}, fmt.Errorf("%s was handed %T for its flags, not %T", c.Name, fs, s)
+		}
+		return stream(ctx, s, a, emit)
+	}
+	return c
+}
+
+func flagsOf[F any](define func(*flag.FlagSet, *F)) CommandFlags {
+	return func() (*flag.FlagSet, any) {
+		fl := flag.NewFlagSet("", flag.ContinueOnError)
+		s := new(F)
+		define(fl, s)
+		return fl, s
+	}
 }
 
 // isPresentationFlag reports whether name is one of the two flags commandFlags adds.
@@ -154,6 +183,12 @@ func (r *Registry) execLine(c *Command, args []string, w Output) error {
 		if errors.Is(err, flag.ErrHelp) {
 			return nil
 		}
+		return err
+	}
+
+	if c.Stream != nil {
+		err := errStreams(c)
+		_, _ = fmt.Fprintln(w.Err, err)
 		return err
 	}
 
@@ -186,6 +221,11 @@ func (r *Registry) execLine(c *Command, args []string, w Output) error {
 		return &Failure{Msg: res.Reason}
 	}
 	return nil
+}
+
+// errStreams refuses a streaming command on a surface that gives one reply.
+func errStreams(c *Command) error {
+	return &Failure{Msg: fmt.Sprintf("%s streams its output, which is not supported here", c.Name)}
 }
 
 // formatFor is the format a Result is rendered in. The line wins when it asked for one;

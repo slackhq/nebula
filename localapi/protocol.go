@@ -13,7 +13,9 @@
 //
 // # Protocol
 //
-// One JSON object in, one JSON object out, both newline terminated. It is an API, not a
+// One JSON object in, one JSON object out, both newline terminated. The exception is a
+// command that streams, whose client asks for it (Request.Stream) and gets any number of
+// objects marked with Response.More before the last one. It is an API, not a
 // command line: a request names a command and passes its options as named parameters,
 // rather than shipping an argv the daemon has to parse. A client that is itself a CLI
 // asks for the schema first (Request.Describe) and turns the user's flags into those
@@ -68,6 +70,11 @@ type Request struct {
 	// daemon to run the command's own human rendering and return it as a string, which is
 	// how `nebula ctl` shows an operator the same output the ssh server would.
 	Format string `json:"format,omitempty"`
+
+	// Stream says the client will read replies until one without Response.More. A command
+	// the schema marks as streaming is refused without it. The client hangs up to end the
+	// stream early.
+	Stream bool `json:"stream,omitempty"`
 }
 
 // Response is the single JSON object a server sends back.
@@ -99,6 +106,9 @@ type Response struct {
 	// caller asked for JSON. That is how a refusal and a request that never ran are
 	// told apart: the first has both, the second has Error alone.
 	Error string `json:"error,omitempty"`
+
+	// More says another response follows this one, for a request that set Stream.
+	More bool `json:"more,omitempty"`
 }
 
 // frameError is a frame that arrived and was not one: oversized, or not the JSON object
@@ -119,9 +129,29 @@ func (e *frameError) Unwrap() error { return e.err }
 // The client reads a response leniently, so a field a newer daemon adds is passed over
 // rather than fatal.
 func readFrame(r io.Reader, max int, what string, v any, strict bool) error {
-	br := bufio.NewReader(io.LimitReader(r, int64(max)+1))
+	return newFrameReader(r, max).read(what, v, strict)
+}
 
-	line, err := br.ReadBytes('\n')
+// frameReader reads the frames of one connection. A caller expecting more than one needs to
+// keep it between them, since it may have buffered the start of the next.
+type frameReader struct {
+	lr  *io.LimitedReader
+	br  *bufio.Reader
+	max int
+}
+
+func newFrameReader(r io.Reader, max int) *frameReader {
+	lr := &io.LimitedReader{R: r}
+	return &frameReader{lr: lr, br: bufio.NewReader(lr), max: max}
+}
+
+// read reads the next frame; see readFrame.
+func (fr *frameReader) read(what string, v any, strict bool) error {
+	max := fr.max
+	// The limit is per frame, and what is already buffered counts against this one.
+	fr.lr.N = int64(max) + 1 - int64(fr.br.Buffered())
+
+	line, err := fr.br.ReadBytes('\n')
 	if err != nil && (len(line) == 0 || !errors.Is(err, io.EOF)) {
 		// EOF after a partial line is the unterminated final line the rule allows, and
 		// an oversized line looks the same once the LimitReader cuts it off, so both go

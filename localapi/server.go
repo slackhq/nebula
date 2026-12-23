@@ -87,13 +87,26 @@ func (s *Server) Rebind(ctx context.Context, path string, acc Access) error {
 		// Closing the listener, when it is given up, ends the accept loop on the
 		// closed-listener error; in flight commands keep their connections, which stay
 		// usable until they finish.
-		go s.accept(ln, s.semaphore())
-		return ln
+		// A stream has no end of its own to wait for, so those do end with the listener.
+		streams, cancel := context.WithCancel(ctx)
+		go s.accept(streams, ln, s.semaphore())
+		return &controlListener{Listener: ln, cancelStreams: cancel}
 	})
 	// Whatever is serving now, the new socket, the old one after a failed bind, or the
 	// old one with an access the platform could not change, decides the check.
 	s.trustSocket.Store(s.access.shared())
 	return err
+}
+
+// controlListener is a listener whose Close also ends the streams it accepted.
+type controlListener struct {
+	net.Listener
+	cancelStreams context.CancelFunc
+}
+
+func (c *controlListener) Close() error {
+	c.cancelStreams()
+	return c.Listener.Close()
 }
 
 // semaphore returns the connection limiter, creating it on first use. It is made once
@@ -116,14 +129,14 @@ const (
 
 // accept serves connections from ln until it is closed. sem is the limiter to acquire
 // from and release into; it is passed rather than read from s so the handlers spawned
-// here never touch s.sem without the lock.
+// here never touch s.sem without the lock. ctx is what ends a streaming command.
 //
 // Only a closed listener ends the loop; Stop and Rebind are the two things that close
 // it. Every other error is retried: the process being out of descriptors (EMFILE,
 // ENFILE) or a client that hung up between the kernel's queue and us (ECONNABORTED)
 // are passing conditions, and giving up on them would leave a socket on disk that
 // nothing answers, with the reason buried in a log line from minutes or days earlier.
-func (s *Server) accept(ln net.Listener, sem chan struct{}) {
+func (s *Server) accept(ctx context.Context, ln net.Listener, sem chan struct{}) {
 	var delay time.Duration
 	for {
 		conn, err := ln.Accept()
@@ -154,14 +167,14 @@ func (s *Server) accept(ln net.Listener, sem chan struct{}) {
 			// Logged too: a slot is held for as long as a command runs, and the slow
 			// command warning in serve says which ones are still running.
 			s.l.Warn("Local control socket is at capacity, refusing a connection", "max", s.maxConns)
-			s.reply(conn, &Response{Version: ProtocolVersion, Error: "local control socket is busy, try again"})
+			_ = s.reply(conn, &Response{Version: ProtocolVersion, Error: "local control socket is busy, try again"})
 			_ = conn.Close()
 			continue
 		}
 
 		go func() {
 			defer func() { <-sem }()
-			s.handle(conn)
+			s.handle(ctx, conn)
 		}()
 	}
 }
@@ -170,7 +183,7 @@ func (s *Server) accept(ln net.Listener, sem chan struct{}) {
 // surface is present on every install and reachable by any local process running as
 // the daemon's user, so a malformed argument must cost a connection rather than the
 // overlay.
-func (s *Server) handle(conn net.Conn) {
+func (s *Server) handle(ctx context.Context, conn net.Conn) {
 	defer conn.Close()
 
 	var args []string
@@ -181,7 +194,7 @@ func (s *Server) handle(conn net.Conn) {
 				"args", args,
 				"stack", string(debug.Stack()),
 			)
-			s.reply(conn, &Response{Version: ProtocolVersion, Error: "command failed"})
+			_ = s.reply(conn, &Response{Version: ProtocolVersion, Error: "command failed"})
 		}
 	}()
 
@@ -198,7 +211,7 @@ func (s *Server) handle(conn net.Conn) {
 		// because it can reach the daemon's memory regardless of what this check says.
 		if uid != s.euid && uid != 0 {
 			s.l.Warn("Refusing local control connection from another user", "peerUid", uid)
-			s.reply(conn, &Response{Version: ProtocolVersion, Error: "not permitted"})
+			_ = s.reply(conn, &Response{Version: ProtocolVersion, Error: "not permitted"})
 			return
 		}
 	}
@@ -207,7 +220,7 @@ func (s *Server) handle(conn net.Conn) {
 
 	req, err := readRequest(conn)
 	if err != nil {
-		s.reply(conn, &Response{Version: ProtocolVersion, Error: err.Error()})
+		_ = s.reply(conn, &Response{Version: ProtocolVersion, Error: err.Error()})
 		return
 	}
 	args = req.Args
@@ -217,7 +230,84 @@ func (s *Server) handle(conn net.Conn) {
 	_ = conn.SetReadDeadline(time.Time{})
 	_ = conn.SetWriteDeadline(time.Now().Add(writeTimeout))
 
-	s.reply(conn, s.serve(req))
+	if req.Stream {
+		_ = s.reply(conn, s.serveStream(ctx, conn, req))
+		return
+	}
+	_ = s.reply(conn, s.serve(req))
+}
+
+// serveStream runs one request from a client that reads a stream, sending what the command
+// emits as it does, and returns the response that ends it. A command that does not stream
+// has only that one.
+//
+// A stream holds its connection slot for as long as the client wants it, by design, so it is
+// not reported as slow.
+func (s *Server) serveStream(ctx context.Context, conn net.Conn, req *Request) *Response {
+	if req.Describe {
+		return s.serve(req)
+	}
+	call, format, err := s.resolve(req)
+	if err != nil {
+		return &Response{Version: ProtocolVersion, Error: err.Error()}
+	}
+	if call.Command.Stream == nil {
+		return s.serve(req)
+	}
+
+	// The client sends nothing after its request, so a read returns when it hangs up. handle
+	// closes conn when this is over, which ends the goroutine if nothing else has.
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	go func() {
+		defer cancel()
+		_, _ = io.Copy(io.Discard, conn)
+	}()
+
+	r, err := commands.InvokeStream(ctx, call, func(v any) error {
+		res := render(&Response{Version: ProtocolVersion}, call.Command, commands.Value(v), format, nil)
+		if res.Error != "" {
+			return errors.New(res.Error)
+		}
+		res.More = true
+		return s.reply(conn, res)
+	})
+
+	res := &Response{Version: ProtocolVersion}
+	if err != nil {
+		s.l.Debug("Local control command failed", "command", req.Command, "error", err)
+		res.Error = err.Error()
+		return res
+	}
+	if r.Empty() {
+		return res
+	}
+	return render(res, call.Command, r, format, nil)
+}
+
+// resolve turns a request to run a command into the call to make and the format to answer in.
+func (s *Server) resolve(req *Request) (call commands.Request, format commands.Format, err error) {
+	if req.Command == "" {
+		return call, format, errors.New("no command given")
+	}
+
+	params, err := stringParams(req.Params)
+	if err != nil {
+		return call, format, err
+	}
+
+	format, err = parseFormat(req.Format)
+	if err != nil {
+		return call, format, err
+	}
+
+	cmd, err := s.src.Resolve(commands.Name(req.Command))
+	if err != nil {
+		s.l.Debug("Local control command refused", "command", req.Command, "error", err)
+		return call, format, err
+	}
+
+	return commands.Request{Command: cmd, Params: params, Args: req.Args}, format, nil
 }
 
 // serve runs one request and describes the outcome.
@@ -239,10 +329,9 @@ func (s *Server) serve(req *Request) *Response {
 	defer slow.Stop()
 
 	res := &Response{Version: ProtocolVersion}
-	reg := s.src
 
 	if req.Describe {
-		schema, err := json.Marshal(reg.Schema())
+		schema, err := json.Marshal(s.src.Schema())
 		if err != nil {
 			res.Error = err.Error()
 			return res
@@ -252,31 +341,14 @@ func (s *Server) serve(req *Request) *Response {
 		return res
 	}
 
-	if req.Command == "" {
-		res.Error = "no command given"
-		return res
-	}
-
-	params, err := stringParams(req.Params)
+	call, format, err := s.resolve(req)
 	if err != nil {
 		res.Error = err.Error()
 		return res
 	}
+	cmd := call.Command
 
-	format, err := parseFormat(req.Format)
-	if err != nil {
-		res.Error = err.Error()
-		return res
-	}
-
-	cmd, err := reg.Resolve(commands.Name(req.Command))
-	if err != nil {
-		s.l.Debug("Local control command refused", "command", req.Command, "error", err)
-		res.Error = err.Error()
-		return res
-	}
-
-	r, err := commands.Invoke(commands.Request{Command: cmd, Params: params, Args: req.Args})
+	r, err := commands.Invoke(call)
 	if err != nil {
 		s.l.Debug("Local control command failed", "command", req.Command, "error", err)
 		res.Error = err.Error()
@@ -357,12 +429,14 @@ func parseFormat(s string) (commands.Format, error) {
 	}
 }
 
-// reply writes one response frame.
-func (s *Server) reply(conn net.Conn, res *Response) {
+// reply writes one response frame. The error, already logged, tells a stream to stop.
+func (s *Server) reply(conn net.Conn, res *Response) error {
 	_ = conn.SetWriteDeadline(time.Now().Add(writeTimeout))
-	if err := writeFrame(conn, res); err != nil {
+	err := writeFrame(conn, res)
+	if err != nil {
 		s.l.Debug("Could not send a local control response", "error", err)
 	}
+	return err
 }
 
 // stringParams converts JSON's types into the strings flag.Value.Set expects, so a

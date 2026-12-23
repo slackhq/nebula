@@ -16,6 +16,7 @@ import (
 	"github.com/slackhq/nebula/commands"
 	"github.com/slackhq/nebula/config"
 	"github.com/slackhq/nebula/cpupick"
+	"github.com/slackhq/nebula/logging"
 	"github.com/slackhq/nebula/noiseutil"
 	"github.com/slackhq/nebula/overlay"
 	"github.com/slackhq/nebula/sshd"
@@ -47,6 +48,12 @@ func Main(c *config.C, configTest bool, buildVersion string, l *slog.Logger, dev
 	if buildVersion == "" {
 		buildVersion = moduleVersion()
 	}
+
+	// Everything below logs through the tap, which is what the debug command listens on. The
+	// log-level and log-format commands need the caller's logger, to find its handler's setters.
+	baseLogger := l
+	tap := &logging.Tap{}
+	l = slog.New(tap.Handler(l.Handler()))
 
 	// Debug builds (-tags debug) serve pprof on :6060; a no-op otherwise.
 	startPprofServer(ctx, l)
@@ -403,7 +410,7 @@ func Main(c *config.C, configTest bool, buildVersion string, l *slog.Logger, dev
 		return nil, nil
 	}
 
-	attachCommands(l, c, cmdRegistry, ifce)
+	attachCommands(baseLogger, tap, c, cmdRegistry, ifce)
 
 	networkChanges := udp.NewNetworkChangeMonitor(ctx, l, c)
 

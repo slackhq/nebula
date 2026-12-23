@@ -126,7 +126,7 @@ func WriteCommandHelp(c CommandSchema, w io.Writer) error {
 			kind = " string"
 		}
 		def := ""
-		if f.Default != "" && f.Default != "false" {
+		if f.Default != "" && f.Default != "false" && f.Default != "0s" {
 			def = fmt.Sprintf(" (default %s)", f.Default)
 		}
 		if _, err := fmt.Fprintf(w, "  -%s%s\n    \t%s%s\n", f.Name, kind, f.Usage, def); err != nil {
@@ -143,8 +143,8 @@ func WriteCommandHelp(c CommandSchema, w io.Writer) error {
 // surfacing it here, at startup, is better than at the moment an operator first types
 // the command.
 func (r *Registry) Register(c *Command) {
-	if c.Run == nil {
-		panic(fmt.Sprintf("commands: %s has no Run", c.Name))
+	if (c.Run == nil) == (c.Stream == nil) {
+		panic(fmt.Sprintf("commands: %s must have one of Run and Stream", c.Name))
 	}
 
 	if c.Flags != nil {
@@ -386,7 +386,7 @@ func (r *Registry) schemaFor(c *Command) CommandSchema {
 // against this and help renders from it; they are listed after the command's own,
 // which is where readers expect them. Invoke refuses them as parameters.
 func schemaOf(c *Command, fl *flag.FlagSet) CommandSchema {
-	cs := CommandSchema{Name: c.Name, Short: c.ShortDescription, Help: c.Help}
+	cs := CommandSchema{Name: c.Name, Short: c.ShortDescription, Help: c.Help, Stream: c.Stream != nil}
 
 	var own, shared []FlagSchema
 	fl.VisitAll(func(f *flag.Flag) {
@@ -413,6 +413,10 @@ type CommandSchema struct {
 	Short string       `json:"short,omitempty"`
 	Help  string       `json:"help,omitempty"`
 	Flags []FlagSchema `json:"flags,omitempty"`
+
+	// Stream reports a command that answers with a stream of replies, which a client has
+	// to ask for.
+	Stream bool `json:"stream,omitempty"`
 }
 
 // FlagSchema describes one of a command's named parameters.

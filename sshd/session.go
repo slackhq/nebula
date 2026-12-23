@@ -21,17 +21,27 @@ type session struct {
 
 func NewSession(reg *commands.Registry, conn *ssh.ServerConn, chans <-chan ssh.NewChannel, cancel func(), l *slog.Logger) *session {
 	s := &session{
-		commands: reg.Clone(),
+		commands: Commands(reg),
 		l:        l,
 		c:        conn,
 		cancel:   cancel,
 	}
-	s.commands.DefaultFormat = DefaultFormat
 
 	s.commands.Register(LogoutCommand(s.Close))
 
 	go s.handleChannels(chans)
 	return s
+}
+
+// Commands returns a copy of reg holding what a session serves from it, everything but the
+// commands that stream, with ssh's default format. Nothing reads the channel while a command
+// runs, so one that only ends when the user interrupts it would hold the session for good.
+// Exported so a test can serve what a session serves.
+func Commands(reg *commands.Registry) *commands.Registry {
+	out := reg.Filter(func(c *commands.Command) bool { return c.Stream == nil },
+		"it streams its output, run it with nebula ctl")
+	out.DefaultFormat = DefaultFormat
+	return out
 }
 
 // LogoutCommand is the logout command a session registers on its clone of the registry,

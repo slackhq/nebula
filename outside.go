@@ -13,6 +13,7 @@ import (
 	"github.com/slackhq/nebula/firewall"
 	"github.com/slackhq/nebula/header"
 	"github.com/slackhq/nebula/iputil"
+	"github.com/slackhq/nebula/logging"
 	"github.com/slackhq/nebula/overlay/batch"
 	"golang.org/x/net/ipv4"
 )
@@ -161,7 +162,13 @@ func (f *Interface) readOutsidePackets(via ViaSender, packet []byte, rxc *rxCont
 		switch h.Subtype {
 		case header.TestReply:
 			// Useful for the Roaming and connectionManager side-effects above.
+			if f.l.Enabled(context.Background(), logging.LevelTrace) {
+				hostinfo.logger(f.l).Log(context.Background(), logging.LevelTrace, msgTestReplyReceived, "from", via)
+			}
 		case header.TestRequest:
+			if f.l.Enabled(context.Background(), logging.LevelTrace) {
+				hostinfo.logger(f.l).Log(context.Background(), logging.LevelTrace, "Test request received", "from", via)
+			}
 			if header.MaxOverhead+len(out) > len(rxc.scratch) {
 				// A reply that cannot fit in scratch is dropped no matter the log level.
 				if f.l.Enabled(context.Background(), slog.LevelDebug) {
