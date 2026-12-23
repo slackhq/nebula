@@ -1,10 +1,13 @@
 package nebula
 
 import (
+	"io"
 	"log/slog"
 	"net/netip"
 	"testing"
 
+	"github.com/slackhq/nebula/firewall"
+	"github.com/slackhq/nebula/logging"
 	"github.com/stretchr/testify/assert"
 )
 
@@ -42,4 +45,27 @@ func TestHostMatcher(t *testing.T) {
 	assert.False(t, match("vpnAddr", host6))
 	hm.learn([]netip.Addr{host, host6}, nil)
 	assert.True(t, match("vpnAddr", host6))
+}
+
+// TestDebugOnlyBuildsTheWatchedHostsLines sends a bad packet from two hosts through the
+// packet path. match runs once for every record that is built.
+func TestDebugOnlyBuildsTheWatchedHostsLines(t *testing.T) {
+	watched := &HostInfo{vpnAddrs: []netip.Addr{netip.MustParseAddr("10.0.0.2")}}
+	other := &HostInfo{vpnAddrs: []netip.Addr{netip.MustParseAddr("10.0.0.3")}}
+
+	tap := &logging.Tap{}
+	f := &Interface{l: slog.New(tap.Handler(logging.NewHandler(io.Discard)))}
+	hm := newHostMatcher(watched.vpnAddrs[0])
+	built := 0
+	sub := tap.Subscribe(func(attrs []slog.Attr) bool { built++; return hm.match(attrs) }, 1)
+	defer sub.Close()
+	sub.Narrow(hm.hosts())
+
+	rxc := &rxContext{fwPacket: &firewall.ParsedPacket{}}
+	f.handleOutsideMessagePacket(other, 1, []byte{0}, rxc)
+	assert.Equal(t, 0, built)
+
+	f.handleOutsideMessagePacket(watched, 1, []byte{0}, rxc)
+	assert.Equal(t, 1, built)
+	assert.Equal(t, "Error while validating inbound packet", (<-sub.Events()).Msg)
 }

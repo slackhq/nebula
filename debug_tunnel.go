@@ -77,7 +77,9 @@ func runDebug(ctx context.Context, tap *logging.Tap, f *Interface, flags *debugF
 	sub := tap.Subscribe(match.match, debugEventBuffer)
 	defer sub.Close()
 
-	if err := emit(debugStartEvent(f, vpnAddr, match)); err != nil {
+	start := debugStartEvent(f, vpnAddr, match)
+	sub.Narrow(match.hosts())
+	if err := emit(start); err != nil {
 		return commands.Result{}, err
 	}
 
@@ -168,6 +170,13 @@ func (hm *hostMatcher) learn(vpnAddrs []netip.Addr, remotes []netip.AddrPort) {
 		}
 	}
 	hm.unlockedLearnRemotes(remotes)
+}
+
+// hosts returns every vpn addr the host is known by.
+func (hm *hostMatcher) hosts() []netip.Addr {
+	hm.mu.Lock()
+	defer hm.mu.Unlock()
+	return slices.Clone(hm.vpnAddrs)
 }
 
 func (hm *hostMatcher) unlockedLearnRemotes(remotes []netip.AddrPort) {

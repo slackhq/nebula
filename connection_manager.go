@@ -353,7 +353,7 @@ func (cm *connectionManager) makeTrafficDecision(localIndex uint32, now time.Tim
 	// A hostinfo is determined alive if there is incoming traffic
 	if inTraffic {
 		decision := doNothing
-		if cm.l.Enabled(context.Background(), slog.LevelDebug) {
+		if hostinfo.logEnabled(cm.l, slog.LevelDebug) {
 			hostinfo.logger(cm.l).Debug("Tunnel status",
 				"tunnelCheck", m{"state": "alive", "method": "passive"},
 			)
@@ -423,7 +423,7 @@ func (cm *connectionManager) makeTrafficDecision(localIndex uint32, now time.Tim
 		// is configured.
 		cm.punchy.SendPunchToAll(hostinfo)
 
-		if cm.l.Enabled(context.Background(), slog.LevelDebug) {
+		if hostinfo.logEnabled(cm.l, slog.LevelDebug) {
 			hostinfo.logger(cm.l).Debug("Tunnel status",
 				"tunnelCheck", m{"state": "testing", "method": "active"},
 			)
@@ -433,7 +433,7 @@ func (cm *connectionManager) makeTrafficDecision(localIndex uint32, now time.Tim
 		decision = sendTestPacket
 
 	} else {
-		if cm.l.Enabled(context.Background(), slog.LevelDebug) {
+		if hostinfo.logEnabled(cm.l, slog.LevelDebug) {
 			hostinfo.logger(cm.l).Debug("Hostinfo sadness")
 		}
 	}

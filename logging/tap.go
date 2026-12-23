@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"log/slog"
+	"net/netip"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -37,6 +38,7 @@ type Subscription struct {
 	match   func([]slog.Attr) bool
 	events  chan Event
 	dropped atomic.Uint64
+	hosts   atomic.Pointer[[]netip.Addr] // see Narrow, nil for all
 }
 
 // Subscribe starts delivering the records match accepts. match gets all of a record's
@@ -76,6 +78,15 @@ func (s *Subscription) Close() {
 	s.tap.subs.Store(&subs)
 }
 
+// Narrow says the subscriber only wants records about the hosts with these vpn addrs from
+// call sites that check EnabledFor. It saves those sites from building records that match
+// would turn down, match still decides on the ones that are built. It can be called again
+// to replace the addresses.
+func (s *Subscription) Narrow(vpnAddrs []netip.Addr) {
+	vpnAddrs = slices.Clone(vpnAddrs)
+	s.hosts.Store(&vpnAddrs)
+}
+
 // Events is where matching records arrive.
 func (s *Subscription) Events() <-chan Event { return s.events }
 
@@ -88,6 +99,40 @@ func (s *Subscription) deliver(e Event) {
 	default:
 		s.dropped.Add(1)
 	}
+}
+
+// EnabledFor is l.Enabled for a record about the host with vpnAddrs. While a Tap has
+// subscribers it is false where the log itself does not want the record and none of them are
+// interested in the host.
+//
+// It is for records that are logged often enough for their cost to matter. Do not use it for
+// one that is also about something else, a second host or an underlay address: a subscriber
+// interested in that would miss it.
+func EnabledFor(l *slog.Logger, level slog.Level, vpnAddrs ...netip.Addr) bool {
+	if !l.Enabled(context.Background(), level) {
+		return false
+	}
+	h, ok := l.Handler().(*tapHandler)
+	if !ok || h.inner.Enabled(context.Background(), level) {
+		return true
+	}
+
+	subs := h.tap.subs.Load()
+	if subs == nil {
+		return false
+	}
+	for _, s := range *subs {
+		hosts := s.hosts.Load()
+		if hosts == nil {
+			return true
+		}
+		for _, a := range vpnAddrs {
+			if slices.Contains(*hosts, a) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // NewEvent renders an event that did not come from a logger, for a subscriber to add its own

@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"io"
 	"log/slog"
+	"net/netip"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -65,4 +67,48 @@ func TestTap(t *testing.T) {
 	assert.True(t, l.Enabled(context.Background(), slog.LevelDebug))
 	other.Close()
 	assert.False(t, l.Enabled(context.Background(), slog.LevelDebug))
+}
+
+func TestEnabledFor(t *testing.T) {
+	a, b, c := netip.MustParseAddr("10.0.0.1"), netip.MustParseAddr("10.0.0.2"), netip.MustParseAddr("10.0.0.3")
+	h := NewHandler(io.Discard)
+	tap := &Tap{}
+	l := slog.New(tap.Handler(h)).With("k", "v")
+	enabled := func(addrs ...netip.Addr) bool { return EnabledFor(l, slog.LevelDebug, addrs...) }
+
+	assert.False(t, enabled(a))
+	assert.True(t, EnabledFor(l, slog.LevelInfo, a), "the log wants it")
+
+	sub := tap.Subscribe(hasAttr("k", "v"), 1)
+	assert.True(t, enabled(b), "everything until narrowed")
+	sub.Narrow([]netip.Addr{a})
+	assert.True(t, enabled(a))
+	assert.True(t, enabled(b, a))
+	assert.False(t, enabled(b))
+	assert.False(t, enabled())
+
+	other := tap.Subscribe(hasAttr("k", "v"), 1)
+	other.Narrow([]netip.Addr{b})
+	assert.True(t, enabled(a))
+	assert.True(t, enabled(b))
+	assert.False(t, enabled(c))
+	other.Close()
+
+	h.SetLevel(slog.LevelDebug)
+	assert.True(t, enabled(c), "the log wants it")
+
+	assert.True(t, EnabledFor(slog.New(h), slog.LevelDebug, c), "no tap")
+}
+
+func BenchmarkEnabledForAnotherHost(b *testing.B) {
+	tap := &Tap{}
+	l := slog.New(tap.Handler(NewHandler(io.Discard)))
+	sub := tap.Subscribe(hasAttr("k", "v"), 1)
+	defer sub.Close()
+	sub.Narrow([]netip.Addr{netip.MustParseAddr("10.0.0.1")})
+	other := netip.MustParseAddr("10.0.0.2")
+	b.ReportAllocs()
+	for b.Loop() {
+		EnabledFor(l, slog.LevelDebug, other)
+	}
 }
