@@ -1245,8 +1245,8 @@ func Test_parsePort(t *testing.T) {
 	require.NoError(t, err)
 
 	s, e, err = parsePort("0-1")
-	assert.Equal(t, int32(0), s)
-	assert.Equal(t, int32(0), e)
+	assert.Equal(t, int32(1), s)
+	assert.Equal(t, int32(1), e)
 	require.NoError(t, err)
 
 	s, e, err = parsePort("9919")
@@ -1313,7 +1313,8 @@ func Test_parsePort_valid_boundaries(t *testing.T) {
 		{"zero is PortAny", "0", 0, 0},
 		{"min real port", "1", 1, 1},
 		{"max real port", "65535", 65535, 65535},
-		{"range zero to max forces end to zero", "0-65535", 0, 0},
+		{"range zero to max is any", "0-65535", 0, 0},
+		{"range from zero never becomes any", "0-1024", 1, 1024},
 		{"range max to max", "65535-65535", 65535, 65535},
 		{"range one to max", "1-65535", 1, 65535},
 		{"range with whitespace inside", " 1 - 2    ", 1, 2},
@@ -1888,4 +1889,23 @@ func resetConntrack(fw *Firewall) {
 	fw.Conntrack.Lock()
 	fw.Conntrack.Conns = map[firewall.Packet]*conn{}
 	fw.Conntrack.Unlock()
+}
+
+func TestFirewallPortRangeStartingAtZero(t *testing.T) {
+	c := &dummyCert{name: "host1"}
+	fw := NewFirewall(test.NewLogger(), time.Second, time.Minute, time.Hour, c)
+
+	start, end, err := parsePort("0-1024")
+	require.NoError(t, err)
+	require.NoError(t, fw.AddRule(true, iputil.IPProtocolTCP, start, end, nil, "any", "", "", "", ""))
+
+	cached := &cert.CachedCertificate{Certificate: c}
+	allowed := func(port uint16) bool {
+		p := firewall.Packet{Protocol: iputil.IPProtocolTCP, LocalPort: port}
+		return fw.InRules.match(p, true, cached, cert.NewCAPool())
+	}
+	assert.True(t, allowed(1))
+	assert.True(t, allowed(1024))
+	assert.False(t, allowed(1025), "0-1024 must not admit port 1025")
+	assert.False(t, allowed(8080), "0-1024 must not admit port 8080")
 }
