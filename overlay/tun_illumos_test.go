@@ -173,3 +173,19 @@ func TestLifreqAccessors(t *testing.T) {
 	assert.Equal(t, uint16(unix.AF_INET), sa.Family)
 	assert.Equal(t, [4]byte{10, 1, 2, 3}, sa.Addr)
 }
+
+func TestCheckMinMTU(t *testing.T) {
+	v4 := []netip.Prefix{netip.MustParsePrefix("10.0.0.1/24")}
+	v6 := []netip.Prefix{netip.MustParsePrefix("10.0.0.1/24"), netip.MustParsePrefix("fd00::1/64")}
+	for _, tc := range []struct {
+		mtu  int
+		nets []netip.Prefix
+		ok   bool
+	}{
+		{1300, v4, true}, {68, v4, true}, {67, v4, false}, {0, v4, false}, {-1, v4, false},
+		{1300, v6, true}, {1280, v6, true}, {1279, v6, false}, {1200, v6, false},
+	} {
+		err := checkMinMTU(tc.mtu, tc.nets)
+		assert.Equal(t, tc.ok, err == nil, "mtu %d, networks %v: %v", tc.mtu, tc.nets, err)
+	}
+}

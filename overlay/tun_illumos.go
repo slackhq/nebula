@@ -116,6 +116,9 @@ func newTun(c *config.C, l *slog.Logger, vpnNetworks []netip.Prefix, _ bool) (*t
 		ip4:         notPlumbed,
 		ip6:         notPlumbed,
 	}
+	if err := checkMinMTU(t.MTU, vpnNetworks); err != nil {
+		return nil, err
+	}
 
 	if err := t.plumb(want); err != nil {
 		return nil, err
@@ -140,6 +143,22 @@ func newTun(c *config.C, l *slog.Logger, vpnNetworks []netip.Prefix, _ bool) (*t
 	})
 
 	return t, nil
+}
+
+// checkMinMTU refuses a tun.mtu that IP would only refuse once the interface is up, with
+// a bare EINVAL: below 1280 when any vpn network is IPv6 (RFC 8200), below 68 otherwise.
+func checkMinMTU(mtu int, vpnNetworks []netip.Prefix) error {
+	least, family := 68, "IPv4"
+	for _, n := range vpnNetworks {
+		if n.Addr().Is6() {
+			least, family = 1280, "IPv6"
+			break
+		}
+	}
+	if mtu < least {
+		return fmt.Errorf("tun.mtu %d is below %d, the smallest %s allows", mtu, least, family)
+	}
+	return nil
 }
 
 // tunUnitFromName returns the unit tun.dev asks for, or -1 for the first free one when
