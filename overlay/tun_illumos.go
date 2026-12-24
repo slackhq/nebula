@@ -48,6 +48,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"syscall"
+	"time"
 	"unsafe"
 
 	"github.com/gaissmai/bart"
@@ -70,6 +71,13 @@ const (
 // never ask for a unit at or above this, whatever tun.dev says.
 const illumosTunUnits = 20
 
+// illumosTunMaxMsg is the largest STREAMS message tuntap takes, its mi_maxpsz: putmsg
+// refuses a larger one with ERANGE.
+const illumosTunMaxMsg = 2048
+
+// oversizedWarnEvery is how often Write warns about the packets it had to drop.
+const oversizedWarnEvery = time.Minute
+
 var illumosTunNameRE = regexp.MustCompile(`^tun([0-9]+)$`)
 
 type tun struct {
@@ -86,6 +94,11 @@ type tun struct {
 	ip4 ipLink   // the IPv4 side of the interface, if any vpn network is IPv4
 	ip6 ipLink   // the IPv6 side of the interface, if any vpn network is IPv6
 	seq atomic.Int32
+
+	// oversized counts the packets Write dropped for being larger than illumosTunMaxMsg,
+	// and oversizedWarned is when it last warned about them, in unix nanoseconds.
+	oversized       atomic.Uint64
+	oversizedWarned atomic.Int64
 
 	// mu serialises what changes the interface and the routing table: Activate, the
 	// system half of a reload, and Close, which can each run on their own goroutine.
@@ -442,13 +455,20 @@ func (t *tun) Read(to []byte) (int, error) {
 	return n, nil
 }
 
-// Write pushes one IP packet onto the tun device, as one STREAMS message. tuntap takes
-// at most 2048 bytes in a message (its mi_maxpsz), so putmsg refuses anything larger
-// with ERANGE.
+// Write pushes one IP packet onto the tun device, as one STREAMS message.
+//
+// tuntap takes at most illumosTunMaxMsg bytes in a message. A larger packet can only come
+// from a peer whose tun.mtu is above that, and is dropped here like one a full queue
+// would drop: an error would be logged for every such packet, and a peer could flood the
+// log with them. Write warns about the drops at most once every oversizedWarnEvery.
 func (t *tun) Write(from []byte) (int, error) {
 	if len(from) == 0 {
 		// tuntap reads the IP version from the first byte without checking the length
 		return 0, syscall.EIO
+	}
+	if len(from) > illumosTunMaxMsg {
+		t.dropOversized(len(from))
+		return len(from), nil
 	}
 
 	rc, err := t.f.SyscallConn()
@@ -472,6 +492,22 @@ func (t *tun) Write(from []byte) (int, error) {
 		return 0, callErr
 	}
 	return len(from), nil
+}
+
+// dropOversized counts a packet Write could not hand to the driver, and warns about the
+// drops unless it did so in the last oversizedWarnEvery.
+func (t *tun) dropOversized(size int) {
+	dropped := t.oversized.Add(1)
+	now := time.Now().UnixNano()
+	last := t.oversizedWarned.Load()
+	if last != 0 && now-last < int64(oversizedWarnEvery) {
+		return
+	}
+	if !t.oversizedWarned.CompareAndSwap(last, now) {
+		return
+	}
+	t.l.Warn("Dropped packets larger than the tun driver takes; keep tun.mtu on this host's peers at or below the limit",
+		"size", size, "limit", illumosTunMaxMsg, "dropped", dropped)
 }
 
 func (t *tun) Activate() error {

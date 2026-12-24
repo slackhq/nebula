@@ -3,7 +3,10 @@
 package overlay
 
 import (
+	"bytes"
+	"log/slog"
 	"net/netip"
+	"strings"
 	"testing"
 	"unsafe"
 
@@ -188,4 +191,26 @@ func TestCheckMinMTU(t *testing.T) {
 		err := checkMinMTU(tc.mtu, tc.nets)
 		assert.Equal(t, tc.ok, err == nil, "mtu %d, networks %v: %v", tc.mtu, tc.nets, err)
 	}
+}
+
+// A packet the driver would refuse is dropped before any syscall, and warned about once
+// per oversizedWarnEvery however many follow.
+func TestWriteDropsOversized(t *testing.T) {
+	var buf bytes.Buffer
+	tn := &tun{l: slog.New(slog.NewTextHandler(&buf, nil))}
+
+	for range 3 {
+		n, err := tn.Write(make([]byte, illumosTunMaxMsg+1))
+		require.NoError(t, err)
+		assert.Equal(t, illumosTunMaxMsg+1, n)
+	}
+	assert.Equal(t, uint64(3), tn.oversized.Load())
+	assert.Equal(t, 1, strings.Count(buf.String(), "Dropped packets larger"), buf.String())
+
+	// Once the interval has passed, the next drop warns again, with the running count
+	tn.oversizedWarned.Add(-int64(oversizedWarnEvery))
+	_, err := tn.Write(make([]byte, illumosTunMaxMsg+1))
+	require.NoError(t, err)
+	assert.Equal(t, 2, strings.Count(buf.String(), "Dropped packets larger"), buf.String())
+	assert.Contains(t, buf.String(), "dropped=4")
 }
