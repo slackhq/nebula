@@ -21,20 +21,23 @@
         svccfg -s nebula 'setprop start/exec = astring: "/opt/nebula/bin/nebula -config %{config/file}"'
         svcadm refresh nebula
 
-    Nebula runs as root, which it needs to open /dev/tun (mode 0600). Beyond
-    the basic set it only uses net_rawaccess, to push the ip module onto the
-    tun stream, sys_ip_config, for the interface and routes, and
-    net_privaddr if listen.port is below 1024; in a zone it needs an
-    exclusive IP stack for sys_ip_config. The credentials are on the start
-    method, so its privileges can be narrowed to those:
-        svccfg -s nebula 'setprop start/privileges = astring: "basic,!proc_info,!proc_session,!file_link_any,net_rawaccess,sys_ip_config"'
+    Nebula runs as root, which it needs to open /dev/tun (mode 0600), but
+    with only the privileges it uses: the basic set less proc_info,
+    proc_session and file_link_any, plus net_rawaccess, to push the ip module
+    onto the tun stream, and sys_ip_config, for the interface and routes. In
+    a zone it needs an exclusive IP stack for sys_ip_config. Root without
+    file_dac_read cannot read files it does not own, so keep the config,
+    certificate and key owned by root. A listen.port below 1024 also needs
+    net_privaddr:
+        svccfg -s nebula 'setprop start/privileges = astring: "basic,!proc_info,!proc_session,!file_link_any,net_rawaccess,sys_ip_config,net_privaddr"'
+        svccfg -s nebula 'setprop start/limit_privileges = astring: "basic,!proc_info,!proc_session,!file_link_any,net_rawaccess,sys_ip_config,net_privaddr"'
         svcadm refresh nebula
         svcadm restart nebula
     With local_api.control.group set, nebula also has to be in that group to
     hand the control socket to it without file_chown:
         svccfg -s nebula 'setprop start/supp_groups = astring: <group>'
-    If nebula then fails to start, running it under ppriv -D logs every
-    privilege check that fails:
+    If nebula fails to start, running it under ppriv -D logs every privilege
+    check that fails:
         svccfg -s nebula 'setprop start/exec = astring: "/usr/bin/ppriv -D -e /usr/local/bin/nebula -config %{config/file}"'
 -->
 <service_bundle type="manifest" name="nebula">
@@ -52,16 +55,19 @@
     </dependency>
 
     <!--
-      Runs as root, like the other example service files. The context is on the
-      start method rather than the service, so that the start/* credential
-      properties, start/privileges among them, are the ones SMF uses; with the
-      context on the service, a start/privileges set with svccfg was ignored.
+      Runs as root, like the other example service files, with the privileges
+      described above. The context is on the start method rather than the
+      service, so that the start/* credential properties, start/privileges
+      among them, are the ones SMF uses; with the context on the service, a
+      start/privileges set with svccfg was ignored.
     -->
     <exec_method type="method" name="start"
       exec="/usr/local/bin/nebula -config %{config/file}"
       timeout_seconds="60">
       <method_context>
-        <method_credential user="root" group="root"/>
+        <method_credential user="root" group="root"
+          privileges="basic,!proc_info,!proc_session,!file_link_any,net_rawaccess,sys_ip_config"
+          limit_privileges="basic,!proc_info,!proc_session,!file_link_any,net_rawaccess,sys_ip_config"/>
       </method_context>
     </exec_method>
 

@@ -34,6 +34,11 @@ package overlay
 // The first vpn network of each family goes on tunN itself; any further ones get a
 // logical interface each (tunN:1, tunN:2, ...), which is how illumos carries more than
 // one address of a family on an interface.
+//
+// tuntap's units belong to the host, not to a zone, and the driver lets any stream that
+// opens /dev/tun attach to any unit, as a sniffer or as a further IP stream, and so read
+// the packets nebula hands it in the clear and write packets nebula would send on. Giving
+// a zone /dev/tun therefore gives its root the tun traffic of every zone on the host.
 
 import (
 	"encoding/binary"
