@@ -3,12 +3,13 @@
 
 package udp
 
-// illumos support is implemented in udp_generic, besides NewListenConfig and Rebind.
+// illumos support is implemented in udp_generic, besides NewListener, NewListenConfig and Rebind.
 
 import (
 	"errors"
 	"log/slog"
 	"net"
+	"net/netip"
 	"syscall"
 
 	"github.com/slackhq/nebula/config"
@@ -23,7 +24,19 @@ func init() {
 }
 
 func NewListener(l *slog.Logger, s Settings) (Conn, error) {
-	return NewGenericListener(l, s)
+	return newGenericListener(l, s, listenNetwork(s.Listen.Addr()))
+}
+
+// listenNetwork picks the socket family the way linux does: an IPv4 listen.host gets an
+// IPv4 socket. Asked for "udp" on 0.0.0.0, Go opens a dual-stack [::] socket wherever
+// IPv4-mapped addresses work, illumos included, so nebula would also listen on IPv6 and
+// try peers' IPv6 addresses from hosts that have no IPv6 route. An IPv6 address, :: among
+// them, keeps "udp", which listens on both families for ::.
+func listenNetwork(a netip.Addr) string {
+	if a.Is4() {
+		return "udp4"
+	}
+	return "udp"
 }
 
 // NewListenConfig returns a plain listen config. SO_REUSEPORT load balancing across

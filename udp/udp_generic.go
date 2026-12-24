@@ -29,8 +29,13 @@ type GenericConn struct {
 var _ Conn = &GenericConn{}
 
 func NewGenericListener(l *slog.Logger, s Settings) (Conn, error) {
+	return newGenericListener(l, s, "udp")
+}
+
+// newGenericListener is NewGenericListener on the given network, "udp", "udp4" or "udp6".
+func newGenericListener(l *slog.Logger, s Settings, network string) (Conn, error) {
 	lc := NewListenConfig(s.Multi)
-	pc, err := lc.ListenPacket(context.TODO(), "udp", s.Listen.String())
+	pc, err := lc.ListenPacket(context.TODO(), network, s.Listen.String())
 	if err != nil {
 		return nil, err
 	}

@@ -67,3 +67,30 @@ func TestReloadBuffers(t *testing.T) {
 		})
 	}
 }
+
+func TestListenNetwork(t *testing.T) {
+	for in, want := range map[string]string{
+		"0.0.0.0":          "udp4",
+		"192.0.2.1":        "udp4",
+		"::":               "udp",
+		"fd00::1":          "udp",
+		"::ffff:192.0.2.1": "udp",
+	} {
+		require.Equal(t, want, listenNetwork(netip.MustParseAddr(in)), in)
+	}
+}
+
+// An IPv4 listen.host must give an IPv4 socket, as on linux, so nebula neither listens on
+// IPv6 nor tries peers' IPv6 addresses.
+func TestNewListenerIPv4Socket(t *testing.T) {
+	l := slog.New(slog.NewTextHandler(&bytes.Buffer{}, nil))
+	c, err := NewListener(l, Settings{Listen: netip.MustParseAddrPort("0.0.0.0:0")})
+	require.NoError(t, err)
+	defer c.Close()
+
+	// A dual-stack socket would report :: here
+	la, err := c.LocalAddr()
+	require.NoError(t, err)
+	require.True(t, la.Addr().Is4(), "local address %v", la)
+	require.True(t, c.IPv4Only())
+}
