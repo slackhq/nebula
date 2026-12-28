@@ -175,15 +175,18 @@ func ApplyConfig(l *slog.Logger, c Config) error {
 	if err != nil {
 		return err
 	}
-	if ls, ok := h.(interface{ SetLevel(slog.Level) }); ok {
-		ls.SetLevel(lvl)
-	}
 
+	// Apply the format before the level: SetFormat validates its input and can
+	// fail, and a failed reload must not leave any new setting committed.
 	format := strings.ToLower(c.GetString("logging.format", "text"))
 	if fs, ok := h.(interface{ SetFormat(string) error }); ok {
 		if err := fs.SetFormat(format); err != nil {
 			return err
 		}
+	}
+
+	if ls, ok := h.(interface{ SetLevel(slog.Level) }); ok {
+		ls.SetLevel(lvl)
 	}
 
 	if ts, ok := h.(interface{ SetDisableTimestamp(bool) }); ok {
