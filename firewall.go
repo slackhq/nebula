@@ -42,6 +42,19 @@ type conn struct {
 	// a fresh entry from the rules of its own direction, and the flow would continue. Packets of the flow keep the
 	// entry alive until it expires; a later rule set that allows the flow again clears the flag.
 	denied bool
+
+	// peer is the fingerprint of the peer certificate at the last check of this entry. The rules can depend on the
+	// certificate (groups, name, CA), so the entry is checked again when the peer has another certificate after a
+	// handshake, for example one with fewer groups.
+	peer string
+}
+
+// peerFingerprint returns the fingerprint of the certificate of h, or "" if h has none.
+func peerFingerprint(h *HostInfo) string {
+	if h.ConnectionState == nil || h.ConnectionState.peerCert == nil {
+		return ""
+	}
+	return h.ConnectionState.peerCert.Fingerprint
 }
 
 // TODO: need conntrack max tracked connections handling
@@ -512,7 +525,7 @@ func (f *Firewall) Drop(fp firewall.Packet, incoming bool, h *HostInfo, caPool *
 	}
 
 	// We always want to conntrack since it is a faster operation
-	f.addConn(fp, incoming)
+	f.addConn(fp, incoming, peerFingerprint(h))
 
 	return nil
 }
@@ -565,9 +578,11 @@ func (f *Firewall) inConns(fp firewall.Packet, h *HostInfo, caPool *cert.CAPool,
 		return false, false
 	}
 
-	if c.rulesVersion != f.rulesVersion {
+	peer := peerFingerprint(h)
+	if c.rulesVersion != f.rulesVersion || c.peer != peer {
 		// This conntrack entry was for an older rule set, validate
-		// it still passes with the current rule set
+		// it still passes with the current rule set. The same applies to an entry that was last checked against
+		// another certificate of the peer.
 		table := f.OutRules
 		if c.incoming {
 			table = f.InRules
@@ -591,6 +606,7 @@ func (f *Firewall) inConns(fp firewall.Packet, h *HostInfo, caPool *cert.CAPool,
 		}
 
 		c.rulesVersion = f.rulesVersion
+		c.peer = peer
 	}
 
 	switch fp.Protocol {
@@ -616,7 +632,7 @@ func (f *Firewall) inConns(fp firewall.Packet, h *HostInfo, caPool *cert.CAPool,
 	return true, true
 }
 
-func (f *Firewall) addConn(fp firewall.Packet, incoming bool) {
+func (f *Firewall) addConn(fp firewall.Packet, incoming bool, peer string) {
 	var timeout time.Duration
 	c := &conn{}
 
@@ -640,6 +656,7 @@ func (f *Firewall) addConn(fp firewall.Packet, incoming bool) {
 	// firewall reload
 	c.incoming = incoming
 	c.rulesVersion = f.rulesVersion
+	c.peer = peer
 	c.Expires = time.Now().Add(timeout)
 	conntrack.Conns[fp] = c
 	conntrack.Unlock()
